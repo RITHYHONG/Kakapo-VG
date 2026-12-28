@@ -388,6 +388,9 @@ describe("Kakapo VG Studio Monochrome desktop interface (M1–M2)", () => {
     await waitFor(() => {
       expect(screen.getByText("Owned studio clip — cleared for reuse")).toBeInTheDocument();
     });
+    const videoSelector = screen.getByRole("combobox", { name: "Select inspected video" });
+    expect(videoSelector).toHaveAttribute("title", "Original Reference Footage (Reference)");
+    expect(videoSelector.className).toContain("overflow-hidden");
     expect(screen.getByLabelText("Local preview for Original Reference Footage")).toBeInTheDocument();
     expect(screen.getByText("Extracted Keyframes")).toBeInTheDocument();
     expect(screen.getByText("00:02.5")).toBeInTheDocument();

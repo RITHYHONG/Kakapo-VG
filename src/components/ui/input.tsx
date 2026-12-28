@@ -61,19 +61,24 @@ export function SelectField({
   disabled?: boolean;
   className?: string;
 }) {
+  const selectedLabel = options.find((opt) => opt.value === value)?.label;
+
   return (
     <SelectPrimitive.Root value={value} onValueChange={onValueChange} disabled={disabled}>
       <SelectPrimitive.Trigger
         id={id}
+        title={selectedLabel}
         aria-label={ariaLabel}
         aria-labelledby={ariaLabelledBy}
         aria-describedby={ariaDescribedBy}
         className={cn(
-          "flex h-9 w-full items-center justify-between gap-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-left text-sm text-[var(--text-primary)] transition-colors duration-150 hover:border-[var(--border-strong)] focus:border-[var(--border-strong)] disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer",
+          "flex h-9 w-full min-w-0 items-center justify-between gap-2 overflow-hidden rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-left text-sm text-[var(--text-primary)] transition-colors duration-150 hover:border-[var(--border-strong)] focus:border-[var(--border-strong)] disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer",
           className,
         )}
       >
-        <SelectPrimitive.Value placeholder={placeholder} />
+        <span className="min-w-0 flex-1 truncate [&>span]:block [&>span]:truncate">
+          <SelectPrimitive.Value placeholder={placeholder} />
+        </span>
         <SelectPrimitive.Icon asChild>
           <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" aria-hidden="true" />
         </SelectPrimitive.Icon>
@@ -82,16 +87,17 @@ export function SelectField({
         <SelectPrimitive.Content
           position="popper"
           sideOffset={4}
-          className="z-50 max-h-64 min-w-[var(--radix-select-trigger-width)] overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1 text-[var(--text-primary)] shadow-lg"
+          className="z-50 max-h-72 min-w-[var(--radix-select-trigger-width)] max-w-[min(36rem,calc(100vw-2rem))] overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1 text-[var(--text-primary)] shadow-lg"
         >
           <SelectPrimitive.Viewport>
             {options.map((opt) => (
               <SelectPrimitive.Item
                 key={opt.value}
                 value={opt.value}
-                className="relative flex cursor-pointer select-none items-center rounded-md py-1.5 pl-7 pr-3 text-sm text-[var(--text-primary)] outline-none data-[highlighted]:bg-[var(--bg-elevated)] data-[disabled]:pointer-events-none data-[disabled]:opacity-50"
+                title={opt.label}
+                className="relative flex cursor-pointer select-none items-start rounded-md py-1.5 pl-7 pr-3 text-sm leading-snug whitespace-normal break-words text-[var(--text-primary)] outline-none data-[highlighted]:bg-[var(--bg-elevated)] data-[disabled]:pointer-events-none data-[disabled]:opacity-50"
               >
-                <span className="absolute left-2 flex h-3.5 w-3.5 items-center justify-center">
+                <span className="absolute left-2 top-2 flex h-3.5 w-3.5 items-center justify-center">
                   <SelectPrimitive.ItemIndicator>
                     <Check className="h-3.5 w-3.5 text-[var(--text-primary)]" aria-hidden="true" />
                   </SelectPrimitive.ItemIndicator>

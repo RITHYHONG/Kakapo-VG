@@ -224,7 +224,7 @@ export function ResultsView() {
       {/* Selector Row */}
       {allVideos.length > 0 ? (
         <div className="flex flex-wrap items-center justify-between gap-4">
-          <div className="w-full max-w-sm">
+          <div className="min-w-0 flex-1 max-w-md">
             <SelectField
               ariaLabel="Select inspected video"
               value={activeId ?? ""}
