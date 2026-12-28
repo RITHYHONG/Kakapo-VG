@@ -1,0 +1,604 @@
+import { useEffect, useState } from "react";
+import { zodResolver } from "@hookform/resolvers/zod";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Check, Copy, DatabaseBackup, RefreshCw, Save } from "lucide-react";
+import { Controller, useForm } from "react-hook-form";
+import { ErrorBanner } from "@/components/ui/ErrorBanner";
+import { StatusDot } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Input, SelectField } from "@/components/ui/input";
+import {
+  Switch,
+  Tabs,
+  TabsContent,
+  TabsList,
+  TabsTrigger,
+} from "@/components/ui/primitives";
+import { getBridge, IpcClientError } from "@/lib/ipc-client";
+import { formatBytes } from "@/lib/utils";
+import { SettingsFormSchema, type SettingsFormValues } from "@/lib/validation";
+import { useAppStore } from "@/stores/app-store";
+
+const PROFILE_OPTIONS = [
+  { value: "eco", label: "Eco — Low memory usage" },
+  { value: "balanced", label: "Balanced — Recommended for 8 GB RAM" },
+  { value: "performance", label: "Performance — Deeper analysis" },
+];
+
+const ACCEL_OPTIONS = [
+  { value: "auto", label: "Auto (Hardware with CPU fallback)" },
+  { value: "cpu", label: "CPU Only" },
+  { value: "coreml", label: "Apple CoreML" },
+  { value: "directml", label: "Windows DirectML" },
+];
+
+const THEME_OPTIONS = [
+  { value: "dark", label: "Dark (Studio Charcoal)" },
+  { value: "light", label: "Light (Studio Daylight)" },
+];
+
+export function SettingsView() {
+  const queryClient = useQueryClient();
+  const currentTheme = useAppStore((s) => s.theme);
+  const setTheme = useAppStore((s) => s.setTheme);
+
+  const [savedNotice, setSavedNotice] = useState<string | null>(null);
+  const [backupResult, setBackupResult] = useState<{
+    path: string;
+    size: number;
+    ok: boolean;
+  } | null>(null);
+  const [copiedBackup, setCopiedBackup] = useState(false);
+
+  const settingsQuery = useQuery({
+    queryKey: ["settings"],
+    queryFn: () => getBridge().getSettings(),
+    retry: false,
+  });
+
+  const diagnosticsQuery = useQuery({
+    queryKey: ["diagnostics"],
+    queryFn: () => getBridge().getDiagnostics(),
+    retry: false,
+  });
+
+  const form = useForm<SettingsFormValues>({
+    resolver: zodResolver(SettingsFormSchema),
+    defaultValues: {
+      profile: "balanced",
+      maxMemoryMb: 2560,
+      maxCpuThreads: 4,
+      hardwareAcceleration: "auto",
+      frameIntervalSeconds: 2.5,
+      copyImportedVideos: false,
+      autoCleanTemp: true,
+      onlineDiscoveryEnabled: false,
+      telemetryEnabled: false,
+      theme: currentTheme,
+    },
+  });
+
+  // Hydrate form from persisted backend settings
+  useEffect(() => {
+    const s = settingsQuery.data?.settings;
+    if (!s) return;
+    form.reset({
+      profile: (s["processing.profile"] as SettingsFormValues["profile"]) ?? "balanced",
+      maxMemoryMb: Number(s["processing.max_memory_mb"] ?? 2560),
+      maxCpuThreads: Number(s["processing.max_cpu_threads"] ?? 4),
+      hardwareAcceleration:
+        (s["processing.hardware_acceleration"] as SettingsFormValues["hardwareAcceleration"]) ??
+        "auto",
+      frameIntervalSeconds: Number(s["processing.frame_interval_seconds"] ?? 2.5),
+      copyImportedVideos: Boolean(s["storage.copy_imported_videos"] ?? false),
+      autoCleanTemp: Boolean(s["storage.auto_clean_temp"] ?? true),
+      onlineDiscoveryEnabled: Boolean(s["privacy.online_discovery_enabled"] ?? false),
+      telemetryEnabled: Boolean(s["privacy.telemetry_enabled"] ?? false),
+      theme: (s["ui.theme"] as SettingsFormValues["theme"]) ?? currentTheme,
+    });
+  }, [settingsQuery.data, form, currentTheme]);
+
+  // Keep Settings theme field synchronized if toggled from the top bar
+  useEffect(() => {
+    if (form.getValues("theme") !== currentTheme) {
+      form.setValue("theme", currentTheme, { shouldDirty: false });
+    }
+  }, [currentTheme, form]);
+
+  // Clear saved banner as soon as the user edits another field
+  useEffect(() => {
+    if (form.formState.isDirty && savedNotice) {
+      setSavedNotice(null);
+    }
+  }, [form.formState.isDirty, savedNotice]);
+
+  const saveMutation = useMutation({
+    mutationFn: (values: SettingsFormValues) =>
+      getBridge().updateSettings({
+        "processing.profile": values.profile,
+        "processing.max_memory_mb": values.maxMemoryMb,
+        "processing.max_cpu_threads": values.maxCpuThreads,
+        "processing.hardware_acceleration": values.hardwareAcceleration,
+        "processing.frame_interval_seconds": values.frameIntervalSeconds,
+        "storage.copy_imported_videos": values.copyImportedVideos,
+        "storage.auto_clean_temp": values.autoCleanTemp,
+        "privacy.online_discovery_enabled": values.onlineDiscoveryEnabled,
+        "privacy.telemetry_enabled": values.telemetryEnabled,
+        "ui.theme": values.theme,
+      }),
+    onSuccess: (_data, values) => {
+      setTheme(values.theme);
+      form.reset(values);
+      setSavedNotice("Preferences saved.");
+      void queryClient.invalidateQueries({ queryKey: ["settings"] });
+    },
+  });
+
+  const backupMutation = useMutation({
+    mutationFn: () => getBridge().backupDatabase(),
+    onSuccess: (res) => {
+      setBackupResult({
+        path: res.backup_path,
+        size: res.size_bytes,
+        ok: res.integrity_check === "ok",
+      });
+    },
+  });
+
+  const restartMutation = useMutation({
+    mutationFn: () => getBridge().restartSidecar(),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["sidecar-status"] });
+      void queryClient.invalidateQueries({ queryKey: ["diagnostics"] });
+    },
+  });
+
+  const handleCopyBackupPath = async () => {
+    if (!backupResult) return;
+    try {
+      await navigator.clipboard.writeText(backupResult.path);
+      setCopiedBackup(true);
+      setTimeout(() => setCopiedBackup(false), 1800);
+    } catch {
+      // Ignore headless clipboard failure.
+    }
+  };
+
+  const diag = diagnosticsQuery.data;
+  const errors = form.formState.errors;
+
+  return (
+    <div className="mx-auto max-w-3xl">
+      <Tabs defaultValue="general">
+        <TabsList>
+          <TabsTrigger value="general">General</TabsTrigger>
+          <TabsTrigger value="privacy">Storage &amp; Privacy</TabsTrigger>
+          <TabsTrigger value="engine">Engine &amp; Backup</TabsTrigger>
+        </TabsList>
+
+        <form onSubmit={form.handleSubmit((values) => saveMutation.mutate(values))}>
+          {saveMutation.isError ? (
+            <div className="mt-5">
+              <ErrorBanner
+                title="Could not save preferences"
+                message={(saveMutation.error as IpcClientError).message}
+              />
+            </div>
+          ) : null}
+
+          {/* TAB 1: GENERAL */}
+          <TabsContent value="general" className="space-y-8">
+            <section className="space-y-4">
+              <h2 className="text-sm font-semibold text-[var(--text-primary)]">Appearance</h2>
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <div>
+                  <label
+                    id="setting-theme-label"
+                    htmlFor="setting-theme"
+                    className="mb-1.5 block text-xs font-medium text-[var(--text-secondary)]"
+                  >
+                    Theme
+                  </label>
+                  <Controller
+                    control={form.control}
+                    name="theme"
+                    render={({ field }) => (
+                      <SelectField
+                        id="setting-theme"
+                        ariaLabelledBy="setting-theme-label"
+                        value={field.value}
+                        onValueChange={(val) => {
+                          field.onChange(val);
+                          setTheme(val as SettingsFormValues["theme"]);
+                        }}
+                        options={THEME_OPTIONS}
+                      />
+                    )}
+                  />
+                </div>
+              </div>
+            </section>
+
+            <section className="space-y-4 border-t border-[var(--border-subtle)] pt-6">
+              <h2 className="text-sm font-semibold text-[var(--text-primary)]">
+                Processing &amp; Resource Limits
+              </h2>
+
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <div>
+                  <label
+                    id="setting-profile-label"
+                    htmlFor="setting-profile"
+                    className="mb-1.5 block text-xs font-medium text-[var(--text-secondary)]"
+                  >
+                    Default Profile
+                  </label>
+                  <Controller
+                    control={form.control}
+                    name="profile"
+                    render={({ field }) => (
+                      <SelectField
+                        id="setting-profile"
+                        ariaLabelledBy="setting-profile-label"
+                        value={field.value}
+                        onValueChange={field.onChange}
+                        options={PROFILE_OPTIONS}
+                      />
+                    )}
+                  />
+                </div>
+
+                <div>
+                  <label
+                    id="setting-hardware-accel-label"
+                    htmlFor="setting-hardware-accel"
+                    className="mb-1.5 block text-xs font-medium text-[var(--text-secondary)]"
+                  >
+                    Hardware Acceleration
+                  </label>
+                  <Controller
+                    control={form.control}
+                    name="hardwareAcceleration"
+                    render={({ field }) => (
+                      <SelectField
+                        id="setting-hardware-accel"
+                        ariaLabelledBy="setting-hardware-accel-label"
+                        value={field.value}
+                        onValueChange={field.onChange}
+                        options={ACCEL_OPTIONS}
+                      />
+                    )}
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="setting-max-memory"
+                    className="mb-1.5 block text-xs font-medium text-[var(--text-secondary)]"
+                  >
+                    Memory Limit (MB)
+                  </label>
+                  <Input
+                    id="setting-max-memory"
+                    type="number"
+                    aria-invalid={Boolean(errors.maxMemoryMb)}
+                    aria-describedby={errors.maxMemoryMb ? "setting-max-memory-err" : undefined}
+                    className="font-mono-data"
+                    {...form.register("maxMemoryMb")}
+                  />
+                  {errors.maxMemoryMb ? (
+                    <p
+                      id="setting-max-memory-err"
+                      role="alert"
+                      className="mt-1 text-xs text-[var(--status-error)]"
+                    >
+                      {errors.maxMemoryMb.message}
+                    </p>
+                  ) : null}
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="setting-max-threads"
+                    className="mb-1.5 block text-xs font-medium text-[var(--text-secondary)]"
+                  >
+                    Max CPU Threads
+                  </label>
+                  <Input
+                    id="setting-max-threads"
+                    type="number"
+                    aria-invalid={Boolean(errors.maxCpuThreads)}
+                    aria-describedby={errors.maxCpuThreads ? "setting-max-threads-err" : undefined}
+                    className="font-mono-data"
+                    {...form.register("maxCpuThreads")}
+                  />
+                  {errors.maxCpuThreads ? (
+                    <p
+                      id="setting-max-threads-err"
+                      role="alert"
+                      className="mt-1 text-xs text-[var(--status-error)]"
+                    >
+                      {errors.maxCpuThreads.message}
+                    </p>
+                  ) : null}
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="setting-frame-interval"
+                    className="mb-1.5 block text-xs font-medium text-[var(--text-secondary)]"
+                  >
+                    Frame Sampling Interval (seconds)
+                  </label>
+                  <Input
+                    id="setting-frame-interval"
+                    type="number"
+                    step="0.5"
+                    aria-invalid={Boolean(errors.frameIntervalSeconds)}
+                    aria-describedby={
+                      errors.frameIntervalSeconds ? "setting-frame-interval-err" : undefined
+                    }
+                    className="font-mono-data"
+                    {...form.register("frameIntervalSeconds")}
+                  />
+                  {errors.frameIntervalSeconds ? (
+                    <p
+                      id="setting-frame-interval-err"
+                      role="alert"
+                      className="mt-1 text-xs text-[var(--status-error)]"
+                    >
+                      {errors.frameIntervalSeconds.message}
+                    </p>
+                  ) : null}
+                </div>
+              </div>
+            </section>
+
+            <SaveBar
+              savedNotice={savedNotice}
+              isSaving={saveMutation.isPending}
+              disabled={!getBridge().isDesktopRuntime()}
+            />
+          </TabsContent>
+
+          {/* TAB 2: STORAGE & PRIVACY (Hairline macOS Preference List — zero nested boxes) */}
+          <TabsContent value="privacy" className="space-y-6">
+            <section>
+              <h2 className="text-sm font-semibold text-[var(--text-primary)]">
+                Files &amp; Offline Privacy
+              </h2>
+              <div className="mt-3 divide-y divide-[var(--border-subtle)] border-y border-[var(--border-subtle)]">
+                <Controller
+                  control={form.control}
+                  name="copyImportedVideos"
+                  render={({ field }) => (
+                    <PreferenceRow
+                      title="Copy videos into managed storage"
+                      description="Off by default. Imported clips remain in their original folder."
+                      checked={field.value}
+                      onCheckedChange={field.onChange}
+                    />
+                  )}
+                />
+                <Controller
+                  control={form.control}
+                  name="autoCleanTemp"
+                  render={({ field }) => (
+                    <PreferenceRow
+                      title="Clean temporary scratch files automatically"
+                      description="Deletes ephemeral working files as soon as an inspection completes."
+                      checked={field.value}
+                      onCheckedChange={field.onChange}
+                    />
+                  )}
+                />
+                <Controller
+                  control={form.control}
+                  name="onlineDiscoveryEnabled"
+                  render={({ field }) => (
+                    <PreferenceRow
+                      title="Allow optional online source lookup"
+                      description="Off by default. Core analysis runs strictly offline without uploading video files."
+                      checked={field.value}
+                      onCheckedChange={field.onChange}
+                    />
+                  )}
+                />
+                <Controller
+                  control={form.control}
+                  name="telemetryEnabled"
+                  render={({ field }) => (
+                    <PreferenceRow
+                      title="Diagnostic analytics"
+                      description="Off by default. Kakapo VG collects no background telemetry."
+                      checked={field.value}
+                      onCheckedChange={field.onChange}
+                    />
+                  )}
+                />
+              </div>
+            </section>
+
+            <SaveBar
+              savedNotice={savedNotice}
+              isSaving={saveMutation.isPending}
+              disabled={!getBridge().isDesktopRuntime()}
+            />
+          </TabsContent>
+        </form>
+
+        {/* TAB 3: ENGINE & BACKUP */}
+        <TabsContent value="engine" className="space-y-8">
+          <section className="space-y-4">
+            <div className="flex items-center justify-between gap-4">
+              <h2 className="text-sm font-semibold text-[var(--text-primary)]">
+                Local Engine &amp; Hardware
+              </h2>
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                disabled={restartMutation.isPending || !getBridge().isDesktopRuntime()}
+                onClick={() => restartMutation.mutate()}
+              >
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                Restart Local Engine
+              </Button>
+            </div>
+
+            {restartMutation.isError ? (
+              <ErrorBanner
+                title="Engine restart failed"
+                message={(restartMutation.error as IpcClientError).message}
+              />
+            ) : null}
+
+            {diag ? (
+              <dl className="divide-y divide-[var(--border-subtle)] border-y border-[var(--border-subtle)] text-xs">
+                <InfoRow
+                  label="Platform"
+                  value={`${diag.hardware.os} (${diag.hardware.architecture})`}
+                />
+                <InfoRow
+                  label="CPU Cores"
+                  value={`${diag.hardware.cpu_physical_cores} physical / ${diag.hardware.cpu_logical_cores} logical`}
+                />
+                <InfoRow
+                  label="Available Memory"
+                  value={`${diag.hardware.available_ram_mb} / ${diag.hardware.total_ram_mb} MB`}
+                />
+                <InfoRow
+                  label="Media Inspector"
+                  value={diag.hardware.ffprobe.available ? "Ready" : "Unavailable"}
+                />
+                <InfoRow label="Local Database Size" value={formatBytes(diag.db_size_bytes)} />
+                <InfoRow label="Schema Revision" value={diag.schema_revision} />
+              </dl>
+            ) : (
+              <p className="text-xs text-[var(--text-muted)]">
+                Hardware diagnostics appear when running inside the Kakapo VG desktop application.
+              </p>
+            )}
+          </section>
+
+          <section className="space-y-3 border-t border-[var(--border-subtle)] pt-6">
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div>
+                <h2 className="text-sm font-semibold text-[var(--text-primary)]">
+                  Library Backup
+                </h2>
+                <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+                  Creates a verified local snapshot of your library catalog, metadata, and history.
+                </p>
+              </div>
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                disabled={backupMutation.isPending || !getBridge().isDesktopRuntime()}
+                onClick={() => backupMutation.mutate()}
+              >
+                <DatabaseBackup className="h-3.5 w-3.5" aria-hidden="true" />
+                Create Backup
+              </Button>
+            </div>
+
+            {backupMutation.isError ? (
+              <ErrorBanner
+                title="Backup failed"
+                message={(backupMutation.error as IpcClientError).message}
+              />
+            ) : null}
+
+            {backupResult ? (
+              <div
+                aria-live="polite"
+                className="flex flex-wrap items-center justify-between gap-3 rounded-md bg-[var(--bg-surface)] px-3.5 py-2.5 text-xs border border-[var(--border-subtle)]"
+              >
+                <div className="min-w-0 space-y-0.5">
+                  <StatusDot
+                    tone={backupResult.ok ? "ok" : "warn"}
+                    label={`Backup verified (${formatBytes(backupResult.size)})`}
+                  />
+                  <div className="font-mono-data truncate text-[11px] text-[var(--text-muted)]">
+                    {backupResult.path}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyBackupPath()}
+                  className="inline-flex shrink-0 items-center gap-1 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                >
+                  {copiedBackup ? (
+                    <>
+                      <Check className="h-3.5 w-3.5 text-[var(--status-ok)]" aria-hidden="true" />
+                      Copied
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                      Copy Path
+                    </>
+                  )}
+                </button>
+              </div>
+            ) : null}
+          </section>
+        </TabsContent>
+      </Tabs>
+    </div>
+  );
+}
+
+function SaveBar({
+  savedNotice,
+  isSaving,
+  disabled,
+}: {
+  savedNotice: string | null;
+  isSaving: boolean;
+  disabled: boolean;
+}) {
+  return (
+    <div className="flex items-center justify-between border-t border-[var(--border-subtle)] pt-4">
+      <div aria-live="polite" className="text-xs">
+        {savedNotice ? <StatusDot tone="ok" label={savedNotice} /> : null}
+      </div>
+      <Button type="submit" size="sm" disabled={isSaving || disabled}>
+        <Save className="h-3.5 w-3.5" aria-hidden="true" />
+        Save Preferences
+      </Button>
+    </div>
+  );
+}
+
+function PreferenceRow({
+  title,
+  description,
+  checked,
+  onCheckedChange,
+}: {
+  title: string;
+  description: string;
+  checked: boolean;
+  onCheckedChange: (val: boolean) => void;
+}) {
+  return (
+    <div className="flex items-center justify-between gap-6 py-3.5">
+      <div>
+        <div className="text-sm font-medium text-[var(--text-primary)]">{title}</div>
+        <div className="mt-0.5 text-xs text-[var(--text-muted)]">{description}</div>
+      </div>
+      <Switch checked={checked} onCheckedChange={onCheckedChange} aria-label={title} />
+    </div>
+  );
+}
+
+function InfoRow({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="flex items-center justify-between gap-4 py-2.5">
+      <dt className="text-[var(--text-muted)]">{label}</dt>
+      <dd className="font-mono-data text-right text-[var(--text-primary)]">{value}</dd>
+    </div>
+  );
+}

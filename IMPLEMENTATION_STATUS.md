@@ -1,0 +1,53 @@
+# Kakapo VG — Implementation Status
+
+**Last Updated:** 2026-12-28  
+**Active Milestone:** **M1 — Desktop Foundation (`VERIFIED`)** → Ready to plan **M2 — Video Processing**
+
+### Status Legend
+- `NOT STARTED` — Planned in roadmap, no code authored.
+- `PLANNED` — Architecture, schema, and acceptance criteria defined.
+- `IN PROGRESS` — Implementation actively underway.
+- `IMPLEMENTED` — Code written, pending verification.
+- `TESTED` — Automated tests executed and passing locally.
+- `VERIFIED` — Full milestone acceptance criteria met and recorded in `TEST_REPORT.md`.
+- `BLOCKED` — Blocked by external prerequisite (details noted).
+
+---
+
+## Milestone Overview
+
+| Milestone | Name | Status | Notes |
+|---|---|---|---|
+| **M1** | Desktop Foundation | `VERIFIED` | `./scripts/verify_m1.sh` exited `0` across Python (16/16 pytest, ruff, mypy strict), Frontend (3/3 Vitest, tsc, Vite build), and Rust (`cargo clippy -D warnings`, 3/3 `cargo test`, `cargo build`); live `npm run tauri dev` macOS desktop launch verified with authenticated sidecar handshake |
+| M2 | Video Processing | `PLANNED` | Unlocked now that M1 passed automated + live desktop launch verification |
+| M3 | Scene Detection | `PLANNED` | Gated on M2 |
+| M4 | Visual AI | `PLANNED` | Vision-only OpenCLIP ViT-B/32 (MIT) + SigLIP Base (Apache 2.0) finalized (ADR-002, ADR-003) |
+| M5 | Reference Library | `PLANNED` | USearch local vector index finalized (ADR-004) |
+| M6 | Audio Intelligence | `PLANNED` | Local offline Chromaprint inverted index finalized (ADR-005) |
+| M7 | Advanced Matching | `PLANNED` | Temporal alignment & transformation benchmark strategy defined |
+| M8 | Reporting | `PLANNED` | Explainable risk categories & mandatory limitation disclosures defined |
+| M9 | Online Discovery | `PLANNED` | Strictly optional, disabled by default |
+| M10 | Production Release | `PLANNED` | LGPL FFmpeg/Chromaprint, PyInstaller sidecar, macOS/Windows installers & CI defined |
+
+---
+
+## Feature Verification Matrix
+
+| Feature | Milestone | Status | Verification Evidence |
+|---|---|---|---|
+| Repository documentation & ADRs (13 root docs) | M1 | `VERIFIED` | All 13 required root markdown docs authored and updated with observed results |
+| Normalized 22-table SQLite schema + Alembic migrations | M1 | `VERIFIED` | `test_database.py` (4/4): all 22 tables, WAL mode, `PRAGMA foreign_keys = ON`, FK rejection, online backup + `PRAGMA integrity_check == ok` |
+| Authenticated loopback Python 3.12 sidecar + stdin token | M1 | `VERIFIED` | `test_security_auth.py` (6/6) + `test_sidecar_e2e.py` (1/1) + Rust `sidecar::tests` (1/1): `127.0.0.1` ephemeral port, stdin 256-bit token, `401` unauth rejection, `403` DNS rebinding Host guard, graceful shutdown & `SIGKILL` recovery |
+| 13-state job lifecycle + cancellation + crash recovery | M1 | `VERIFIED` | `test_job_lifecycle.py` (2/2): all 13 statuses, illegal jump rejection, cancel, interrupted-job recovery (`SIDECAR_INTERRUPTED`), and retry |
+| Local video import + FFprobe validation + streaming SHA-256 | M1 | `VERIFIED` | `test_media_import.py` (3/3): MP4/MKV/WebM + leading-dash filename import, duplicate SHA-256 detection, spoofed/corrupted/empty rejection, non-destructive record delete |
+| React + TS + Tailwind + shadcn/ui 6-view desktop UI + native drag-and-drop | M1 | `VERIFIED` | `tsc --noEmit` (0 errors), Vitest (3/3 passed), `vite build` clean bundle, Tauri `onDragDropEvent` wired behind `KakapoVgBridge` |
+| Tauri 2 Rust host + sidecar supervisor + IPC commands | M1 | `VERIFIED` | `cargo clippy --all-targets -- -D warnings` (0 warnings), `cargo test` (3/3 passed), `cargo build` succeeded, live `npm run tauri dev` launched native macOS app connected to `127.0.0.1` sidecar |
+| FFmpeg thumbnails, preview & keyframe extraction | M2 | `PLANNED` | — |
+| PySceneDetect scene segmentation | M3 | `PLANNED` | — |
+| Perceptual hashes (pHash/dHash/histogram) & ONNX CLIP embeddings | M4 | `PLANNED` | — |
+| USearch reference library, collections & incremental indexing | M5 | `PLANNED` | — |
+| Chromaprint local audio fingerprinting & segment alignment | M6 | `PLANNED` | — |
+| Temporal sequence alignment & transformation robustness | M7 | `PLANNED` | — |
+| Explainable risk engine, comparison timeline, PDF export & batch scans | M8 | `PLANNED` | — |
+| Optional user-triggered online discovery | M9 | `PLANNED` | — |
+| Signed macOS DMG & Windows MSI/NSIS installers | M10 | `PLANNED` | — |

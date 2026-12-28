@@ -1,0 +1,40 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Frontend builds
+dist/
+dist-ssr/
+*.local
+
+# Rust / Tauri
+src-tauri/target/
+src-tauri/gen/
+src-tauri/binaries/*
+!src-tauri/binaries/.gitkeep
+
+# Python engine
+engine/.venv/
+engine/.pytest_cache/
+engine/.mypy_cache/
+engine/.ruff_cache/
+engine/build/
+engine/dist/
+engine/*.egg-info/
+**/__pycache__/
+*.py[cod]
+
+# Local runtime data & test artifacts
+.kakapo-vg-dev/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite3
+
+# Secrets & environment
+.env
+.env.*
+
+# OS
+.DS_Store
+Thumbs.db

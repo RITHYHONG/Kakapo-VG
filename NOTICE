@@ -1,0 +1,9 @@
+Kakapo VG
+Copyright 2026 Kakapo VG Contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Third-party libraries, pretrained model weights, and external media binaries
+(including LGPLv2.1+ FFmpeg/FFprobe and Chromaprint subprocess tools) carry
+their own license terms. See THIRD_PARTY_LICENSES.md for the full compliance
+and attribution matrix.

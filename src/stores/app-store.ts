@@ -1,0 +1,94 @@
+import { create } from "zustand";
+import type { NavSection, VideoRole } from "@/types/ipc";
+
+export type ThemeMode = "dark" | "light";
+export type LibraryViewMode = "table" | "grid";
+
+interface AppStoreState {
+  activeSection: NavSection;
+  theme: ThemeMode;
+  selectedVideoId: string | null;
+  selectedJobId: string | null;
+  libraryViewMode: LibraryViewMode;
+  librarySearch: string;
+  libraryRoleFilter: "all" | VideoRole;
+  historyStatusFilter: string;
+  diagnosticsOpen: boolean;
+  pendingDroppedPaths: string[];
+  setActiveSection: (section: NavSection) => void;
+  setTheme: (theme: ThemeMode) => void;
+  toggleTheme: () => ThemeMode;
+  selectVideo: (videoId: string | null, navigateToResults?: boolean) => void;
+  selectJob: (jobId: string | null, navigateToHistory?: boolean) => void;
+  setLibraryViewMode: (mode: LibraryViewMode) => void;
+  setLibrarySearch: (search: string) => void;
+  setLibraryRoleFilter: (role: "all" | VideoRole) => void;
+  setHistoryStatusFilter: (status: string) => void;
+  setDiagnosticsOpen: (open: boolean) => void;
+  queueDroppedPaths: (paths: string[]) => void;
+  consumeDroppedPaths: () => string[];
+}
+
+function applyThemeToDocument(theme: ThemeMode): void {
+  if (typeof document === "undefined") return;
+  document.documentElement.classList.toggle("dark", theme === "dark");
+}
+
+export const useAppStore = create<AppStoreState>((set, get) => ({
+  activeSection: "dashboard",
+  theme: "dark",
+  selectedVideoId: null,
+  selectedJobId: null,
+  libraryViewMode: "table",
+  librarySearch: "",
+  libraryRoleFilter: "all",
+  historyStatusFilter: "all",
+  diagnosticsOpen: false,
+  pendingDroppedPaths: [],
+
+  setActiveSection: (activeSection) => set({ activeSection }),
+
+  setTheme: (theme) => {
+    applyThemeToDocument(theme);
+    set({ theme });
+  },
+
+  toggleTheme: () => {
+    const next: ThemeMode = get().theme === "dark" ? "light" : "dark";
+    applyThemeToDocument(next);
+    set({ theme: next });
+    return next;
+  },
+
+  selectVideo: (selectedVideoId, navigateToResults = false) =>
+    set((state) => ({
+      selectedVideoId,
+      activeSection: navigateToResults ? "results" : state.activeSection,
+    })),
+
+  selectJob: (selectedJobId, navigateToHistory = false) =>
+    set((state) => ({
+      selectedJobId,
+      activeSection: navigateToHistory ? "history" : state.activeSection,
+    })),
+
+  setLibraryViewMode: (libraryViewMode) => set({ libraryViewMode }),
+  setLibrarySearch: (librarySearch) => set({ librarySearch }),
+  setLibraryRoleFilter: (libraryRoleFilter) => set({ libraryRoleFilter }),
+  setHistoryStatusFilter: (historyStatusFilter) => set({ historyStatusFilter }),
+  setDiagnosticsOpen: (diagnosticsOpen) => set({ diagnosticsOpen }),
+
+  queueDroppedPaths: (paths) =>
+    set((state) => ({
+      pendingDroppedPaths: [...state.pendingDroppedPaths, ...paths],
+      activeSection: "scanner",
+    })),
+
+  consumeDroppedPaths: () => {
+    const queued = get().pendingDroppedPaths;
+    if (queued.length > 0) {
+      set({ pendingDroppedPaths: [] });
+    }
+    return queued;
+  },
+}));

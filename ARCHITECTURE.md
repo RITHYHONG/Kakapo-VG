@@ -1,0 +1,190 @@
+# Kakapo VG — System Architecture
+
+## 1. Architectural Overview
+
+Kakapo VG uses a **three-tier local desktop architecture** that strictly separates native OS/security boundaries, reactive presentation, and CPU/NPU-intensive media + ML workloads:
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│                        Tauri 2 Desktop Application                      │
+│                                                                         │
+│  ┌───────────────────────────────┐    ┌──────────────────────────────┐  │
+│  │   React + TypeScript WebView  │    │       Rust Host Core         │  │
+│  │  - Dashboard / Scanner / etc. │    │  - Window & Tray Lifecycle   │  │
+│  │  - Zustand + TanStack Query   │───▶│  - Native File Dialogs       │  │
+│  │  - Zod Contract Validation    │◀───│  - Path Allowlist Guard      │  │
+│  │  - Zero direct FS/HTTP access │IPC │  - Sidecar Process Supervisor│  │
+│  └───────────────────────────────┘    │  - CSPRNG Token Generator    │  │
+│                                       │  - Authenticated HTTP Client │  │
+│                                       └──────────────┬───────────────┘  │
+└──────────────────────────────────────────────────────┼──────────────────┘
+                                                       │
+                             127.0.0.1:<ephemeral_port>│
+                             X-KakapoVG-Token (256-bit)│
+                             X-Request-ID / Corr-ID    │
+                                                       ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│                   Managed Python 3.12 Sidecar Engine                    │
+│  ┌──────────────────┐  ┌──────────────────┐  ┌───────────────────────┐  │
+│  │ FastAPI Local IPC│  │ Job Orchestrator │  │ Media / AI / Audio    │  │
+│  │ - Loopback Guard │  │ - 13-State FSM   │  │ - FFprobe / FFmpeg    │  │
+│  │ - Constant-Time  │  │ - Cooperative    │  │ - PySceneDetect (M3)  │  │
+│  │   Token Verify   │  │   Cancellation   │  │ - ONNX CLIP/SigLIP(M4)│  │
+│  │ - Strict Allow-  │  │ - Crash Recovery │  │ - USearch Index (M5)  │  │
+│  │   listed Routes  │  │   on Startup     │  │ - Chromaprint (M6)    │  │
+│  └────────┬─────────┘  └────────┬─────────┘  └───────────┬───────────┘  │
+│           └─────────────────────┼────────────────────────┘              │
+│                                 ▼                                       │
+│  ┌──────────────────────────────────────────────────────────────────┐   │
+│  │        SQLite (WAL, FK=ON) + Versioned Local Artifact Store       │   │
+│  │  - kakapo_vg.db (22 normalized tables via SQLAlchemy 2 + Alembic) │   │
+│  │  - artifacts/frames/ | artifacts/embeddings/ | artifacts/indexes/│   │
+│  └──────────────────────────────────────────────────────────────────┘   │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+### Why This Separation Exists
+1. **Privilege Minimization:** The React WebView never receives direct arbitrary filesystem permissions or the sidecar HTTP bearer secret. Every privileged action crosses an explicit, audited Rust `#[tauri::command]`.
+2. **Process Isolation & Memory Reclamation:** Heavy video decoding, NumPy buffers, and ONNX Runtime sessions live inside the Python sidecar. On crashes or memory pressure, Rust cleanly terminates and restarts the sidecar without crashing the UI or corrupting SQLite.
+3. **Cross-Platform Consistency:** Rust handles platform-specific process supervision (macOS POSIX signals vs. Windows Job Objects), app data directories, and native dialogs, while Python provides a unified media/AI runtime across macOS `arm64` and Windows `x64`.
+
+---
+
+## 2. Component Ownership Boundaries
+
+### 2.1 Rust / Tauri Host (`src-tauri/`)
+- **Lifecycle:** Starts sidecar lazily or on boot, performs authenticated readiness handshake, registers graceful shutdown on `RunEvent::ExitRequested` / `Exit`.
+- **Process Supervision (`sidecar.rs`):**
+  - Generates a 32-byte (256-bit) cryptographically secure random hex token (`OsRng` / `getrandom`) per sidecar instance.
+  - Launches Python sidecar (dev: workspace `.venv` Python; prod: PyInstaller-bundled Tauri `externalBin` sidecar).
+  - Delivers bootstrap configuration (`auth_token`, `data_dir`, `db_path`, `parent_pid`) over **stdin JSON** and immediately closes stdin so secrets never appear in `argv`, environment dumps, or process tables.
+  - Reads the single-line JSON readiness handshake from stdout: `{"event":"ready","host":"127.0.0.1","port":54321,"pid":1234,"version":"0.1.0"}`.
+  - Monitors child exit status and provides automatic/explicit crash recovery with bounded backoff.
+  - On shutdown, sends authenticated `POST /v1/system/shutdown`, waits up to 3 seconds for clean exit, then forcefully kills the process if hung.
+- **IPC Bridge (`ipc.rs` & `commands.rs`):**
+  - Attaches `X-KakapoVG-Token`, `X-Request-ID`, and `X-Correlation-ID` to every request.
+  - Enforces per-operation timeouts (e.g., 5 s health, 120 s large-file import/hash, 30 s DB query).
+  - Maintains a canonicalized user-approved file allowlist populated from native file dialogs and drag-and-drop drop events.
+
+### 2.2 React / TypeScript UI (`src/`)
+- **Routing & Views:** Single-window desktop workspace with 6 top-level views:
+  1. **Dashboard** — live metrics from SQLite, engine health, index status, recent imports/scans.
+  2. **Video Scanner** — local video picker + drag-and-drop, FFprobe metadata display, profile selection (`Eco` / `Balanced` / `Performance`), job status & cancellation.
+  3. **Analysis Results** — explainable match & evidence workspace (M1 inspects imported video metadata & job audit trail; M4–M8 populate visual/audio/temporal comparison timeline).
+  4. **Reference Library** — searchable grid/list view of imported reference videos & collections (M1 shows imported videos; M5 adds vector indexing & collections).
+  5. **Scan History** — chronological ledger of all scan jobs, states, durations, errors, and state-transition event logs.
+  6. **Settings** — persisted application settings, resource limits, hardware diagnostics, privacy guardrails, storage management, and sidecar lifecycle controls.
+- **State Management:**
+  - `TanStack Query` for all backend read/write state, cache invalidation, and polling/subscriptions.
+  - `Zustand` for local UI state (active view, theme, selected video/job IDs).
+  - `React Hook Form` + `Zod` for all validated configuration forms.
+
+### 2.3 Python Local Engine (`engine/kakapo_vg_engine/`)
+- **Strict Loopback Server:** Uvicorn + FastAPI bound solely to `127.0.0.1` on port `0` (ephemeral OS-assigned port). Never binds `0.0.0.0` or `::`.
+- **Auth & Anti-DNS-Rebinding Middleware (`security/auth.py`):**
+  - Verifies remote client IP is `127.0.0.1`.
+  - Verifies HTTP `Host` header matches `127.0.0.1:<bound_port>`.
+  - Verifies `X-KakapoVG-Token` on **every** route (including `/v1/health`) via `hmac.compare_digest`.
+- **Database Layer (`db/`):**
+  - SQLAlchemy 2.0 ORM over SQLite in `WAL` mode with `PRAGMA foreign_keys = ON`, `PRAGMA synchronous = NORMAL`, and `PRAGMA busy_timeout = 5000`.
+  - Alembic migrations executed automatically on engine startup before serving requests.
+- **Media Validation (`media/`):**
+  - Safe `subprocess.run([...], shell=False)` invocation of `ffprobe` / `ffmpeg` with explicit `--` or `file:` URI guarding, strict timeouts, and no shell interpolation.
+  - Validates actual container/video streams (never trusts filename extension alone).
+  - Computes streaming SHA-256 checksums in 1 MiB chunks so 10 GB+ video files consume constant O(1) RAM.
+
+---
+
+## 3. Typed IPC Contract Specification
+
+Every IPC exchange uses a uniform envelope verified by Pydantic v2 (Python), Serde (Rust), and Zod (TypeScript):
+
+### Response Envelope
+```json
+{
+  "ok": true,
+  "request_id": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
+  "correlation_id": "550e8400-e29b-41d4-a716-446655440000",
+  "operation": "video.import",
+  "timestamp_utc": "2026-12-28T07:00:00Z",
+  "data": { "...": "..." },
+  "error": null
+}
+```
+
+### Error Envelope
+```json
+{
+  "ok": false,
+  "request_id": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
+  "correlation_id": "550e8400-e29b-41d4-a716-446655440000",
+  "operation": "video.import",
+  "timestamp_utc": "2026-12-28T07:00:00Z",
+  "data": null,
+  "error": {
+    "code": "INVALID_MEDIA_FILE",
+    "message": "The selected file does not contain a valid decodable video stream.",
+    "retryable": false,
+    "details": { "reason": "no_video_stream" }
+  }
+}
+```
+
+### Allowlisted M1 Operations
+| Operation | HTTP Method & Path | Timeout | Description |
+|---|---|---|---|
+| `system.health` | `GET /v1/health` | 5 s | Authenticated liveness, engine version, DB schema version, hardware summary |
+| `system.diagnostics` | `GET /v1/diagnostics` | 10 s | OS/CPU/RAM/EP probe, FFmpeg/FFprobe availability, DB path & size, active jobs |
+| `system.shutdown` | `POST /v1/system/shutdown` | 5 s | Graceful cancellation of active jobs and clean server stop |
+| `dashboard.stats` | `GET /v1/dashboard/stats` | 10 s | Real SQLite counts (videos, references, jobs, matches, review queue, index health) |
+| `video.import` | `POST /v1/videos/import` | 120 s | Validates media via FFprobe, streams SHA-256, persists video + metadata + job events |
+| `video.list` | `GET /v1/videos` | 10 s | Lists imported videos with role/search filtering and metadata |
+| `video.get` | `GET /v1/videos/{video_id}` | 10 s | Fetches full video record, technical metadata, assets, and related jobs |
+| `video.delete` | `DELETE /v1/videos/{video_id}` | 15 s | Removes database record and managed artifacts (never deletes user's original source file) |
+| `job.list` | `GET /v1/jobs` | 10 s | Lists scan/import jobs with pagination and status filtering |
+| `job.get` | `GET /v1/jobs/{job_id}` | 10 s | Returns job record plus ordered `scan_job_events` timeline |
+| `job.cancel` | `POST /v1/jobs/{job_id}/cancel` | 10 s | Requests cooperative cancellation and transitions active job to `CANCELLED` |
+| `job.retry` | `POST /v1/jobs/{job_id}/retry` | 120 s | Creates a fresh retry attempt for a `FAILED` or `CANCELLED` job |
+| `settings.get` | `GET /v1/settings` | 10 s | Reads persisted `application_settings` key-value configuration |
+| `settings.update` | `PUT /v1/settings` | 10 s | Validates and atomically updates persisted settings |
+| `database.backup` | `POST /v1/database/backup` | 30 s | Uses SQLite online backup API (`sqlite3.Connection.backup`) to snapshot DB |
+
+---
+
+## 4. Storage Layout (Outside Workspace / User App Data Dir)
+
+At runtime, Kakapo VG stores state in the OS-standard application data directory (configurable in Settings and overridable via `KAKAPO_VG_DATA_DIR` for isolated tests):
+- **macOS:** `~/Library/Application Support/com.kakapovg.desktop/`
+- **Windows:** `%LOCALAPPDATA%\Kakapo VG\`
+
+```
+<data_dir>/
+├── db/
+│   ├── kakapo_vg.db           # Primary SQLite database (WAL)
+│   └── backups/              # Timestamped consistent SQLite backups
+├── artifacts/
+│   ├── thumbnails/           # Generated preview thumbnails (M2)
+│   ├── frames/               # Extracted keyframes organized by video_id (M2/M3)
+│   ├── embeddings/           # Memory-mapped float16/float32 .npy / .bin tensors (M4)
+│   ├── indexes/              # Versioned USearch vector index files (M5)
+│   └── reports/              # Exported PDF reports (M8)
+├── models/                   # Verified ONNX model weights with SHA-256 manifests (M4)
+├── temp/                     # Ephemeral per-job scratch directories cleaned on finish
+└── logs/                     # Structured JSONL rotating logs with correlation IDs
+```
+
+User-imported videos are referenced by canonical path (`videos.source_path`) and **never moved or modified** unless the user explicitly opts into managed storage copy.
+
+---
+
+## 5. Cross-Platform Limitations & Mitigations
+
+| Area | macOS (Apple Silicon / Intel) | Windows 10/11 (x64) | Architectural Mitigation |
+|---|---|---|---|
+| WebView Engine | WKWebView (macOS 12+) | Microsoft Edge WebView2 (Chromium) | Restrict CSS/JS to Baseline Widely Available features or graceful fallbacks; verify visual parity on both engines |
+| Child Process Termination | POSIX `SIGTERM` → `SIGKILL`; orphan prevention via parent PID monitor | No POSIX `SIGTERM`; requires Windows Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) + HTTP shutdown | Authenticated `/v1/system/shutdown` + Rust process kill + Python parent-PID watchdog thread |
+| Path Semantics | Case-insensitive APFS by default, `/` separators, symlink `/var` → `/private/var` | Backslash separators, drive letters, UNC paths, 260-char legacy path limit, file locking on open handles | Always use `pathlib.Path` / `std::path::PathBuf`, canonicalize paths, close SQLite/file handles before delete/backup |
+| AI Acceleration | ONNX Runtime `CoreMLExecutionProvider` (ANE/GPU; silent CPU fallbacks on unsupported ops; slow first-run `.mlmodelc` compile) | ONNX Runtime `DmlExecutionProvider` via `onnxruntime-directml` (DirectX 12; `Memcpy` overhead; iGPU dispatch latency) | Static `224x224` vision-only ONNX graphs; probe EPs at startup; allow explicit CPU override; benchmark before claiming acceleration |
+| Vector Search Wheels | `faiss-cpu` pip wheels historically inconsistent on macOS `arm64`; `hnswlib` often triggers source builds | `hnswlib` frequently fails without MSVC Build Tools | Standardize on **USearch** (`usearch`, Apache 2.0) which publishes native macOS `arm64` and Windows `x64` wheels for Python 3.12 behind a `VectorIndex` interface |
+| Sidecar Packaging & Signing | PyInstaller binary in `src-tauri/binaries/` requires Hardened Runtime entitlements + recursive `codesign` + Apple Notarization | Authenticode `.pfx` signing via `signtool.exe` for both installer and sidecar `.exe` | Separate macOS/Windows CI workflows in M10; test clean-machine installs on both OSes |
+| FFmpeg / Chromaprint Licensing | Homebrew `ffmpeg` includes `--enable-gpl` (fine for local dev, **illegal** to bundle in proprietary commercial release) | Prebuilt "full" Windows FFmpeg builds are GPL | Compile/bundle strictly **LGPLv2.1+** FFmpeg and Chromaprint binaries without `--enable-gpl`/`--enable-nonfree` in M10; invoke strictly as external subprocesses |

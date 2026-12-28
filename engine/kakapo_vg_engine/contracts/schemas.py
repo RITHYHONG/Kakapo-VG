@@ -1,0 +1,256 @@
+"""Pydantic v2 schemas defining all Kakapo VG local IPC contracts."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from enum import StrEnum
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+def utc_now_iso() -> str:
+    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+
+class JobStatus(StrEnum):
+    QUEUED = "QUEUED"
+    INITIALIZING = "INITIALIZING"
+    EXTRACTING_METADATA = "EXTRACTING_METADATA"
+    EXTRACTING_FRAMES = "EXTRACTING_FRAMES"
+    DETECTING_SCENES = "DETECTING_SCENES"
+    GENERATING_EMBEDDINGS = "GENERATING_EMBEDDINGS"
+    ANALYZING_AUDIO = "ANALYZING_AUDIO"
+    SEARCHING_REFERENCES = "SEARCHING_REFERENCES"
+    MATCHING_SEGMENTS = "MATCHING_SEGMENTS"
+    GENERATING_REPORT = "GENERATING_REPORT"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+    CANCELLED = "CANCELLED"
+
+
+TERMINAL_JOB_STATUSES: frozenset[JobStatus] = frozenset(
+    {JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED}
+)
+
+
+class JobType(StrEnum):
+    IMPORT_METADATA = "import_metadata"
+    INDEX_REFERENCE = "index_reference"
+    ANALYZE_VIDEO = "analyze_video"
+    BATCH_ANALYZE = "batch_analyze"
+    REINDEX_LIBRARY = "reindex_library"
+
+
+class VideoRole(StrEnum):
+    QUERY = "query"
+    REFERENCE = "reference"
+
+
+class ProcessingProfile(StrEnum):
+    ECO = "eco"
+    BALANCED = "balanced"
+    PERFORMANCE = "performance"
+
+
+class RiskCategory(StrEnum):
+    LOW = "LOW"
+    MEDIUM = "MEDIUM"
+    HIGH = "HIGH"
+    REVIEW_REQUIRED = "REVIEW_REQUIRED"
+
+
+class EventLevel(StrEnum):
+    INFO = "info"
+    WARNING = "warning"
+    ERROR = "error"
+
+
+class ApiError(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    code: str
+    message: str
+    retryable: bool = False
+    details: dict[str, Any] | None = None
+
+
+class ApiEnvelope[T](BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    ok: bool
+    request_id: str
+    correlation_id: str
+    operation: str
+    timestamp_utc: str = Field(default_factory=utc_now_iso)
+    data: T | None = None
+    error: ApiError | None = None
+
+
+class HealthData(BaseModel):
+    status: str
+    engine_version: str
+    schema_revision: str
+    offline_mode: bool = True
+    pid: int
+    db_path: str
+    hardware_summary: dict[str, Any]
+
+
+class DiagnosticsData(BaseModel):
+    engine_version: str
+    schema_revision: str
+    pid: int
+    data_dir: str
+    db_path: str
+    db_size_bytes: int
+    active_job_count: int
+    recovered_job_count: int
+    hardware: dict[str, Any]
+    offline_enforced: bool = True
+
+
+class VideoImportRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    source_path: str = Field(min_length=1, max_length=4096)
+    role: VideoRole = VideoRole.QUERY
+    display_name: str | None = Field(default=None, max_length=255)
+    notes: str | None = Field(default=None, max_length=2000)
+    profile: ProcessingProfile = ProcessingProfile.BALANCED
+
+
+class VideoMetadataDTO(BaseModel):
+    duration_seconds: float | None = None
+    width: int | None = None
+    height: int | None = None
+    fps: float | None = None
+    video_codec: str | None = None
+    video_profile: str | None = None
+    pixel_format: str | None = None
+    audio_codec: str | None = None
+    audio_sample_rate: int | None = None
+    audio_channels: int | None = None
+    bitrate_bps: int | None = None
+    stream_count: int = 0
+    video_stream_count: int = 0
+    audio_stream_count: int = 0
+    has_audio: bool = False
+    creation_time_utc: str | None = None
+    ffprobe_version: str | None = None
+    extracted_at: str
+
+
+class VideoRecordDTO(BaseModel):
+    id: str
+    role: VideoRole
+    display_name: str
+    original_filename: str
+    source_path: str
+    file_size_bytes: int
+    sha256_checksum: str
+    mime_type: str | None = None
+    container_format: str | None = None
+    import_status: str
+    indexing_status: str
+    notes: str | None = None
+    created_at: str
+    updated_at: str
+    metadata: VideoMetadataDTO | None = None
+    duplicate_count: int = 0
+
+
+class VideoImportData(BaseModel):
+    video: VideoRecordDTO
+    job: JobRecordDTO
+    exact_duplicate_of_video_ids: list[str] = Field(default_factory=list)
+
+
+class VideoListData(BaseModel):
+    items: list[VideoRecordDTO]
+    total: int
+
+
+class DeleteVideoData(BaseModel):
+    deleted_video_id: str
+    source_file_preserved: bool = True
+
+
+class JobEventDTO(BaseModel):
+    id: int
+    job_id: str
+    from_status: str | None = None
+    to_status: str
+    level: str
+    message: str
+    progress_percent: float
+    details: dict[str, Any] | None = None
+    created_at: str
+
+
+class JobRecordDTO(BaseModel):
+    id: str
+    video_id: str | None = None
+    video_name: str | None = None
+    job_type: str
+    status: JobStatus
+    profile: ProcessingProfile
+    progress_percent: float
+    current_step_message: str | None = None
+    correlation_id: str
+    error_code: str | None = None
+    error_message: str | None = None
+    recoverable: bool = False
+    retry_of_job_id: str | None = None
+    started_at: str | None = None
+    completed_at: str | None = None
+    created_at: str
+    updated_at: str
+    events: list[JobEventDTO] = Field(default_factory=list)
+
+
+class JobListData(BaseModel):
+    items: list[JobRecordDTO]
+    total: int
+
+
+class DashboardStatsData(BaseModel):
+    total_videos: int
+    total_query_videos: int
+    total_reference_videos: int
+    total_scan_jobs: int
+    completed_jobs: int
+    failed_jobs: int
+    active_jobs: int
+    potential_matches: int
+    videos_requiring_review: int
+    index_health: str
+    active_index_count: int
+    recent_jobs: list[JobRecordDTO]
+    recent_videos: list[VideoRecordDTO]
+
+
+class SettingsData(BaseModel):
+    settings: dict[str, Any]
+    categories: dict[str, str]
+
+
+class SettingsUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    updates: dict[str, Any] = Field(min_length=1)
+
+
+class BackupData(BaseModel):
+    backup_path: str
+    size_bytes: int
+    integrity_check: str
+    created_at: str
+
+
+class ShutdownData(BaseModel):
+    shutting_down: bool = True
+    cancelled_jobs: int = 0
+
+
+VideoImportData.model_rebuild()

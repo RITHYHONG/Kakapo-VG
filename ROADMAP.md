@@ -1,0 +1,66 @@
+# Kakapo VG — Milestone Roadmap & Risk Register
+
+Implementation strictly follows sequential milestone verification. **No milestone begins until the previous milestone passes all acceptance criteria.**
+
+---
+
+## Milestone Plan (M1 – M10)
+
+### M1 — Desktop Foundation *(Current Milestone)*
+- **Scope:** Repository architecture & docs, Tauri 2 + Rust host, React + TypeScript + Vite + Tailwind + shadcn/ui shell with 6-section navigation, managed Python 3.12 sidecar with authenticated loopback IPC, complete 22-table SQLite schema via SQLAlchemy 2 + Alembic, 13-state job lifecycle + crash recovery, local video import via FFprobe + streaming SHA-256, persisted settings, diagnostics, and full M1 automated test suite.
+- **Acceptance Criteria:**
+  1. Desktop app architecture compiles cleanly and launches locally (Rust/Tauri verified once Rust toolchain is present; React + Python sidecar verified end-to-end).
+  2. Videos (MP4/MOV/AVI/MKV/WebM) are imported locally via real FFprobe inspection (spoofed/corrupted files rejected).
+  3. Metadata, checksums, settings, and job state transitions persist across restarts in SQLite with FK integrity.
+  4. Sidecar rejects all unauthenticated requests (`401`), handles graceful shutdown, and recovers interrupted jobs after unexpected termination.
+
+### M2 — Video Processing
+- **Scope:** FFmpeg thumbnail generation, video preview serving via safe Tauri asset protocol, configurable fixed/adaptive frame extraction (`extracted_frames`), background job execution queue with live progress streaming and cooperative cancellation, disk cleanup & storage quotas.
+- **Acceptance:** End-to-end offline thumbnail + keyframe extraction on multi-format videos with persisted frames and working job cancellation.
+
+### M3 — Scene Detection
+- **Scope:** PySceneDetect integration (`AdaptiveDetector`/`ContentDetector`), shot boundary persistence (`scenes`), scene-representative keyframe selection with near-duplicate pruning, scene timeline UI preview.
+- **Acceptance:** Accurate scene boundaries and representative keyframes persisted and visualized offline.
+
+### M4 — Visual AI
+- **Scope:** ONNX Runtime model manager with SHA-256 verification (`model_registry`/`model_versions`), OpenCLIP ViT-B/32 vision-only ONNX inference (CoreML/DirectML + CPU fallback), perceptual hashing (`pHash`/`dHash`/color histograms), disk-backed embedding storage (`frame_embeddings`), pairwise visual similarity evaluation.
+- **Acceptance:** Detects known visual matches between two local videos with verified RAM caps on 8 GB M2 hardware.
+
+### M5 — Reference Library
+- **Scope:** Versioned USearch vector index (`index_versions`), reference collections (`reference_collections`/`collection_videos`), incremental indexing (skip unchanged SHA-256 + model version), duplicate import detection, index integrity check, backup, and rebuild.
+- **Acceptance:** Query video searches cleanly against a multi-video local reference library with sub-linear retrieval latency and crash-safe index recovery.
+
+### M6 — Audio Intelligence
+- **Scope:** FFmpeg mono PCM extraction, Chromaprint sub-fingerprint generation (`audio_assets`/`audio_fingerprints`), local offline inverted index & offset-delta alignment, local audio reference library management.
+- **Acceptance:** Accurately identifies reused/matching audio segments against indexed local audio/video references with aligned timestamps, completely offline.
+
+### M7 — Advanced Matching
+- **Scope:** Temporal sequence alignment (RANSAC offset voting + bounded DTW), contiguous segment grouping (`match_segments`), transformation robustness (mirroring, border-trim cropping, resize, color grade, overlays, speed changes), multi-signal evidence aggregation (`match_evidence`), formal ground-truth accuracy benchmark suite.
+- **Acceptance:** Measurable precision/recall/FPR and temporal alignment accuracy documented per transformation type in `TEST_REPORT.md`.
+
+### M8 — Reporting
+- **Scope:** Transparent risk classification engine (`LOW`/`MEDIUM`/`HIGH`/`REVIEW_REQUIRED`), interactive comparison timeline & side-by-side frame inspection UI, manual review notes, batch scanning queue, structured Markdown + PDF report generation (`reports`) with mandatory limitation disclosures.
+- **Acceptance:** User completes a full local investigation from import to exported PDF report with zero fabricated scores.
+
+### M9 — Online Discovery *(Strictly Optional, Disabled by Default)*
+- **Scope:** Explicit user-triggered external discovery: YouTube Data API v3 metadata search (user API key in OS Keychain), user-provided reference URL metadata checks, manual reverse-image search helper links from keyframes, optional AcoustID lookup with license disclosure, graceful offline/quota failure handling.
+- **Acceptance:** Online discovery assists manual investigation when explicitly triggered while zero network calls occur by default.
+
+### M10 — Production Release
+- **Scope:** Cross-platform macOS (DMG, Hardened Runtime, recursive sidecar `codesign`, Apple Notarization) and Windows (MSI/NSIS, Authenticode signing) packaging, LGPL-only FFmpeg/Chromaprint bundling, PyInstaller sidecar freezing, GitHub Actions macOS+Windows CI, SBOM + third-party notices, clean-machine install & crash-recovery audits.
+- **Acceptance:** Installs and operates reliably on clean macOS and Windows machines within documented resource bounds.
+
+---
+
+## Major Technical Risk Register
+
+| ID | Risk | Severity | Impacted Milestones | Mitigation |
+|---|---|---|---|---|
+| R1 | **8 GB RAM OOM on Apple M2** when decoding HD/4K video alongside ONNX inference & vector index | High | M2, M4, M5, M7 | Vision-only ONNX towers (FP16/INT8), strict single-model residency, micro-batching, streaming FFmpeg decode, memory-mapped USearch indexes, Eco/Balanced profiles |
+| R2 | **FFmpeg / Chromaprint GPL license contamination** from system/Homebrew builds | Critical | M6, M10 | Never bundle Homebrew FFmpeg; build/package verified LGPLv2.1+ binaries without `--enable-gpl`/`--enable-nonfree`; external subprocess invocation only |
+| R3 | **CoreML / DirectML silent operator fallback or slow startup** | High | M4, M10 | Static `224×224` vision graphs, startup EP self-test benchmark, `.mlmodelc` cache persistence, explicit CPU fallback toggle |
+| R4 | **PyInstaller + Tauri 2 macOS Gatekeeper / Notarization rejection** of nested `.dylib`s inside sidecar | High | M10 | Dedicated Hardened Runtime `entitlements.plist`, recursive pre-bundle `codesign` script, early macOS notarization dry-run on CI |
+| R5 | **High false-positive rate on semantically similar but unrelated footage** (e.g., two different videos of the same city/person) | High | M4, M7, M8 | Multi-layer verification (pHash + CLIP + mandatory temporal sequence alignment), explicit benchmark dataset with "different footage, same subject" negative controls, conservative `REVIEW_REQUIRED` / `MEDIUM` risk separation |
+| R6 | **Orphaned Python sidecar processes** surviving desktop app force-quit | Medium | M1, M10 | Rust `Exit` hook + authenticated `/v1/system/shutdown` + Windows Job Objects + Python parent-PID watchdog thread |
+| R7 | **Cross-platform path / file-locking discrepancies** (Windows open file handles blocking SQLite backup or temp cleanup) | Medium | M1–M10 | Use SQLite online backup API, explicit session/file handle context managers, Windows CI runner testing from M1 onward |
+| R8 | **Missing local Rust toolchain during initial dev setup** | Medium | M1 | Clearly surface Rust prerequisite (`rustup`), keep `src-tauri` code cleanly structured and ready for `cargo test` / `tauri dev` as soon as Rust is installed |

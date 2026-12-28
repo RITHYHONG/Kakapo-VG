@@ -1,0 +1,78 @@
+pub mod commands;
+pub mod error;
+pub mod ipc;
+pub mod security;
+pub mod sidecar;
+
+use tauri::{Manager, RunEvent};
+use tracing::warn;
+
+use crate::commands::AppState;
+use crate::ipc::EngineClient;
+use crate::sidecar::{resolve_workspace_engine_dir, SidecarManager};
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "kakapo_vg_lib=info".into()),
+        )
+        .init();
+
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
+        .setup(|app| {
+            let data_dir = app
+                .path()
+                .app_data_dir()
+                .unwrap_or_else(|_| std::env::temp_dir().join("kakapo-vg-data"));
+            let engine_dir = resolve_workspace_engine_dir();
+
+            let sidecar = SidecarManager::new(data_dir, engine_dir);
+            let client = EngineClient::new().expect("Failed to initialize loopback HTTP client");
+
+            let startup_sidecar = sidecar.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(err) = startup_sidecar.ensure_running().await {
+                    warn!("Deferred sidecar startup warning: {err}");
+                }
+            });
+
+            app.manage(AppState { sidecar, client });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::get_sidecar_status,
+            commands::restart_sidecar,
+            commands::get_health,
+            commands::get_diagnostics,
+            commands::get_dashboard_stats,
+            commands::import_video,
+            commands::list_videos,
+            commands::get_video,
+            commands::delete_video,
+            commands::list_jobs,
+            commands::get_job,
+            commands::cancel_job,
+            commands::retry_job,
+            commands::get_settings,
+            commands::update_settings,
+            commands::backup_database,
+        ])
+        .build(tauri::generate_context!())
+        .expect("Failed to build Kakapo VG desktop application");
+
+    app.run(|app_handle, event| {
+        if let RunEvent::Exit = event {
+            if let Some(state) = app_handle.try_state::<AppState>() {
+                let sidecar = state.sidecar.clone();
+                let client = state.client.clone();
+                tauri::async_runtime::block_on(async move {
+                    sidecar.shutdown(&client).await;
+                });
+            }
+        }
+    });
+}

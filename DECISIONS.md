@@ -1,0 +1,74 @@
+# Kakapo VG — Architecture Decision Records (ADRs)
+
+All major architectural, model, runtime, licensing, and storage decisions are recorded here with context, rationale, and tradeoffs.
+
+---
+
+## ADR-001: Tauri 2 + Rust Host Supervising a Local Python 3.12 Sidecar
+- **Status:** Accepted
+- **Context:** Kakapo VG requires native macOS/Windows desktop packaging, low idle memory (< 8 GB RAM baseline), strict local privacy, and rich Python CV/ML/audio tooling (PySceneDetect, OpenCV, ONNX Runtime, USearch, Chromaprint).
+- **Decision:** Use **Tauri 2 (Rust)** for window lifecycle, native OS dialogs, security boundaries, and process supervision, communicating with a managed **Python 3.12** sidecar over loopback (`127.0.0.1`) with an ephemeral port and 256-bit CSPRNG token passed via stdin.
+- **Consequences:** React never touches the filesystem or sidecar HTTP token directly; crashes in Python media decoding or ML inference do not take down the desktop shell and can be recovered cleanly. Requires platform-specific PyInstaller sidecar packaging and signing in M10.
+
+---
+
+## ADR-002: Reject Apple MobileCLIP Weights; Select OpenCLIP ViT-B/32 (MIT) + SigLIP Base (Apache 2.0) Vision-Only ONNX Towers
+- **Status:** Accepted
+- **Context:** Section 3.3 and Section 13 require fast, accurate local CLIP-family embeddings that run within an 8 GB RAM budget on Apple M2 and Windows x64 AND permit lawful commercial/desktop distribution.
+- **Research Findings (2026-12-28):**
+  - **Apple MobileCLIP official weights:** Code is MIT, **official pretrained weights are governed by the Apple Machine Learning Research Model Terms of Use (Research-Only / Non-Commercial)**. Rejected for Kakapo VG distribution.
+  - **OpenCLIP `ViT-B-32` (`laion2b_s34b_b79k`):** Released under the **MIT License**. Exporting **only the vision encoder** to static `224×224` ONNX halves size and memory (~335 MB FP32 / ~170 MB FP16 / ~88 MB INT8; ~350–600 MB runtime RAM) because Kakapo VG performs image-to-image matching and does not need the text tower.
+  - **Google `siglip-base-patch16-224`:** Released under **Apache 2.0** (commercially permissive with notices). Vision-only ONNX tower provides finer 16×16 patch resolution (768-dim) as an opt-in high-accuracy tier.
+- **Decision:** Standardize on vision-only ONNX exports of OpenCLIP ViT-B/32 (default Balanced/Eco) and SigLIP-base-patch16-224 (optional Performance/High-Accuracy), pinned by SHA-256 checksums in `model_versions`.
+
+---
+
+## ADR-003: ONNX Runtime Hardware Acceleration Policy (CoreML / DirectML + Mandatory CPU Fallback)
+- **Status:** Accepted
+- **Context:** Hardware acceleration varies across Apple Silicon (`CoreMLExecutionProvider`) and Windows DirectX 12 GPUs (`DmlExecutionProvider`).
+- **Research Findings:**
+  - CoreML EP silently falls back to CPU for unsupported quantized/dynamic ops and incurs slow first-run `.mlmodelc` compilation if input shapes fluctuate.
+  - DirectML EP can incur `Memcpy` penalties and perform slower than multi-threaded CPU on low-end iGPUs.
+- **Decision:** Always export **fixed static shapes** (`batch × 3 × 224 × 224`), cache CoreML compiled artifacts under `<data_dir>/models/cache/`, probe available EPs at runtime, never assume hardware acceleration succeeds, and provide deterministic `CPUExecutionProvider` fallback and user override in Settings.
+
+---
+
+## ADR-004: USearch (`usearch`) as Default Local Vector Index Behind a Swappable Interface
+- **Status:** Accepted
+- **Context:** M5 requires a fast, low-RAM, cross-platform local vector database for Python 3.12 on both macOS `arm64` and Windows `x64`.
+- **Research Findings:**
+  - `hnswlib` / `chroma-hnswlib` frequently lacks prebuilt wheels on minor Python releases and triggers C++/MSVC source build failures on Windows.
+  - `faiss-cpu` pip wheels have uneven macOS `arm64` support and external BLAS/MKL DLL sensitivity on Windows.
+  - `usearch` (Apache 2.0) ships reliable prebuilt Python 3.12 wheels for macOS `arm64` and Windows `x64`, supports ARM NEON / x86 AVX2 SIMD, memory-mapped zero-copy index loading (`view()`), and `f16` storage.
+- **Decision:** Use **USearch** behind an internal `VectorIndexBackend` protocol (`engine/kakapo_vg_engine/indexing/` in M5) so FAISS can be benchmarked or swapped without schema changes.
+
+---
+
+## ADR-005: Offline-First Local Chromaprint Matching (Decoupled from AcoustID Cloud API)
+- **Status:** Accepted
+- **Context:** AcoustID's public web service API prohibits uncontracted commercial use and requires internet connectivity.
+- **Decision:** Build local audio fingerprinting around **Chromaprint** raw 32-bit sub-fingerprints stored in SQLite (`audio_fingerprints`) and indexed in a local sub-fingerprint inverted index with offset-delta histogram alignment. Keep AcoustID external lookup strictly optional, disabled by default, and gated behind user-supplied credentials and terms notice.
+
+---
+
+## ADR-006: Strict LGPL Subprocess Isolation for FFmpeg & Chromaprint Releases
+- **Status:** Accepted
+- **Context:** Local Homebrew `ffmpeg` (`9.0.1`) is compiled with `--enable-gpl --enable-version3` (`libx264`, `libx265`), which cannot be bundled inside a non-GPL desktop installer.
+- **Decision:**
+  1. Invoke `ffmpeg`, `ffprobe`, and `fpcalc` **exclusively as external CLI subprocesses** (`shell=False`, never linked into Rust or Python).
+  2. During local development (M1–M9), allow system-installed `ffmpeg`/`ffprobe` with runtime version/license reporting in Diagnostics.
+  3. For M10 installers, compile/package strictly **LGPLv2.1+** builds (compiled without `--enable-gpl` and without `--enable-nonfree`), ship LGPL notices, allow user binary substitution, and host exact FFmpeg/Chromaprint source tarballs.
+
+---
+
+## ADR-007: Normalized 22-Table SQLite Schema from M1 with External Binary Artifact Storage
+- **Status:** Accepted
+- **Context:** Deferring schema tables causes risky mid-project migrations and risks breaking user reference libraries during upgrades.
+- **Decision:** Ship the full normalized 22-table schema in Alembic migration `0001_initial_schema.py` during M1 (with `PRAGMA foreign_keys = ON` and WAL mode). Store large artifacts (frames, float16/float32 embeddings, vector indexes, PDFs) as versioned files under `<data_dir>/artifacts/` referenced by relative path and SHA-256, never as JSON arrays inside SQLite.
+
+---
+
+## ADR-008: Python 3.12 (`>=3.11,<3.13`) Runtime Pin
+- **Status:** Accepted
+- **Context:** System macOS `/usr/bin/python3` is 3.9.6 (EOL/unsupported) while Homebrew's default `python3` is 3.14.2 (too new for ML/ONNX/OpenCV binary wheels). Both `3.11.14` and `3.12.14` are installed and managed via `uv`.
+- **Decision:** Target `requires-python = ">=3.11,<3.13"` and lock development & packaging to **CPython 3.12** via `uv`.

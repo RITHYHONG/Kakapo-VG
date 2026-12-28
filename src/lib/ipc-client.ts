@@ -1,0 +1,245 @@
+import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { z } from "zod";
+import {
+  BackupDataSchema,
+  DashboardStatsSchema,
+  DiagnosticsSchema,
+  JobListSchema,
+  JobRecordSchema,
+  SettingsDataSchema,
+  SidecarStatusSchema,
+  VideoImportResultSchema,
+  VideoListSchema,
+  VideoRecordSchema,
+  envelopeSchema,
+  type BackupData,
+  type DashboardStats,
+  type DiagnosticsData,
+  type JobList,
+  type JobRecord,
+  type ProcessingProfile,
+  type SettingsData,
+  type SidecarStatus,
+  type VideoImportResult,
+  type VideoList,
+  type VideoRecord,
+  type VideoRole,
+} from "@/types/ipc";
+
+export class IpcClientError extends Error {
+  readonly code: string;
+  readonly retryable: boolean;
+
+  constructor(code: string, message: string, retryable = false) {
+    super(message);
+    this.name = "IpcClientError";
+    this.code = code;
+    this.retryable = retryable;
+  }
+}
+
+export interface ImportVideoInput {
+  source_path: string;
+  role: VideoRole;
+  display_name?: string;
+  notes?: string;
+  profile?: ProcessingProfile;
+}
+
+export interface FileDropHandlers {
+  onHoverChange?: (active: boolean) => void;
+  onDropPaths: (paths: string[]) => void;
+}
+
+export interface KakapoVgBridge {
+  isDesktopRuntime(): boolean;
+  pickVideoFiles(): Promise<string[]>;
+  subscribeFileDrop(handlers: FileDropHandlers): Promise<() => void>;
+  getSidecarStatus(): Promise<SidecarStatus>;
+  restartSidecar(): Promise<SidecarStatus>;
+  getDiagnostics(): Promise<DiagnosticsData>;
+  getDashboardStats(): Promise<DashboardStats>;
+  importVideo(input: ImportVideoInput): Promise<VideoImportResult>;
+  listVideos(params?: { role?: VideoRole; search?: string }): Promise<VideoList>;
+  getVideo(videoId: string): Promise<VideoRecord>;
+  deleteVideo(videoId: string): Promise<{ deleted_video_id: string; source_file_preserved: boolean }>;
+  listJobs(params?: { status?: string }): Promise<JobList>;
+  getJob(jobId: string): Promise<JobRecord>;
+  cancelJob(jobId: string): Promise<JobRecord>;
+  retryJob(jobId: string): Promise<VideoImportResult>;
+  getSettings(): Promise<SettingsData>;
+  updateSettings(updates: Record<string, unknown>): Promise<SettingsData>;
+  backupDatabase(): Promise<BackupData>;
+}
+
+function hasTauriRuntime(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    "__TAURI_INTERNALS__" in window &&
+    Boolean((window as unknown as Record<string, unknown>).__TAURI_INTERNALS__)
+  );
+}
+
+function normalizeError(err: unknown): IpcClientError {
+  if (err instanceof IpcClientError) return err;
+  if (typeof err === "object" && err !== null && "code" in err && "message" in err) {
+    const e = err as { code: unknown; message: unknown; retryable?: unknown };
+    return new IpcClientError(
+      String(e.code),
+      String(e.message),
+      Boolean(e.retryable),
+    );
+  }
+  if (err instanceof Error) {
+    return new IpcClientError("IPC_ERROR", err.message, true);
+  }
+  return new IpcClientError("IPC_ERROR", String(err), true);
+}
+
+async function invokeEnvelope<T extends z.ZodTypeAny>(
+  command: string,
+  schema: T,
+  args?: Record<string, unknown>,
+): Promise<z.infer<T>> {
+  if (!hasTauriRuntime()) {
+    throw new IpcClientError(
+      "DESKTOP_HOST_REQUIRED",
+      "Kakapo VG's local engine is only available inside the desktop application. Open the Kakapo VG desktop window to inspect videos.",
+      false,
+    );
+  }
+  try {
+    const raw = await invoke<unknown>(command, args);
+    const parsed = envelopeSchema(schema).parse(raw);
+    if (!parsed.ok || parsed.data === null) {
+      throw new IpcClientError(
+        parsed.error?.code ?? "ENGINE_ERROR",
+        parsed.error?.message ?? "Local processing engine returned an error.",
+        parsed.error?.retryable ?? false,
+      );
+    }
+    return parsed.data;
+  } catch (err) {
+    throw normalizeError(err);
+  }
+}
+
+const DeleteVideoSchema = z.object({
+  deleted_video_id: z.string(),
+  source_file_preserved: z.boolean(),
+});
+
+const defaultTauriBridge: KakapoVgBridge = {
+  isDesktopRuntime: hasTauriRuntime,
+
+  async pickVideoFiles(): Promise<string[]> {
+    if (!hasTauriRuntime()) return [];
+    const selected = await openDialog({
+      multiple: true,
+      directory: false,
+      title: "Select Local Video Files",
+      filters: [
+        {
+          name: "Video Files",
+          extensions: ["mp4", "mov", "avi", "mkv", "webm", "m4v"],
+        },
+      ],
+    });
+    if (!selected) return [];
+    return Array.isArray(selected) ? selected : [selected];
+  },
+
+  async subscribeFileDrop(handlers: FileDropHandlers): Promise<() => void> {
+    if (!hasTauriRuntime()) {
+      return () => {};
+    }
+    try {
+      return await getCurrentWebview().onDragDropEvent((event) => {
+        const payload = event.payload;
+        if (payload.type === "enter" || payload.type === "over") {
+          handlers.onHoverChange?.(true);
+        } else if (payload.type === "drop") {
+          handlers.onHoverChange?.(false);
+          if (payload.paths?.length) {
+            handlers.onDropPaths(payload.paths);
+          }
+        } else {
+          handlers.onHoverChange?.(false);
+        }
+      });
+    } catch {
+      return () => {};
+    }
+  },
+
+  async getSidecarStatus(): Promise<SidecarStatus> {
+    if (!hasTauriRuntime()) {
+      return {
+        running: false,
+        host: "127.0.0.1",
+        port: null,
+        pid: null,
+        version: null,
+        schema_revision: null,
+        recovered_jobs: 0,
+        restart_count: 0,
+        last_error: "Desktop host not attached (browser preview mode).",
+      };
+    }
+    try {
+      const raw = await invoke<unknown>("get_sidecar_status");
+      return SidecarStatusSchema.parse(raw);
+    } catch (err) {
+      throw normalizeError(err);
+    }
+  },
+
+  async restartSidecar(): Promise<SidecarStatus> {
+    if (!hasTauriRuntime()) {
+      throw new IpcClientError(
+        "DESKTOP_HOST_REQUIRED",
+        "Sidecar management requires the Tauri desktop host.",
+        false,
+      );
+    }
+    try {
+      const raw = await invoke<unknown>("restart_sidecar");
+      return SidecarStatusSchema.parse(raw);
+    } catch (err) {
+      throw normalizeError(err);
+    }
+  },
+
+  getDiagnostics: () => invokeEnvelope("get_diagnostics", DiagnosticsSchema),
+  getDashboardStats: () => invokeEnvelope("get_dashboard_stats", DashboardStatsSchema),
+  importVideo: (input) =>
+    invokeEnvelope("import_video", VideoImportResultSchema, { args: input }),
+  listVideos: (params) =>
+    invokeEnvelope("list_videos", VideoListSchema, {
+      role: params?.role ?? null,
+      search: params?.search ?? null,
+    }),
+  getVideo: (videoId) => invokeEnvelope("get_video", VideoRecordSchema, { videoId }),
+  deleteVideo: (videoId) => invokeEnvelope("delete_video", DeleteVideoSchema, { videoId }),
+  listJobs: (params) =>
+    invokeEnvelope("list_jobs", JobListSchema, { status: params?.status ?? null }),
+  getJob: (jobId) => invokeEnvelope("get_job", JobRecordSchema, { jobId }),
+  cancelJob: (jobId) => invokeEnvelope("cancel_job", JobRecordSchema, { jobId }),
+  retryJob: (jobId) => invokeEnvelope("retry_job", VideoImportResultSchema, { jobId }),
+  getSettings: () => invokeEnvelope("get_settings", SettingsDataSchema),
+  updateSettings: (updates) =>
+    invokeEnvelope("update_settings", SettingsDataSchema, { updates }),
+  backupDatabase: () => invokeEnvelope("backup_database", BackupDataSchema),
+};
+
+let activeBridge: KakapoVgBridge = defaultTauriBridge;
+
+export function getBridge(): KakapoVgBridge {
+  return activeBridge;
+}
+
+export function setBridgeForTesting(bridge: KakapoVgBridge | null): void {
+  activeBridge = bridge ?? defaultTauriBridge;
+}

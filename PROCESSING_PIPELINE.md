@@ -1,0 +1,99 @@
+# Kakapo VG — Multi-Layer Processing Pipeline
+
+Kakapo VG deliberately avoids relying on a single neural model or opaque score. Every video investigation flows through a staged, deterministic, resource-bounded pipeline orchestrated by the persisted 13-state job engine.
+
+---
+
+## 1. Processing Job State Machine
+
+```
+QUEUED
+  └─▶ INITIALIZING
+        └─▶ EXTRACTING_METADATA      [M1 — Active]
+              └─▶ EXTRACTING_FRAMES  [M2]
+                    └─▶ DETECTING_SCENES        [M3]
+                          └─▶ GENERATING_EMBEDDINGS   [M4]
+                                └─▶ ANALYZING_AUDIO         [M6]
+                                      └─▶ SEARCHING_REFERENCES    [M5]
+                                            └─▶ MATCHING_SEGMENTS       [M7]
+                                                  └─▶ GENERATING_REPORT       [M8]
+                                                        └─▶ COMPLETED
+Any active state ──▶ CANCELLED (cooperative user cancel)
+Any active state ──▶ FAILED    (persisted error_code, error_message, recoverable flag)
+```
+
+- Every state transition is persisted atomically in `scan_jobs` and appended to `scan_job_events`.
+- Jobs only enter `COMPLETED` after all artifacts are flushed to disk and all database rows commit cleanly.
+
+---
+
+## 2. Stage-by-Stage Architecture
+
+### Stage 1 — Media Validation & Metadata Extraction (M1/M2)
+- Reject non-regular files, broken paths, and unsupported/corrupted streams via `ffprobe -v error -print_format json -show_format -show_streams` (invoked with argv array only, never shell strings).
+- Stream SHA-256 checksum in 1 MiB chunks (`O(1)` memory) to catch exact file duplicates immediately.
+- Persist container, resolution, FPS, video/audio codecs, bitrate, stream counts, audio availability, and creation timestamps.
+
+### Stage 2 — Frame Extraction & Scene Segmentation (M2/M3)
+- Run PySceneDetect (`AdaptiveDetector` / `ContentDetector`) to locate abrupt cuts, transitions, and long static shots.
+- Extract representative keyframes according to the active resource profile:
+  - **Eco:** 1 frame every 5.0 s + scene midpoints (capped at 720p decoded size).
+  - **Balanced:** 1 frame every 2.5 s + scene start/mid/end representative frames; deduplicate near-identical consecutive frames via fast dHash threshold.
+  - **Performance:** 1 frame every 1.0 s + full scene boundary sampling.
+- Store frame dimensions, exact timestamp, scene ID, SHA-256, and disk pointer.
+
+### Stage 3 — Multi-Layer Visual Similarity (M4/M5)
+1. **Exact Frame Match:** Frame SHA-256 equality check against `extracted_frames`.
+2. **Perceptual Filtering:** 64-bit `pHash` + `dHash` (Hamming distance) + 3-channel HSV color histogram Bhattacharyya distance. Cheap candidate pruning before heavy vector queries.
+3. **AI Visual Embeddings (ONNX Runtime):**
+   - **Primary Model (Balanced/Eco):** OpenCLIP `ViT-B-32` (`laion2b_s34b_b79k`, **MIT license**) — **vision encoder only**, static `224×224` input, 512-dim L2-normalized embedding.
+   - **High-Accuracy Model (Performance / Opt-in):** Google `siglip-base-patch16-224` (**Apache 2.0 license**) — **vision encoder only**, 768-dim L2-normalized embedding for better crop/subtitle/watermark localization.
+   - **Hardware Providers:** Runtime probe selects `CoreMLExecutionProvider` (macOS Apple Silicon) or `DmlExecutionProvider` (Windows DX12) with strict verification against silent failures and automatic `CPUExecutionProvider` fallback.
+   - **Batching & Memory Discipline:** Fixed micro-batches (Eco: 4, Balanced: 8, Performance: 16); explicitly release NumPy tensors between batches; store embeddings in memory-mapped `.bin`/`.npy` files outside SQLite.
+4. **Vector Candidate Retrieval (M5):**
+   - Query local versioned **USearch** (`usearch`, Apache 2.0) cosine HNSW index (`top-K` per query frame) so runtime scales sub-linearly with library size (never `O(N×M)` brute force).
+
+### Stage 4 — Transformation Robustness Strategy (M7)
+To detect transformed reused footage without blowing up false positives:
+- **Mirroring:** Optional horizontal-flip query embedding pass (or dual-orientation query in Balanced/Performance profiles).
+- **Cropping / Aspect Ratio / Borders:** Automatic letterbox/pillarbox border trimming prior to embedding + optional multi-crop (center + 4-quadrant) query in Performance/High-Accuracy mode.
+- **Color Grading / Brightness / Contrast / Subtitles / Watermarks:** Handled natively by CLIP/SigLIP semantic invariance combined with temporal sequence verification.
+- **Speed Changes (0.75×–1.5×):** Handled during temporal alignment via diagonal slope tolerance / dynamic time warping (DTW).
+- No transformation will be claimed as supported until it passes ground-truth benchmark tests in `TEST_REPORT.md`.
+
+### Stage 5 — Independent Audio Fingerprinting (M6)
+- Extract mono 11,025 Hz PCM audio via FFmpeg into temporary scratch space (deleted immediately after fingerprinting).
+- Generate raw 32-bit Chromaprint sub-fingerprints (`fpcalc -raw` / `libchromaprint`).
+- Index sub-fingerprints in a local inverted index keyed by masked bit-segments for rapid offline lookup.
+- Align candidate audio matches using **offset-delta histogramming** (finding coherent `t_ref - t_query` peaks) and compute bit-error rate (BER) over the aligned window to separate exact recording reuse from merely similar-sounding audio.
+
+### Stage 6 — Temporal Sequence Alignment & Segment Grouping (M7)
+Single matching frames are **never** sufficient to classify reused footage.
+- Build a sparse `(query_time, ref_time, similarity)` match graph for each candidate reference video.
+- Detect consistent diagonal chains (`Δt_ref ≈ speed_factor × Δt_query`) via RANSAC / Hough offset voting + bounded Dynamic Time Warping (DTW) to tolerate speed changes and dropped frames.
+- Merge contiguous supporting matches within a configurable gap tolerance into `match_segments` recording:
+  - `query_start_sec`–`query_end_sec`
+  - `ref_start_sec`–`ref_end_sec`
+  - `matched_duration_sec`, `supporting_frame_count`, `confidence_score`, and `transformation_indicators`.
+
+### Stage 7 — Explainable Risk & Evidence Aggregation (M8)
+Separate detection signals cleanly — never output an arbitrary ungrounded percentage:
+- **LOW:** No statistically significant temporal visual or audio matches found across the searched local references.
+- **MEDIUM:** Moderate visual similarity or short/ambiguous segments detected; requires manual review.
+- **HIGH:** Strong evidence across sustained temporal visual alignment, exact duplication, and/or high-confidence audio fingerprint match.
+- **REVIEW_REQUIRED:** Conflicting signals, partial/corrupted media, degraded transforms, or insufficient reference coverage.
+
+Every report explicitly lists: searched reference count, online discovery status (`local_only` vs. `local_and_online`), audio check status, licensing verification status (default `false`), algorithm/model versions, and formal limitations.
+
+---
+
+## 3. Hardware & Resource Profiles (8 GB RAM Baseline)
+
+| Setting | Eco | Balanced (Default) | Performance |
+|---|---|---|---|
+| Target Peak RAM | ≤ 1.2 GB | ≤ 2.5 GB | ≤ 4.0 GB |
+| Max Concurrent Jobs | 1 | 1 | 2 (if system RAM ≥ 16 GB; clamped to 1 on 8 GB) |
+| Frame Sampling | Fixed 5.0 s + scenes | Adaptive 2.5 s + scenes | Dense 1.0 s + scenes |
+| Embedding Batch Size | 4 | 8 | 16 |
+| Mirror / Multi-Crop Pass | Disabled | Mirror check only | Mirror + border trim + multi-crop |
+| Execution Provider | CPU (predictable RAM) | CoreML / DirectML → CPU fallback | CoreML / DirectML → CPU fallback |

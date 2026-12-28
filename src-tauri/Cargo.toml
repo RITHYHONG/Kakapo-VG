@@ -1,0 +1,32 @@
+[package]
+name = "kakapo-vg"
+version = "0.1.0"
+description = "Kakapo VG — Local-First Video Copyright & Similarity Detection Desktop Application"
+authors = ["Kakapo VG Contributors"]
+license = "Apache-2.0"
+repository = "https://github.com/RITHYHONG/Kakapo-VG"
+homepage = "https://github.com/RITHYHONG/Kakapo-VG"
+edition = "2021"
+rust-version = "1.77"
+
+[lib]
+name = "kakapo_vg_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+hex = "0.4"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-notification = "2"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
