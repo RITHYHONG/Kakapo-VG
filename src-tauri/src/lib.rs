@@ -68,6 +68,8 @@ pub fn run() {
             commands::update_settings,
             commands::backup_database,
             commands::extract_video_frames,
+            commands::detect_video_scenes,
+            commands::list_video_scenes,
             commands::list_video_frames,
             commands::generate_preview_proxy,
             commands::get_storage_summary,

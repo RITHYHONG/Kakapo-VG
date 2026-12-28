@@ -134,7 +134,7 @@ Every IPC exchange uses a uniform envelope verified by Pydantic v2 (Python), Ser
 }
 ```
 
-### Allowlisted M1–M2 Operations
+### Allowlisted M1–M3 Operations
 | Operation | HTTP Method & Path | Timeout | Description |
 |---|---|---|---|
 | `system.health` | `GET /v1/health` | 5 s | Authenticated liveness, engine version, DB schema version, hardware summary |
@@ -142,11 +142,13 @@ Every IPC exchange uses a uniform envelope verified by Pydantic v2 (Python), Ser
 | `system.shutdown` | `POST /v1/system/shutdown` | 5 s | Graceful cancellation of active jobs and clean server stop |
 | `dashboard.stats` | `GET /v1/dashboard/stats` | 10 s | Real SQLite counts (videos, references, jobs, matches, review queue, index health) |
 | `video.import` | `POST /v1/videos/import` | 120 s | Validates media via FFprobe, streams SHA-256, generates poster thumbnail, persists video + metadata + job events |
-| `video.list` | `GET /v1/videos` | 10 s | Lists imported videos with role/search filtering, metadata, thumbnail/proxy flags, and extracted frame counts |
-| `video.get` | `GET /v1/videos/{video_id}` | 10 s | Fetches full video record, technical metadata, playability flags, and extracted frame count |
-| `video.delete` | `DELETE /v1/videos/{video_id}` | 15 s | Removes database record and managed artifacts (`thumbnails`/`frames`/`previews`) while preserving the original source file |
-| `video.extract_frames` | `POST /v1/videos/{video_id}/extract-frames` | 15 s | Enqueues background FFmpeg keyframe extraction (`fixed`/`adaptive`/`high_accuracy`) on bounded `BackgroundJobWorker` |
-| `video.frames.list` | `GET /v1/videos/{video_id}/frames` | 10 s | Returns paginated persisted `extracted_frames` ordered by `frame_index` |
+| `video.list` | `GET /v1/videos` | 10 s | Lists imported videos with role/search filtering, metadata, thumbnail/proxy flags, scene counts, and frame counts |
+| `video.get` | `GET /v1/videos/{video_id}` | 10 s | Fetches full video record, technical metadata, playability flags, scene count, and extracted frame count |
+| `video.delete` | `DELETE /v1/videos/{video_id}` | 15 s | Removes database record, cascaded scenes/frames, and managed artifacts while preserving the original source file |
+| `video.detect_scenes` | `POST /v1/videos/{video_id}/detect-scenes` | 15 s | Enqueues offline PySceneDetect (`AdaptiveDetector` / `ContentDetector`) shot detection + optional scene-linked keyframes |
+| `video.scenes.list` | `GET /v1/videos/{video_id}/scenes` | 10 s | Returns ordered `scenes` timeline enriched with per-scene frame counts and representative frame IDs |
+| `video.extract_frames` | `POST /v1/videos/{video_id}/extract-frames` | 15 s | Enqueues background keyframe extraction (`scene`, `adaptive`, `fixed`, `high_accuracy`) on bounded `BackgroundJobWorker` |
+| `video.frames.list` | `GET /v1/videos/{video_id}/frames` | 10 s | Returns paginated persisted `extracted_frames` ordered by `frame_index` with optional `scene_id` filter |
 | `video.preview_proxy` | `POST /v1/videos/{video_id}/preview-proxy` | 15 s | Enqueues on-demand local 720p MP4/WebM preview proxy (or fast lossless remux) for non-native containers (MKV/AVI) |
 | `media.resolve` | `GET /v1/media/resolve/{kind}/{item_id}` | 10 s | Internal authenticated descriptor lookup (`thumbnail`, `stream`, `frame`) used exclusively by Rust's `kakapomedia` protocol |
 | `storage.summary` | `GET /v1/storage/summary` | 15 s | Computes real local disk usage breakdown across DB/backups, thumbnails, frames, preview proxies, and temp scratch |

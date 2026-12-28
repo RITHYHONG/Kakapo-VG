@@ -19,6 +19,7 @@ const STATUS_FILTER_OPTIONS = [
   { value: "CANCELLED", label: "Cancelled" },
   { value: "QUEUED", label: "Queued" },
   { value: "EXTRACTING_METADATA", label: "Inspecting Media" },
+  { value: "DETECTING_SCENES", label: "Detecting Scenes" },
   { value: "EXTRACTING_FRAMES", label: "Sampling Frames" },
 ];
 

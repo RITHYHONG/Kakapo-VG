@@ -10,6 +10,7 @@ import {
   JobListSchema,
   JobRecordSchema,
   RetryJobResultSchema,
+  SceneListSchema,
   SettingsDataSchema,
   SidecarStatusSchema,
   StorageCleanupResultSchema,
@@ -27,6 +28,9 @@ import {
   type JobRecord,
   type ProcessingProfile,
   type RetryJobResult,
+  type SceneDetectorType,
+  type SceneList,
+  type SceneSensitivity,
   type SettingsData,
   type SidecarStatus,
   type StorageCleanupResult,
@@ -62,6 +66,18 @@ export interface ExtractFramesInput {
   extraction_mode?: ExtractionMode;
   profile?: ProcessingProfile;
   interval_seconds?: number;
+  detector?: SceneDetectorType;
+  sensitivity?: SceneSensitivity;
+  min_scene_len_seconds?: number;
+}
+
+export interface DetectScenesInput {
+  video_id: string;
+  detector?: SceneDetectorType;
+  sensitivity?: SceneSensitivity;
+  min_scene_len_seconds?: number;
+  profile?: ProcessingProfile;
+  extract_keyframes?: boolean;
 }
 
 export interface StorageCleanupInput {
@@ -92,7 +108,12 @@ export interface KakapoVgBridge {
   cancelJob(jobId: string): Promise<JobRecord>;
   retryJob(jobId: string): Promise<RetryJobResult>;
   extractVideoFrames(input: ExtractFramesInput): Promise<JobRecord>;
-  listVideoFrames(videoId: string, params?: { limit?: number; offset?: number }): Promise<ExtractedFrameList>;
+  detectVideoScenes(input: DetectScenesInput): Promise<JobRecord>;
+  listVideoScenes(videoId: string): Promise<SceneList>;
+  listVideoFrames(
+    videoId: string,
+    params?: { scene_id?: string; limit?: number; offset?: number },
+  ): Promise<ExtractedFrameList>;
   generatePreviewProxy(videoId: string): Promise<JobRecord>;
   getStorageSummary(): Promise<StorageSummary>;
   cleanupStorage(input?: StorageCleanupInput): Promise<StorageCleanupResult>;
@@ -257,9 +278,13 @@ const defaultTauriBridge: KakapoVgBridge = {
   retryJob: (jobId) => invokeEnvelope("retry_job", RetryJobResultSchema, { jobId }),
   extractVideoFrames: (input) =>
     invokeEnvelope("extract_video_frames", JobRecordSchema, { args: input }),
+  detectVideoScenes: (input) =>
+    invokeEnvelope("detect_video_scenes", JobRecordSchema, { args: input }),
+  listVideoScenes: (videoId) => invokeEnvelope("list_video_scenes", SceneListSchema, { videoId }),
   listVideoFrames: (videoId, params) =>
     invokeEnvelope("list_video_frames", ExtractedFrameListSchema, {
       videoId,
+      sceneId: params?.scene_id ?? null,
       limit: params?.limit ?? null,
       offset: params?.offset ?? null,
     }),

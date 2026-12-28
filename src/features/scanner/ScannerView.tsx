@@ -55,7 +55,7 @@ export function ScannerView() {
 
   const [role, setRole] = useState<VideoRole>("query");
   const [profile, setProfile] = useState<ProcessingProfile>("balanced");
-  const [extractionMode, setExtractionMode] = useState<ExtractionMode>("adaptive");
+  const [extractionMode, setExtractionMode] = useState<ExtractionMode>("scene");
   const [autoExtractFrames, setAutoExtractFrames] = useState(true);
   const [queuedPaths, setQueuedPaths] = useState<string[]>([]);
   const [manualPath, setManualPath] = useState("");
@@ -156,6 +156,7 @@ export function ScannerView() {
         void queryClient.invalidateQueries({ queryKey: ["videos"] });
         void queryClient.invalidateQueries({ queryKey: ["video-detail"] });
         void queryClient.invalidateQueries({ queryKey: ["video-frames"] });
+        void queryClient.invalidateQueries({ queryKey: ["video-scenes"] });
         void queryClient.invalidateQueries({ queryKey: ["jobs"] });
         void queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] });
         void queryClient.invalidateQueries({ queryKey: ["storage-summary"] });
@@ -472,7 +473,11 @@ export function ScannerView() {
 
           <span className="text-xs text-[var(--text-muted)]">
             {profile.charAt(0).toUpperCase() + profile.slice(1)} profile ·{" "}
-            {autoExtractFrames ? `${extractionMode.replace("_", " ")} frame sampling` : "Metadata only"}
+            {autoExtractFrames
+              ? extractionMode === "scene"
+                ? "Scene-based sampling"
+                : `${extractionMode.replace("_", " ")} frame sampling`
+              : "Metadata only"}
           </span>
         </div>
 

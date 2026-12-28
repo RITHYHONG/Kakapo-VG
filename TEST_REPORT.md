@@ -100,6 +100,44 @@ This document records **actual observed test executions only**.
 
 ## M2 Acceptance Gate Summary
 
-- **Status:** **VERIFIED** (34 / 34 automated tests passing across Python, TypeScript, and Rust; 0 ruff/mypy/tsc/clippy issues; native macOS binary builds cleanly).
-- **Note:** Automated headless Chrome visual audit was skipped on M2 because Chrome remote debugging (`DevToolsActivePort`) was not active during verification; visual/playback smoke check can be run directly in `npm run tauri dev`.
-- **Next Gate:** Cross-platform GitHub Actions CI verification on PR `feat/m2-video-processing`, then plan **M3 — Scene Detection**.
+- **Status:** **VERIFIED & MERGED** (`c662dfa`, PR #1; 34 / 34 automated local tests + green Frontend & Windows CI).
+
+---
+
+## Milestone M3 — Scene Detection Test Results (2026-12-28)
+
+### Unified Gate (`./scripts/verify_m1.sh`)
+- **Result:** **PASS (exit code `0`, total duration `34s`, 36 / 36 automated tests)**
+
+### 1. Python 3.12 Local Engine (`engine/`)
+
+| Check | Command | Result | Details |
+|---|---|---|---|
+| Linter | `uv run ruff check kakapo_vg_engine tests` | **PASS** | 0 errors across 24 engine modules and test suites |
+| Static Typing | `uv run mypy kakapo_vg_engine` | **PASS** | `mypy --strict`: 0 issues across 24 source files |
+| Full M1–M3 Suite | `uv run pytest -v` | **PASS (23/23)** | All 21 M1+M2 tests + 2 new M3 tests in `tests/test_scene_detection.py` (`13.98s`) |
+| M3 Multi-Scene Cuts & Linked Keyframes | `test_multiscene_detection_adaptive_and_content_with_scene_linked_frames` | **PASS** | Verified deterministic 3-scene 7.5 s video (2.5 s / 5.0 s sharp cuts) detects exactly 3 scenes within `±0.45 s` under both `AdaptiveDetector` and `ContentDetector`, persists `scene_count=3`, links every keyframe to a real `scene_id`, and supports `/frames?scene_id=` filtering |
+| M3 Single Shot, Retry & Delete | `test_single_continuous_shot_scene_mode_and_retry` | **PASS** | Verified continuous 5 s single-shot clip yields 1 full-duration scene (`start_in_scene=True`), links scene-mode keyframes, supports cancelled `detect_scenes` retry (`retry_of_job_id`), and cascades scenes on non-destructive delete |
+
+### 2. Frontend React / TypeScript Desktop UI (`src/`)
+
+| Check | Command | Result | Details |
+|---|---|---|---|
+| TypeScript Check | `npm run typecheck` (`tsc --noEmit`) | **PASS** | 0 errors under `strict: true` |
+| Unit & Component Tests | `npm test` (`CI=true vitest run`) | **PASS (7/7)** | Added M3 verification for proportional `SceneTimeline`, clicking Scene #2 to filter `FrameFilmstrip`, `All Scenes` filter reset, collapsible `Scene List (2)`, `Re-detect` mutation (`detectVideoScenes`), and Settings detector/sensitivity hydration (`980 ms`) |
+| Production Bundle | `npm run build` (`vite build`) | **PASS** | Clean production bundle into `dist/` (`1.54s`) |
+
+### 3. Tauri 2 Rust Host (`src-tauri/`)
+
+| Check | Command | Result | Details |
+|---|---|---|---|
+| Rust Linter | `cd src-tauri && cargo clippy --all-targets -- -D warnings` | **PASS** | 0 warnings across `detect_video_scenes`, `list_video_scenes`, and all existing targets |
+| Rust Unit & Sidecar Tests | `cd src-tauri && cargo test` | **PASS (6/6)** | `security` (2/2), `media_protocol` (3/3), live `sidecar` handshake (1/1) (`1.51s`) |
+| Native Binary Build | `cd src-tauri && cargo build` | **PASS** | Clean macOS `arm64` binary build |
+
+---
+
+## M3 Acceptance Gate Summary
+
+- **Status:** **VERIFIED** (36 / 36 automated tests passing across Python, TypeScript, and Rust; 0 ruff/mypy/tsc/clippy warnings; `opencv-python-headless 4.14.0.94` deduplicated cleanly from `scenedetect 0.7.4`).
+- **Next Gate:** Cross-platform GitHub Actions CI verification on PR `feat/m3-scene-detection`, then plan **M4 — Visual AI**.

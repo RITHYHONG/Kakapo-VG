@@ -30,6 +30,19 @@ pub struct ExtractFramesArgs {
     pub extraction_mode: Option<String>,
     pub profile: Option<String>,
     pub interval_seconds: Option<f64>,
+    pub detector: Option<String>,
+    pub sensitivity: Option<String>,
+    pub min_scene_len_seconds: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DetectScenesArgs {
+    pub video_id: String,
+    pub detector: Option<String>,
+    pub sensitivity: Option<String>,
+    pub min_scene_len_seconds: Option<f64>,
+    pub profile: Option<String>,
+    pub extract_keyframes: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -311,13 +324,22 @@ pub async fn extract_video_frames(
     let mut body = serde_json::Map::new();
     body.insert(
         "extraction_mode".to_string(),
-        json!(args.extraction_mode.unwrap_or_else(|| "adaptive".to_string())),
+        json!(args.extraction_mode.unwrap_or_else(|| "scene".to_string())),
     );
     if let Some(profile) = args.profile {
         body.insert("profile".to_string(), json!(profile));
     }
     if let Some(interval) = args.interval_seconds {
         body.insert("interval_seconds".to_string(), json!(interval));
+    }
+    if let Some(detector) = args.detector {
+        body.insert("detector".to_string(), json!(detector));
+    }
+    if let Some(sensitivity) = args.sensitivity {
+        body.insert("sensitivity".to_string(), json!(sensitivity));
+    }
+    if let Some(min_scene) = args.min_scene_len_seconds {
+        body.insert("min_scene_len_seconds".to_string(), json!(min_scene));
     }
     forward_to_engine(
         &state,
@@ -330,14 +352,67 @@ pub async fn extract_video_frames(
 }
 
 #[tauri::command]
+pub async fn detect_video_scenes(
+    state: State<'_, AppState>,
+    args: DetectScenesArgs,
+) -> Result<Value, CommandErrorPayload> {
+    validate_identifier(&args.video_id, "video")?;
+    let mut body = serde_json::Map::new();
+    if let Some(detector) = args.detector {
+        body.insert("detector".to_string(), json!(detector));
+    }
+    if let Some(sensitivity) = args.sensitivity {
+        body.insert("sensitivity".to_string(), json!(sensitivity));
+    }
+    if let Some(min_scene) = args.min_scene_len_seconds {
+        body.insert("min_scene_len_seconds".to_string(), json!(min_scene));
+    }
+    if let Some(profile) = args.profile {
+        body.insert("profile".to_string(), json!(profile));
+    }
+    if let Some(extract_kf) = args.extract_keyframes {
+        body.insert("extract_keyframes".to_string(), json!(extract_kf));
+    }
+    forward_to_engine(
+        &state,
+        Method::POST,
+        &format!("/v1/videos/{}/detect-scenes", args.video_id),
+        Some(Value::Object(body)),
+        Duration::from_secs(15),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn list_video_scenes(
+    state: State<'_, AppState>,
+    video_id: String,
+) -> Result<Value, CommandErrorPayload> {
+    validate_identifier(&video_id, "video")?;
+    forward_to_engine(
+        &state,
+        Method::GET,
+        &format!("/v1/videos/{video_id}/scenes"),
+        None,
+        Duration::from_secs(10),
+    )
+    .await
+}
+
+#[tauri::command]
 pub async fn list_video_frames(
     state: State<'_, AppState>,
     video_id: String,
+    scene_id: Option<String>,
     limit: Option<u32>,
     offset: Option<u32>,
 ) -> Result<Value, CommandErrorPayload> {
     validate_identifier(&video_id, "video")?;
     let mut query: Vec<String> = Vec::new();
+    if let Some(sid) = scene_id.filter(|v| !v.trim().is_empty()) {
+        validate_identifier(&sid, "scene")?;
+        query.push(format!("scene_id={sid}"));
+    }
     if let Some(l) = limit {
         query.push(format!("limit={}", l.clamp(1, 1000)));
     }

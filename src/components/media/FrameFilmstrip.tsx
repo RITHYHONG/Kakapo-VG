@@ -7,6 +7,7 @@ import {
   Loader2,
   Maximize2,
   StopCircle,
+  X,
 } from "lucide-react";
 import { ErrorBanner } from "@/components/ui/ErrorBanner";
 import { Button } from "@/components/ui/button";
@@ -15,12 +16,19 @@ import { Dialog, DialogContent, ProgressBar } from "@/components/ui/primitives";
 import { getBridge } from "@/lib/ipc-client";
 import { buildFrameImageUrl } from "@/lib/media-url";
 import { cn, formatPreciseTimecode, shortHash } from "@/lib/utils";
-import type { ExtractedFrame, ExtractionMode, JobRecord, VideoRecord } from "@/types/ipc";
+import type {
+  ExtractedFrame,
+  ExtractionMode,
+  JobRecord,
+  SceneRecord,
+  VideoRecord,
+} from "@/types/ipc";
 
 const TERMINAL_STATES = new Set(["COMPLETED", "FAILED", "CANCELLED"]);
 
 export const EXTRACTION_MODE_OPTIONS = [
-  { value: "adaptive", label: "Adaptive (Recommended)" },
+  { value: "scene", label: "Scene-Based (Recommended)" },
+  { value: "adaptive", label: "Adaptive" },
   { value: "fixed", label: "Fixed Interval" },
   { value: "high_accuracy", label: "High Accuracy" },
 ];
@@ -55,6 +63,8 @@ interface FrameFilmstripProps {
   onSeekToTime?: (seconds: number) => void;
   extractPending: boolean;
   actionError?: string | null;
+  activeScene?: SceneRecord | null;
+  onClearSceneFilter?: () => void;
 }
 
 export function FrameFilmstrip({
@@ -72,6 +82,8 @@ export function FrameFilmstrip({
   onSeekToTime,
   extractPending,
   actionError = null,
+  activeScene = null,
+  onClearSceneFilter,
 }: FrameFilmstripProps) {
   const desktopRuntime = getBridge().isDesktopRuntime();
   const [selectedFrameId, setSelectedFrameId] = useState<string | null>(null);
@@ -187,6 +199,27 @@ export function FrameFilmstrip({
 
       {actionError ? <ErrorBanner title="Extraction failed" message={actionError} /> : null}
       {error ? <ErrorBanner title="Unable to load keyframes" message={error} /> : null}
+
+      {activeScene ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-[var(--bg-elevated)] px-3 py-2 text-xs">
+          <span className="font-mono-data text-[var(--text-primary)]">
+            Showing Scene #{activeScene.scene_index + 1} (
+            {formatPreciseTimecode(activeScene.start_time_sec)} –{" "}
+            {formatPreciseTimecode(activeScene.end_time_sec)}) · {frames.length}{" "}
+            {frames.length === 1 ? "frame" : "frames"}
+          </span>
+          {onClearSceneFilter ? (
+            <button
+              type="button"
+              onClick={onClearSceneFilter}
+              className="inline-flex items-center gap-1 text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:underline cursor-pointer"
+            >
+              <X className="h-3 w-3" aria-hidden="true" />
+              Show all frames
+            </button>
+          ) : null}
+        </div>
+      ) : null}
 
       {loading ? (
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4">

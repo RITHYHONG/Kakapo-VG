@@ -70,6 +70,7 @@ class ExtractedFrameInfo:
     relative_path: str
     sha256_checksum: str
     is_representative: bool
+    scene_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -583,6 +584,166 @@ def extract_video_frames(
         pruned_duplicate_count=pruned_count,
         effective_interval_seconds=raw_step,
         interval_clamped=interval_clamped,
+    )
+
+
+def extract_scene_keyframes(
+    *,
+    source_path: Path,
+    video_id: str,
+    artifacts_dir: Path,
+    temp_dir: Path,
+    planned_frames: list[tuple[str, float]],
+    profile: ProcessingProfile,
+    ffmpeg_bin: str | None = None,
+    max_cpu_threads: int | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+    progress_callback: Callable[[float], None] | None = None,
+) -> FrameExtractionResult:
+    """Extract representative scene-linked keyframes via safe fast-seek FFmpeg with pruning.
+
+    planned_frames is a list of (scene_id, timestamp_sec) targets ordered by time.
+    """
+    if not planned_frames:
+        raise MediaProcessingError(
+            "NO_FRAMES_EXTRACTED",
+            "No target timestamps were planned for scene keyframe extraction.",
+            retryable=False,
+        )
+
+    binary = resolve_ffmpeg_binary(ffmpeg_bin)
+    threads = _clamp_threads(max_cpu_threads)
+    limits = RESOURCE_PROFILES[profile.value]
+    media_input = _media_input_arg(source_path)
+
+    max_width = limits.max_frame_width
+    max_height = int(round(max_width * 9 / 16))
+    jpeg_quality = "2" if profile == ProcessingProfile.PERFORMANCE else "3"
+    scale_filter = f"scale=w={max_width}:h={max_height}:force_original_aspect_ratio=decrease"
+
+    raw_dir = temp_dir / "scene_raw_frames"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    stderr_log = temp_dir / "scene_frames_stderr.log"
+
+    total_targets = len(planned_frames)
+    captured: list[tuple[str, float, Path]] = []
+
+    for idx, (scene_id, ts) in enumerate(planned_frames):
+        if cancel_check is not None and cancel_check():
+            raise OperationCancelledError("Scene keyframe extraction cancelled by user.")
+
+        out_path = raw_dir / f"cand_{idx:06d}.jpg"
+        seek_candidates = [max(0.0, ts)]
+        if ts > 0.25:
+            seek_candidates.append(max(0.0, round(ts - 0.25, 3)))
+
+        for seek_ts in seek_candidates:
+            if out_path.exists():
+                out_path.unlink()
+            cmd = [
+                binary,
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-threads",
+                str(threads),
+                "-ss",
+                f"{seek_ts:.3f}",
+                "-i",
+                media_input,
+                "-frames:v",
+                "1",
+                "-vf",
+                scale_filter,
+                "-q:v",
+                jpeg_quality,
+                str(out_path),
+            ]
+            try:
+                _run_ffmpeg_cancellable(
+                    cmd,
+                    stderr_log_path=stderr_log,
+                    cancel_check=cancel_check,
+                    timeout_sec=30.0,
+                )
+                if out_path.is_file() and out_path.stat().st_size > 0:
+                    captured.append((scene_id, ts, out_path))
+                    break
+            except MediaProcessingError:
+                continue
+
+        if progress_callback is not None:
+            pct = min(99.0, ((idx + 1) / total_targets) * 100.0)
+            progress_callback(pct)
+
+    if not captured:
+        raise MediaProcessingError(
+            "NO_FRAMES_EXTRACTED",
+            "FFmpeg did not output any decodable representative frames for detected scenes.",
+            retryable=False,
+        )
+
+    # Prune consecutive near-duplicate frames strictly INSIDE the same scene
+    # (always keep at least 1 representative frame per scene, never prune across cuts).
+    selected: list[tuple[str, float, Path]] = []
+    pruned_count = 0
+    last_sig_by_scene: dict[str, Image.Image] = {}
+
+    for scene_id, ts, frame_path in captured:
+        if cancel_check is not None and cancel_check():
+            raise OperationCancelledError("Scene keyframe extraction cancelled by user.")
+
+        sig = _grayscale_signature(frame_path)
+        prev_sig = last_sig_by_scene.get(scene_id)
+        if prev_sig is not None and _frame_mad(prev_sig, sig) < _ADAPTIVE_DIFF_THRESHOLD:
+            pruned_count += 1
+            continue
+        last_sig_by_scene[scene_id] = sig
+        selected.append((scene_id, ts, frame_path))
+
+    final_dir = ensure_confined_artifact_dir(artifacts_dir, "frames", video_id)
+    staging_dir = temp_dir / "staged_scene_frames"
+    staging_dir.mkdir(parents=True, exist_ok=True)
+
+    extracted: list[ExtractedFrameInfo] = []
+    for kept_idx, (scene_id, ts, src_frame) in enumerate(selected):
+        if cancel_check is not None and cancel_check():
+            raise OperationCancelledError("Scene keyframe extraction cancelled by user.")
+
+        width, height = _inspect_image_dimensions(src_frame)
+        checksum = compute_file_sha256(src_frame, cancel_check=cancel_check)
+        filename = f"frame_{kept_idx:06d}.jpg"
+        staged_target = staging_dir / filename
+        os.replace(src_frame, staged_target)
+
+        extracted.append(
+            ExtractedFrameInfo(
+                frame_index=kept_idx,
+                timestamp_sec=ts,
+                extraction_mode=ExtractionMode.SCENE.value,
+                width=width,
+                height=height,
+                relative_path=f"frames/{video_id}/{filename}",
+                sha256_checksum=checksum,
+                is_representative=True,
+                scene_id=scene_id,
+            )
+        )
+
+    for old_file in final_dir.glob("frame_*.jpg"):
+        if old_file.is_file() and not old_file.is_symlink():
+            old_file.unlink()
+    for staged_file in sorted(staging_dir.glob("frame_*.jpg")):
+        os.replace(staged_file, final_dir / staged_file.name)
+
+    return FrameExtractionResult(
+        frames=extracted,
+        raw_candidate_count=len(captured),
+        pruned_duplicate_count=pruned_count,
+        effective_interval_seconds=0.0,
+        interval_clamped=False,
     )
 
 

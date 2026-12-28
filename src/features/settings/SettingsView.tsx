@@ -4,6 +4,10 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, Copy, DatabaseBackup, RefreshCw, Save, Trash2 } from "lucide-react";
 import { Controller, useForm } from "react-hook-form";
 import { EXTRACTION_MODE_OPTIONS } from "@/components/media/FrameFilmstrip";
+import {
+  SCENE_DETECTOR_OPTIONS,
+  SCENE_SENSITIVITY_OPTIONS,
+} from "@/components/media/SceneTimeline";
 import { ErrorBanner } from "@/components/ui/ErrorBanner";
 import { StatusDot } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -74,7 +78,9 @@ export function SettingsView() {
     resolver: zodResolver(SettingsFormSchema),
     defaultValues: {
       profile: "balanced",
-      extractionMode: "adaptive",
+      extractionMode: "scene",
+      sceneDetector: "adaptive",
+      sceneSensitivity: "default",
       maxMemoryMb: 2560,
       maxCpuThreads: 4,
       hardwareAcceleration: "auto",
@@ -94,7 +100,11 @@ export function SettingsView() {
     form.reset({
       profile: (s["processing.profile"] as SettingsFormValues["profile"]) ?? "balanced",
       extractionMode:
-        (s["processing.extraction_mode"] as SettingsFormValues["extractionMode"]) ?? "adaptive",
+        (s["processing.extraction_mode"] as SettingsFormValues["extractionMode"]) ?? "scene",
+      sceneDetector:
+        (s["processing.scene_detector"] as SettingsFormValues["sceneDetector"]) ?? "adaptive",
+      sceneSensitivity:
+        (s["processing.scene_sensitivity"] as SettingsFormValues["sceneSensitivity"]) ?? "default",
       maxMemoryMb: Number(s["processing.max_memory_mb"] ?? 2560),
       maxCpuThreads: Number(s["processing.max_cpu_threads"] ?? 4),
       hardwareAcceleration:
@@ -128,6 +138,8 @@ export function SettingsView() {
       getBridge().updateSettings({
         "processing.profile": values.profile,
         "processing.extraction_mode": values.extractionMode,
+        "processing.scene_detector": values.sceneDetector,
+        "processing.scene_sensitivity": values.sceneSensitivity,
         "processing.max_memory_mb": values.maxMemoryMb,
         "processing.max_cpu_threads": values.maxCpuThreads,
         "processing.hardware_acceleration": values.hardwareAcceleration,
@@ -371,6 +383,52 @@ export function SettingsView() {
                         value={field.value}
                         onValueChange={field.onChange}
                         options={EXTRACTION_MODE_OPTIONS}
+                      />
+                    )}
+                  />
+                </div>
+
+                <div>
+                  <label
+                    id="setting-scene-detector-label"
+                    htmlFor="setting-scene-detector"
+                    className="mb-1.5 block text-xs font-medium text-[var(--text-secondary)]"
+                  >
+                    Scene Detector
+                  </label>
+                  <Controller
+                    control={form.control}
+                    name="sceneDetector"
+                    render={({ field }) => (
+                      <SelectField
+                        id="setting-scene-detector"
+                        ariaLabelledBy="setting-scene-detector-label"
+                        value={field.value}
+                        onValueChange={field.onChange}
+                        options={SCENE_DETECTOR_OPTIONS}
+                      />
+                    )}
+                  />
+                </div>
+
+                <div>
+                  <label
+                    id="setting-scene-sensitivity-label"
+                    htmlFor="setting-scene-sensitivity"
+                    className="mb-1.5 block text-xs font-medium text-[var(--text-secondary)]"
+                  >
+                    Scene Sensitivity
+                  </label>
+                  <Controller
+                    control={form.control}
+                    name="sceneSensitivity"
+                    render={({ field }) => (
+                      <SelectField
+                        id="setting-scene-sensitivity"
+                        ariaLabelledBy="setting-scene-sensitivity-label"
+                        value={field.value}
+                        onValueChange={field.onChange}
+                        options={SCENE_SENSITIVITY_OPTIONS}
                       />
                     )}
                   />
