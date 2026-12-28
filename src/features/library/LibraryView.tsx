@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Input, SelectField } from "@/components/ui/input";
 import { Dialog, DialogContent } from "@/components/ui/primitives";
 import { getBridge, IpcClientError } from "@/lib/ipc-client";
+import { buildThumbnailUrl } from "@/lib/media-url";
 import { cn, formatBytes, formatDuration, shortHash } from "@/lib/utils";
 import { useAppStore } from "@/stores/app-store";
 import type { VideoRecord, VideoRole } from "@/types/ipc";
@@ -17,8 +18,67 @@ const ROLE_OPTIONS = [
   { value: "query", label: "Draft Videos" },
 ];
 
+function ClipThumbnail({
+  video,
+  desktopRuntime,
+  size,
+}: {
+  video: VideoRecord;
+  desktopRuntime: boolean;
+  size: "row" | "card";
+}) {
+  const [imgFailed, setImgFailed] = useState(false);
+  const thumbUrl = video.has_thumbnail
+    ? buildThumbnailUrl(video.id, desktopRuntime, video.updated_at)
+    : null;
+
+  if (size === "row") {
+    return (
+      <div className="flex h-9 w-16 shrink-0 items-center justify-center overflow-hidden rounded border border-[var(--border-subtle)] bg-black">
+        {thumbUrl && !imgFailed ? (
+          <img
+            src={thumbUrl}
+            alt=""
+            loading="lazy"
+            decoding="async"
+            onError={() => setImgFailed(true)}
+            className="h-full w-full object-cover"
+          />
+        ) : (
+          <Film className="h-3.5 w-3.5 text-zinc-500" aria-hidden="true" />
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div className="relative aspect-video w-full overflow-hidden rounded-md border border-[var(--border-subtle)] bg-black">
+      {thumbUrl && !imgFailed ? (
+        <img
+          src={thumbUrl}
+          alt={`Poster frame for ${video.display_name}`}
+          loading="lazy"
+          decoding="async"
+          onError={() => setImgFailed(true)}
+          className="h-full w-full object-cover"
+        />
+      ) : (
+        <div className="flex h-full w-full items-center justify-center">
+          <Film className="h-5 w-5 text-zinc-500" aria-hidden="true" />
+        </div>
+      )}
+      {video.metadata?.duration_seconds != null ? (
+        <span className="font-mono-data pointer-events-none absolute bottom-1.5 right-1.5 rounded bg-black/80 px-1.5 py-0.5 text-[11px] text-white">
+          {formatDuration(video.metadata.duration_seconds)}
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
 export function LibraryView() {
   const queryClient = useQueryClient();
+  const desktopRuntime = getBridge().isDesktopRuntime();
   const setActiveSection = useAppStore((s) => s.setActiveSection);
   const selectVideo = useAppStore((s) => s.selectVideo);
   const viewMode = useAppStore((s) => s.libraryViewMode);
@@ -54,6 +114,7 @@ export function LibraryView() {
       setPendingDelete(null);
       void queryClient.invalidateQueries({ queryKey: ["videos"] });
       void queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] });
+      void queryClient.invalidateQueries({ queryKey: ["storage-summary"] });
     },
     onError: (err) => {
       setActionError(err instanceof IpcClientError ? err.message : String(err));
@@ -65,7 +126,7 @@ export function LibraryView() {
 
   return (
     <div className="space-y-5">
-      {/* Flat Inline Filter Bar (no double-boxed toolbar wrapper) */}
+      {/* Flat Inline Filter Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-1 flex-wrap items-center gap-2.5">
           <div className="relative min-w-[220px] flex-1 max-w-sm">
@@ -147,8 +208,8 @@ export function LibraryView() {
               : "Your local library is empty"}
           </h2>
           <p className="mx-auto mt-1 max-w-md text-xs leading-relaxed text-[var(--text-secondary)]">
-            Add reference videos you own or draft clips to track metadata and detect exact file
-            duplicates offline. Removing a record never deletes the file on disk.
+            Add reference videos you own or draft clips to track metadata, extract keyframes, and
+            detect exact file duplicates offline. Removing a record never deletes the file on disk.
           </p>
           <div className="mt-4">
             <Button size="sm" onClick={() => setActiveSection("scanner")}>
@@ -177,19 +238,28 @@ export function LibraryView() {
                     className="transition-colors hover:bg-[var(--bg-elevated)]"
                   >
                     <td className="px-4 py-3">
-                      <button
-                        type="button"
-                        onClick={() => selectVideo(video.id, true)}
-                        className="block max-w-[280px] truncate text-left font-medium text-[var(--text-primary)] hover:underline cursor-pointer"
-                        title={video.display_name}
-                      >
-                        {video.display_name}
-                      </button>
-                      <div
-                        className="font-mono-data mt-0.5 max-w-[280px] truncate text-xs text-[var(--text-muted)]"
-                        title={video.original_filename}
-                      >
-                        {video.original_filename}
+                      <div className="flex items-center gap-3">
+                        <ClipThumbnail
+                          video={video}
+                          desktopRuntime={desktopRuntime}
+                          size="row"
+                        />
+                        <div className="min-w-0">
+                          <button
+                            type="button"
+                            onClick={() => selectVideo(video.id, true)}
+                            className="block max-w-[240px] truncate text-left font-medium text-[var(--text-primary)] hover:underline cursor-pointer"
+                            title={video.display_name}
+                          >
+                            {video.display_name}
+                          </button>
+                          <div
+                            className="font-mono-data mt-0.5 max-w-[240px] truncate text-xs text-[var(--text-muted)]"
+                            title={video.original_filename}
+                          >
+                            {video.original_filename}
+                          </div>
+                        </div>
                       </div>
                     </td>
                     <td className="px-4 py-3 text-xs text-[var(--text-secondary)]">
@@ -214,6 +284,13 @@ export function LibraryView() {
                           tone="warn"
                           label={`${video.duplicate_count} ${
                             video.duplicate_count === 1 ? "duplicate" : "duplicates"
+                          }`}
+                        />
+                      ) : video.extracted_frame_count > 0 ? (
+                        <StatusDot
+                          tone="ok"
+                          label={`${video.extracted_frame_count} ${
+                            video.extracted_frame_count === 1 ? "frame" : "frames"
                           }`}
                         />
                       ) : (
@@ -248,10 +325,17 @@ export function LibraryView() {
           {items.map((video) => (
             <div
               key={video.id}
-              className="flex flex-col justify-between rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4"
+              className="flex flex-col justify-between rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5"
             >
               <div>
-                <div className="flex items-start justify-between gap-3">
+                <button
+                  type="button"
+                  onClick={() => selectVideo(video.id, true)}
+                  className="block w-full text-left cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)] rounded-md"
+                >
+                  <ClipThumbnail video={video} desktopRuntime={desktopRuntime} size="card" />
+                </button>
+                <div className="mt-3 flex items-start justify-between gap-3">
                   <button
                     type="button"
                     onClick={() => selectVideo(video.id, true)}
@@ -270,17 +354,21 @@ export function LibraryView() {
                 >
                   {video.original_filename}
                 </p>
-                <div className="font-mono-data mt-4 flex items-center justify-between text-xs text-[var(--text-secondary)]">
+                <div className="font-mono-data mt-3 flex items-center justify-between text-xs text-[var(--text-secondary)]">
                   <span>
                     {video.metadata?.width && video.metadata?.height
                       ? `${video.metadata.width}×${video.metadata.height}`
                       : "—"}
                   </span>
-                  <span>{formatDuration(video.metadata?.duration_seconds)}</span>
+                  <span>
+                    {video.extracted_frame_count > 0
+                      ? `${video.extracted_frame_count} frames`
+                      : formatDuration(video.metadata?.duration_seconds)}
+                  </span>
                   <span>{formatBytes(video.file_size_bytes)}</span>
                 </div>
               </div>
-              <div className="mt-4 flex items-center justify-between border-t border-[var(--border-subtle)] pt-3">
+              <div className="mt-3 flex items-center justify-between border-t border-[var(--border-subtle)] pt-3">
                 <span className="font-mono-data text-[11px] text-[var(--text-muted)]">
                   {shortHash(video.sha256_checksum)}
                 </span>
@@ -304,7 +392,7 @@ export function LibraryView() {
       >
         <DialogContent
           title="Remove clip from Kakapo VG?"
-          description="Only Kakapo VG's saved record will be removed. Your original video file on disk will remain untouched."
+          description="Only Kakapo VG's saved record and cached frames will be removed. Your original video file on disk will remain untouched."
         >
           {pendingDelete ? (
             <div className="space-y-4">

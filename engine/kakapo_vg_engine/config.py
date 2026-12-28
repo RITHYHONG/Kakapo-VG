@@ -23,6 +23,7 @@ DEFAULT_SETTINGS: dict[str, tuple[str, Any]] = {
     "processing.max_cpu_threads": ("processing", max(1, min(4, (os.cpu_count() or 2)))),
     "processing.hardware_acceleration": ("processing", "auto"),
     "processing.frame_interval_seconds": ("processing", 2.5),
+    "processing.extraction_mode": ("processing", "adaptive"),
     "storage.copy_imported_videos": ("storage", False),
     "storage.auto_clean_temp": ("storage", True),
     "privacy.online_discovery_enabled": ("privacy", False),
@@ -41,6 +42,8 @@ class ProfileLimits:
     batch_size: int
     max_concurrent_jobs: int
     allow_hardware_acceleration: bool
+    max_frame_width: int
+    max_frames_per_video: int
 
 
 RESOURCE_PROFILES: dict[str, ProfileLimits] = {
@@ -51,6 +54,8 @@ RESOURCE_PROFILES: dict[str, ProfileLimits] = {
         batch_size=4,
         max_concurrent_jobs=1,
         allow_hardware_acceleration=False,
+        max_frame_width=960,
+        max_frames_per_video=2000,
     ),
     "balanced": ProfileLimits(
         name="balanced",
@@ -59,6 +64,8 @@ RESOURCE_PROFILES: dict[str, ProfileLimits] = {
         batch_size=8,
         max_concurrent_jobs=1,
         allow_hardware_acceleration=True,
+        max_frame_width=1280,
+        max_frames_per_video=4000,
     ),
     "performance": ProfileLimits(
         name="performance",
@@ -67,6 +74,8 @@ RESOURCE_PROFILES: dict[str, ProfileLimits] = {
         batch_size=16,
         max_concurrent_jobs=2,
         allow_hardware_acceleration=True,
+        max_frame_width=1280,
+        max_frames_per_video=8000,
     ),
 }
 
@@ -119,6 +128,7 @@ class EngineConfig:
             self.artifacts_dir,
             self.artifacts_dir / "thumbnails",
             self.artifacts_dir / "frames",
+            self.artifacts_dir / "previews",
             self.artifacts_dir / "embeddings",
             self.artifacts_dir / "indexes",
             self.artifacts_dir / "reports",

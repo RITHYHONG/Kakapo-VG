@@ -24,6 +24,18 @@ export function formatDuration(seconds: number | null | undefined): string {
   return hrs > 0 ? `${hrs}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
 }
 
+export function formatPreciseTimecode(seconds: number | null | undefined): string {
+  if (seconds == null || Number.isNaN(seconds) || seconds < 0) return "—";
+  const hrs = Math.floor(seconds / 3600);
+  const mins = Math.floor((seconds % 3600) / 60);
+  const rem = seconds % 60;
+  const wholeSecs = Math.floor(rem);
+  const tenths = Math.floor((rem - wholeSecs) * 10);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const base = `${pad(mins)}:${pad(wholeSecs)}.${tenths}`;
+  return hrs > 0 ? `${hrs}:${base}` : base;
+}
+
 export function formatBitrate(bps: number | null | undefined): string {
   if (bps == null || bps <= 0) return "—";
   if (bps >= 1_000_000) return `${(bps / 1_000_000).toFixed(2)} Mbps`;

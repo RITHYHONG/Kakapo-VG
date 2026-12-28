@@ -61,6 +61,10 @@ Kakapo VG uses a **three-tier local desktop architecture** that strictly separat
   - Reads the single-line JSON readiness handshake from stdout: `{"event":"ready","host":"127.0.0.1","port":54321,"pid":1234,"version":"0.1.0"}`.
   - Monitors child exit status and provides automatic/explicit crash recovery with bounded backoff.
   - On shutdown, sends authenticated `POST /v1/system/shutdown`, waits up to 3 seconds for clean exit, then forcefully kills the process if hung.
+- **Custom Local Media Protocol (`media_protocol.rs`):**
+  - Registers Tauri 2 asynchronous URI scheme `kakapomedia` (`kakapomedia://localhost/...` on macOS/Linux; `http://kakapomedia.localhost/...` on Windows WebView2) strictly locked to ID-only routes (`/videos/{id}/thumbnail`, `/videos/{id}/stream`, `/frames/{id}`).
+  - Resolves canonical local file descriptors via the authenticated sidecar (`GET /v1/media/resolve/{kind}/{id}`) — never accepts filesystem paths from the renderer and never exposes `X-KakapoVG-Token` in media URLs.
+  - Serves RFC 9110 `206 Partial Content` byte ranges directly from disk (`File::seek` + `take`) with a `2 MiB` chunk cap per response so scrubbing multi-GB videos stays memory-safe on 8 GB RAM hardware.
 - **IPC Bridge (`ipc.rs` & `commands.rs`):**
   - Attaches `X-KakapoVG-Token`, `X-Request-ID`, and `X-Correlation-ID` to every request.
   - Enforces per-operation timeouts (e.g., 5 s health, 120 s large-file import/hash, 30 s DB query).
@@ -130,21 +134,27 @@ Every IPC exchange uses a uniform envelope verified by Pydantic v2 (Python), Ser
 }
 ```
 
-### Allowlisted M1 Operations
+### Allowlisted M1–M2 Operations
 | Operation | HTTP Method & Path | Timeout | Description |
 |---|---|---|---|
 | `system.health` | `GET /v1/health` | 5 s | Authenticated liveness, engine version, DB schema version, hardware summary |
 | `system.diagnostics` | `GET /v1/diagnostics` | 10 s | OS/CPU/RAM/EP probe, FFmpeg/FFprobe availability, DB path & size, active jobs |
 | `system.shutdown` | `POST /v1/system/shutdown` | 5 s | Graceful cancellation of active jobs and clean server stop |
 | `dashboard.stats` | `GET /v1/dashboard/stats` | 10 s | Real SQLite counts (videos, references, jobs, matches, review queue, index health) |
-| `video.import` | `POST /v1/videos/import` | 120 s | Validates media via FFprobe, streams SHA-256, persists video + metadata + job events |
-| `video.list` | `GET /v1/videos` | 10 s | Lists imported videos with role/search filtering and metadata |
-| `video.get` | `GET /v1/videos/{video_id}` | 10 s | Fetches full video record, technical metadata, assets, and related jobs |
-| `video.delete` | `DELETE /v1/videos/{video_id}` | 15 s | Removes database record and managed artifacts (never deletes user's original source file) |
-| `job.list` | `GET /v1/jobs` | 10 s | Lists scan/import jobs with pagination and status filtering |
+| `video.import` | `POST /v1/videos/import` | 120 s | Validates media via FFprobe, streams SHA-256, generates poster thumbnail, persists video + metadata + job events |
+| `video.list` | `GET /v1/videos` | 10 s | Lists imported videos with role/search filtering, metadata, thumbnail/proxy flags, and extracted frame counts |
+| `video.get` | `GET /v1/videos/{video_id}` | 10 s | Fetches full video record, technical metadata, playability flags, and extracted frame count |
+| `video.delete` | `DELETE /v1/videos/{video_id}` | 15 s | Removes database record and managed artifacts (`thumbnails`/`frames`/`previews`) while preserving the original source file |
+| `video.extract_frames` | `POST /v1/videos/{video_id}/extract-frames` | 15 s | Enqueues background FFmpeg keyframe extraction (`fixed`/`adaptive`/`high_accuracy`) on bounded `BackgroundJobWorker` |
+| `video.frames.list` | `GET /v1/videos/{video_id}/frames` | 10 s | Returns paginated persisted `extracted_frames` ordered by `frame_index` |
+| `video.preview_proxy` | `POST /v1/videos/{video_id}/preview-proxy` | 15 s | Enqueues on-demand local 720p MP4/WebM preview proxy (or fast lossless remux) for non-native containers (MKV/AVI) |
+| `media.resolve` | `GET /v1/media/resolve/{kind}/{item_id}` | 10 s | Internal authenticated descriptor lookup (`thumbnail`, `stream`, `frame`) used exclusively by Rust's `kakapomedia` protocol |
+| `storage.summary` | `GET /v1/storage/summary` | 15 s | Computes real local disk usage breakdown across DB/backups, thumbnails, frames, preview proxies, and temp scratch |
+| `storage.cleanup` | `POST /v1/storage/cleanup` | 30 s | Safely cleans inactive temp scratch, cached preview proxies, and orphaned artifacts without touching user source videos |
+| `job.list` | `GET /v1/jobs` | 10 s | Lists scan/import/processing jobs with pagination and status filtering |
 | `job.get` | `GET /v1/jobs/{job_id}` | 10 s | Returns job record plus ordered `scan_job_events` timeline |
-| `job.cancel` | `POST /v1/jobs/{job_id}/cancel` | 10 s | Requests cooperative cancellation and transitions active job to `CANCELLED` |
-| `job.retry` | `POST /v1/jobs/{job_id}/retry` | 120 s | Creates a fresh retry attempt for a `FAILED` or `CANCELLED` job |
+| `job.cancel` | `POST /v1/jobs/{job_id}/cancel` | 10 s | Requests cooperative cancellation (terminating active FFmpeg subprocess) and transitions job to `CANCELLED` |
+| `job.retry` | `POST /v1/jobs/{job_id}/retry` | 120 s | Creates a fresh retry attempt for a `FAILED` or `CANCELLED` import, extraction, or proxy job |
 | `settings.get` | `GET /v1/settings` | 10 s | Reads persisted `application_settings` key-value configuration |
 | `settings.update` | `PUT /v1/settings` | 10 s | Validates and atomically updates persisted settings |
 | `database.backup` | `POST /v1/database/backup` | 30 s | Uses SQLite online backup API (`sqlite3.Connection.backup`) to snapshot DB |
@@ -163,8 +173,9 @@ At runtime, Kakapo VG stores state in the OS-standard application data directory
 │   ├── kakapo_vg.db           # Primary SQLite database (WAL)
 │   └── backups/              # Timestamped consistent SQLite backups
 ├── artifacts/
-│   ├── thumbnails/           # Generated preview thumbnails (M2)
+│   ├── thumbnails/           # Generated poster JPEG thumbnails (M2)
 │   ├── frames/               # Extracted keyframes organized by video_id (M2/M3)
+│   ├── previews/             # Optional on-demand local 720p preview proxies for MKV/AVI (M2)
 │   ├── embeddings/           # Memory-mapped float16/float32 .npy / .bin tensors (M4)
 │   ├── indexes/              # Versioned USearch vector index files (M5)
 │   └── reports/              # Exported PDF reports (M8)

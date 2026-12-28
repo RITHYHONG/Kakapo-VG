@@ -1,11 +1,13 @@
-"""Allowlisted local IPC routes for Kakapo VG M1."""
+"""Allowlisted local IPC routes for Kakapo VG M1–M2."""
 
 from __future__ import annotations
 
 import json
+import mimetypes
 import os
 import threading
 import uuid
+from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Query, Request
@@ -23,15 +25,23 @@ from kakapo_vg_engine.contracts.schemas import (
     DeleteVideoData,
     DiagnosticsData,
     EventLevel,
+    ExtractedFrameListData,
+    ExtractFramesRequest,
+    ExtractionMode,
     HealthData,
     JobListData,
     JobRecordDTO,
     JobStatus,
     JobType,
     ProcessingProfile,
+    ResolvedMediaData,
+    RetryJobData,
     SettingsData,
     SettingsUpdateRequest,
     ShutdownData,
+    StorageCleanupData,
+    StorageCleanupRequest,
+    StorageSummaryData,
     VideoImportData,
     VideoImportRequest,
     VideoListData,
@@ -41,12 +51,31 @@ from kakapo_vg_engine.contracts.schemas import (
 )
 from kakapo_vg_engine.db import repository
 from kakapo_vg_engine.db.engine import backup_sqlite_database
-from kakapo_vg_engine.db.models import ScanJob
+from kakapo_vg_engine.db.models import ScanJob, Video
 from kakapo_vg_engine.jobs.lifecycle import JobManager
+from kakapo_vg_engine.jobs.worker import BackgroundJobWorker
+from kakapo_vg_engine.media.ffmpeg import MediaProcessingError, generate_video_thumbnail
 from kakapo_vg_engine.media.ffprobe import MediaValidationError, probe_video_file
 from kakapo_vg_engine.media.hashing import OperationCancelledError, compute_file_sha256
+from kakapo_vg_engine.media.storage import cleanup_storage, compute_storage_summary
 from kakapo_vg_engine.security.auth import CORRELATION_ID_HEADER, REQUEST_ID_HEADER
-from kakapo_vg_engine.security.paths import PathSecurityError, validate_import_video_path
+from kakapo_vg_engine.security.paths import (
+    PathSecurityError,
+    cleanup_temp_dir,
+    cleanup_video_artifacts,
+    create_safe_job_temp_dir,
+    resolve_confined_artifact_path,
+    validate_import_video_path,
+)
+
+_STREAM_MIME_BY_EXT: dict[str, str] = {
+    ".mp4": "video/mp4",
+    ".m4v": "video/mp4",
+    ".mov": "video/quicktime",
+    ".webm": "video/webm",
+    ".mkv": "video/x-matroska",
+    ".avi": "video/x-msvideo",
+}
 
 
 def _request_ids(request: Request) -> tuple[str, str]:
@@ -89,6 +118,18 @@ def _fail(
     return JSONResponse(status_code=status_code, content=envelope.model_dump())
 
 
+def _resolve_stream_mime(path: Path, stored_mime: str | None) -> str:
+    ext = path.suffix.lower()
+    if ext in _STREAM_MIME_BY_EXT:
+        return _STREAM_MIME_BY_EXT[ext]
+    if stored_mime and stored_mime.startswith("video/"):
+        return stored_mime
+    guessed, _ = mimetypes.guess_type(path.name)
+    if guessed and guessed.startswith("video/"):
+        return guessed
+    return "application/octet-stream"
+
+
 def _execute_import_job(
     *,
     config: EngineConfig,
@@ -98,7 +139,7 @@ def _execute_import_job(
     correlation_id: str,
     retry_of_job_id: str | None = None,
 ) -> tuple[VideoImportData | None, ApiError | None, int]:
-    """Run the persisted M1 local video import & metadata extraction pipeline."""
+    """Run local video validation, metadata extraction, SHA-256 hashing, and poster thumbnail."""
     with session_factory() as session:
         job = job_manager.create_job(
             session,
@@ -106,6 +147,7 @@ def _execute_import_job(
             profile=payload.profile,
             correlation_id=correlation_id,
             config={
+                "task": "import_metadata",
                 "source_path": payload.source_path,
                 "role": payload.role.value,
                 "display_name": payload.display_name,
@@ -117,6 +159,7 @@ def _execute_import_job(
         job_id = job.id
 
     cancel_flag = job_manager.register_active_job(job_id)
+    job_temp_dir: Path | None = None
     try:
         with session_factory() as session:
             job_manager.transition(
@@ -138,6 +181,9 @@ def _execute_import_job(
                 progress_percent=35.0,
                 details={"filename": canonical_path.name},
             )
+            settings, _ = repository.get_settings(session)
+            raw_threads = settings.get("processing.max_cpu_threads")
+            max_threads = int(raw_threads) if isinstance(raw_threads, (int, float)) else None
 
         probed = probe_video_file(canonical_path, ffprobe_bin=config.ffprobe_bin)
         if cancel_flag.is_set():
@@ -159,18 +205,53 @@ def _execute_import_job(
                 probed=probed,
                 notes=payload.notes,
             )
+            session.commit()
+            video_id = video_dto.id
+
+        # Generate lightweight poster thumbnail locally without touching the original file
+        thumbnail_ok = False
+        job_temp_dir = create_safe_job_temp_dir(config.temp_dir, job_id)
+        try:
+            thumb_asset = generate_video_thumbnail(
+                source_path=canonical_path,
+                video_id=video_id,
+                artifacts_dir=config.artifacts_dir,
+                temp_dir=job_temp_dir,
+                duration_seconds=probed.duration_seconds,
+                ffmpeg_bin=config.ffmpeg_bin,
+                max_cpu_threads=max_threads,
+            )
+            with session_factory() as session:
+                repository.upsert_video_asset(
+                    session,
+                    video_id=video_id,
+                    asset_type="thumbnail",
+                    asset=thumb_asset,
+                )
+            thumbnail_ok = True
+        except MediaProcessingError:
+            thumbnail_ok = False
+
+        with session_factory() as session:
+            refreshed_video = repository.get_video(session, video_id)
+            assert refreshed_video is not None
             job_manager.transition(
                 session,
                 job_id,
                 JobStatus.COMPLETED,
-                message="Video metadata and SHA-256 checksum persisted locally.",
+                message=(
+                    "Video metadata, SHA-256 checksum, and poster thumbnail persisted locally."
+                    if thumbnail_ok
+                    else "Video metadata and SHA-256 checksum persisted locally."
+                ),
                 progress_percent=100.0,
-                video_id=video_dto.id,
+                video_id=video_id,
                 details={
-                    "video_id": video_dto.id,
+                    "video_id": video_id,
                     "video_codec": probed.video_codec,
                     "resolution": f"{probed.width}x{probed.height}",
                     "exact_duplicate_count": len(duplicate_ids),
+                    "thumbnail_generated": thumbnail_ok,
                 },
             )
             job_dto = repository.get_job_with_events(session, job_id)
@@ -178,7 +259,7 @@ def _execute_import_job(
 
         return (
             VideoImportData(
-                video=video_dto,
+                video=refreshed_video,
                 job=job_dto,
                 exact_duplicate_of_video_ids=duplicate_ids,
             ),
@@ -268,6 +349,8 @@ def _execute_import_job(
             500,
         )
     finally:
+        if job_temp_dir is not None:
+            cleanup_temp_dir(job_temp_dir, config.temp_dir)
         job_manager.unregister_active_job(job_id)
 
 
@@ -276,6 +359,7 @@ def create_router(
     config: EngineConfig,
     session_factory: sessionmaker[Session],
     job_manager: JobManager,
+    job_worker: BackgroundJobWorker,
     recovered_job_count: int,
     shutdown_callback: Any | None = None,
 ) -> APIRouter:
@@ -398,11 +482,275 @@ def create_router(
                 code="VIDEO_NOT_FOUND",
                 message="Requested video record does not exist.",
             )
+        cleanup_video_artifacts(config.artifacts_dir, video_id)
         return _ok(
             request,
             "video.delete",
             DeleteVideoData(deleted_video_id=video_id, source_file_preserved=True),
         )
+
+    @router.post("/videos/{video_id}/extract-frames")
+    def extract_frames(
+        request: Request,
+        video_id: str,
+        payload: ExtractFramesRequest | None = None,
+    ) -> Any:
+        _, corr_id = _request_ids(request)
+        req = payload or ExtractFramesRequest()
+
+        if req.extraction_mode == ExtractionMode.SCENE:
+            return _fail(
+                request,
+                "video.extract_frames",
+                status_code=400,
+                code="MODE_NOT_AVAILABLE",
+                message=(
+                    "Scene-based extraction unlocks in M3 scene detection. "
+                    "Choose Adaptive, Fixed Interval, or High Accuracy."
+                ),
+            )
+
+        with session_factory() as session:
+            video = session.get(Video, video_id)
+            if video is None:
+                return _fail(
+                    request,
+                    "video.extract_frames",
+                    status_code=404,
+                    code="VIDEO_NOT_FOUND",
+                    message="Requested video record does not exist.",
+                )
+            settings, _ = repository.get_settings(session)
+            profile = req.profile or ProcessingProfile(
+                str(settings.get("processing.profile", ProcessingProfile.BALANCED.value))
+            )
+            job_type = (
+                JobType.INDEX_REFERENCE
+                if video.role == VideoRole.REFERENCE.value
+                else JobType.ANALYZE_VIDEO
+            )
+            job = job_manager.create_job(
+                session,
+                job_type=job_type,
+                profile=profile,
+                correlation_id=corr_id,
+                video_id=video_id,
+                config={
+                    "task": "extract_frames",
+                    "video_id": video_id,
+                    "extraction_mode": req.extraction_mode.value,
+                    "interval_seconds": req.interval_seconds,
+                },
+                initial_message=f"Queued local keyframe extraction ({req.extraction_mode.value}).",
+            )
+            job_dto = repository.get_job_with_events(session, job.id)
+            assert job_dto is not None
+
+        job_worker.enqueue_extract_frames(job_dto.id)
+        return _ok(request, "video.extract_frames", job_dto)
+
+    @router.get("/videos/{video_id}/frames")
+    def list_video_frames(
+        request: Request,
+        video_id: str,
+        limit: Annotated[int, Query(ge=1, le=1000)] = 200,
+        offset: Annotated[int, Query(ge=0)] = 0,
+    ) -> Any:
+        with session_factory() as session:
+            if session.get(Video, video_id) is None:
+                return _fail(
+                    request,
+                    "video.frames.list",
+                    status_code=404,
+                    code="VIDEO_NOT_FOUND",
+                    message="Requested video record does not exist.",
+                )
+            items, total, mode = repository.list_extracted_frames(
+                session, video_id, limit=limit, offset=offset
+            )
+        return _ok(
+            request,
+            "video.frames.list",
+            ExtractedFrameListData(
+                video_id=video_id,
+                items=items,
+                total=total,
+                extraction_mode=mode,
+            ),
+        )
+
+    @router.post("/videos/{video_id}/preview-proxy")
+    def create_preview_proxy(request: Request, video_id: str) -> Any:
+        _, corr_id = _request_ids(request)
+        with session_factory() as session:
+            video = session.get(Video, video_id)
+            if video is None:
+                return _fail(
+                    request,
+                    "video.preview_proxy",
+                    status_code=404,
+                    code="VIDEO_NOT_FOUND",
+                    message="Requested video record does not exist.",
+                )
+            settings, _ = repository.get_settings(session)
+            profile = ProcessingProfile(
+                str(settings.get("processing.profile", ProcessingProfile.BALANCED.value))
+            )
+            job = job_manager.create_job(
+                session,
+                job_type=JobType.IMPORT_METADATA,
+                profile=profile,
+                correlation_id=corr_id,
+                video_id=video_id,
+                config={
+                    "task": "preview_proxy",
+                    "video_id": video_id,
+                },
+                initial_message="Queued local preview proxy generation.",
+            )
+            job_dto = repository.get_job_with_events(session, job.id)
+            assert job_dto is not None
+
+        job_worker.enqueue_preview_proxy(job_dto.id)
+        return _ok(request, "video.preview_proxy", job_dto)
+
+    @router.get("/media/resolve/{kind}/{item_id}")
+    def resolve_media(request: Request, kind: str, item_id: str) -> Any:
+        """Internal authenticated descriptor lookup for Rust's kakapomedia:// protocol."""
+        if kind not in {"thumbnail", "stream", "frame"}:
+            return _fail(
+                request,
+                "media.resolve",
+                status_code=400,
+                code="INVALID_MEDIA_KIND",
+                message="Unsupported media descriptor kind.",
+            )
+
+        with session_factory() as session:
+            try:
+                if kind == "thumbnail":
+                    asset = repository.get_video_asset(session, item_id, "thumbnail")
+                    if asset is None:
+                        return _fail(
+                            request,
+                            "media.resolve",
+                            status_code=404,
+                            code="MEDIA_NOT_FOUND",
+                            message="Poster thumbnail is not available for this video.",
+                        )
+                    resolved = resolve_confined_artifact_path(
+                        config.artifacts_dir, asset.relative_path, must_exist=True
+                    )
+                    return _ok(
+                        request,
+                        "media.resolve",
+                        ResolvedMediaData(
+                            file_path=str(resolved),
+                            mime_type=asset.mime_type,
+                            file_size_bytes=resolved.stat().st_size,
+                            etag=asset.sha256_checksum[:16],
+                        ),
+                    )
+
+                if kind == "frame":
+                    frame = repository.get_extracted_frame(session, item_id)
+                    if frame is None:
+                        return _fail(
+                            request,
+                            "media.resolve",
+                            status_code=404,
+                            code="MEDIA_NOT_FOUND",
+                            message="Requested extracted frame does not exist.",
+                        )
+                    resolved = resolve_confined_artifact_path(
+                        config.artifacts_dir, frame.relative_path, must_exist=True
+                    )
+                    return _ok(
+                        request,
+                        "media.resolve",
+                        ResolvedMediaData(
+                            file_path=str(resolved),
+                            mime_type="image/jpeg",
+                            file_size_bytes=resolved.stat().st_size,
+                            etag=frame.sha256_checksum[:16],
+                        ),
+                    )
+
+                # kind == "stream": prefer cached preview proxy when available, else source_path
+                video = session.get(Video, item_id)
+                if video is None:
+                    return _fail(
+                        request,
+                        "media.resolve",
+                        status_code=404,
+                        code="VIDEO_NOT_FOUND",
+                        message="Requested video record does not exist.",
+                    )
+                proxy = repository.get_video_asset(session, item_id, "preview_proxy")
+                if proxy is not None:
+                    try:
+                        proxy_path = resolve_confined_artifact_path(
+                            config.artifacts_dir, proxy.relative_path, must_exist=True
+                        )
+                        return _ok(
+                            request,
+                            "media.resolve",
+                            ResolvedMediaData(
+                                file_path=str(proxy_path),
+                                mime_type=proxy.mime_type,
+                                file_size_bytes=proxy_path.stat().st_size,
+                                etag=proxy.sha256_checksum[:16],
+                            ),
+                        )
+                    except PathSecurityError:
+                        # Fall through to source file if proxy was deleted externally
+                        pass
+
+                source_path = validate_import_video_path(video.source_path)
+                mime_type = _resolve_stream_mime(source_path, video.mime_type)
+                return _ok(
+                    request,
+                    "media.resolve",
+                    ResolvedMediaData(
+                        file_path=str(source_path),
+                        mime_type=mime_type,
+                        file_size_bytes=source_path.stat().st_size,
+                        etag=video.sha256_checksum[:16],
+                    ),
+                )
+
+            except PathSecurityError as exc:
+                status = 404 if exc.code == "FILE_NOT_FOUND" else 400
+                return _fail(
+                    request,
+                    "media.resolve",
+                    status_code=status,
+                    code=exc.code,
+                    message=exc.message,
+                )
+
+    @router.get("/storage/summary")
+    def storage_summary(request: Request) -> dict[str, Any]:
+        with session_factory() as session:
+            summary: StorageSummaryData = compute_storage_summary(config, session)
+        return _ok(request, "storage.summary", summary)
+
+    @router.post("/storage/cleanup")
+    def storage_cleanup(
+        request: Request,
+        payload: StorageCleanupRequest | None = None,
+    ) -> dict[str, Any]:
+        req = payload or StorageCleanupRequest()
+        with session_factory() as session:
+            result: StorageCleanupData = cleanup_storage(
+                config,
+                session,
+                active_job_ids=job_manager.active_job_ids(),
+                clean_temp=req.clean_temp,
+                clean_previews=req.clean_previews,
+                clean_orphan_artifacts=req.clean_orphan_artifacts,
+            )
+        return _ok(request, "storage.cleanup", result)
 
     @router.get("/jobs")
     def list_jobs(
@@ -467,6 +815,48 @@ def create_router(
                     message="Only FAILED or CANCELLED jobs can be retried.",
                 )
             cfg = json.loads(original.config_json or "{}")
+            task = str(cfg.get("task") or "import_metadata")
+            profile = ProcessingProfile(original.profile)
+
+            if task in {"extract_frames", "preview_proxy"}:
+                video_id = str(cfg.get("video_id") or original.video_id or "")
+                video_dto = repository.get_video(session, video_id) if video_id else None
+                if video_dto is None:
+                    return _fail(
+                        request,
+                        "job.retry",
+                        status_code=404,
+                        code="VIDEO_NOT_FOUND",
+                        message="Original video record no longer exists and cannot be retried.",
+                    )
+                new_job = job_manager.create_job(
+                    session,
+                    job_type=JobType(original.job_type),
+                    profile=profile,
+                    correlation_id=corr_id,
+                    video_id=video_id,
+                    config=cfg,
+                    retry_of_job_id=job_id,
+                    initial_message=(
+                        "Retrying local keyframe extraction."
+                        if task == "extract_frames"
+                        else "Retrying local preview proxy generation."
+                    ),
+                )
+                new_job_dto = repository.get_job_with_events(session, new_job.id)
+                assert new_job_dto is not None
+
+                if task == "extract_frames":
+                    job_worker.enqueue_extract_frames(new_job_dto.id)
+                else:
+                    job_worker.enqueue_preview_proxy(new_job_dto.id)
+
+                return _ok(
+                    request,
+                    "job.retry",
+                    RetryJobData(job=new_job_dto, video=video_dto),
+                )
+
             source_path = cfg.get("source_path")
             if not source_path:
                 return _fail(
@@ -481,7 +871,7 @@ def create_router(
                 role=VideoRole(cfg.get("role", VideoRole.QUERY.value)),
                 display_name=cfg.get("display_name"),
                 notes=cfg.get("notes"),
-                profile=ProcessingProfile(original.profile),
+                profile=profile,
             )
 
         result, err, status_code = _execute_import_job(
@@ -502,7 +892,16 @@ def create_router(
                 retryable=err.retryable,
                 details=err.details,
             )
-        return _ok(request, "job.retry", result)
+        assert result is not None
+        return _ok(
+            request,
+            "job.retry",
+            RetryJobData(
+                job=result.job,
+                video=result.video,
+                exact_duplicate_of_video_ids=result.exact_duplicate_of_video_ids,
+            ),
+        )
 
     @router.get("/settings")
     def get_settings(request: Request) -> dict[str, Any]:

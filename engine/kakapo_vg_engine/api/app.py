@@ -18,6 +18,8 @@ from kakapo_vg_engine.contracts.schemas import ApiEnvelope, ApiError
 from kakapo_vg_engine.db import repository
 from kakapo_vg_engine.db.engine import build_session_factory, create_sqlite_engine, run_migrations
 from kakapo_vg_engine.jobs.lifecycle import JobManager
+from kakapo_vg_engine.jobs.worker import BackgroundJobWorker
+from kakapo_vg_engine.media.storage import cleanup_storage
 from kakapo_vg_engine.security.auth import (
     CORRELATION_ID_HEADER,
     REQUEST_ID_HEADER,
@@ -32,6 +34,7 @@ class EngineRuntime:
     db_engine: Engine
     session_factory: sessionmaker[Session]
     job_manager: JobManager
+    job_worker: BackgroundJobWorker
     schema_revision: str
     recovered_job_count: int
 
@@ -51,9 +54,28 @@ def create_engine_app(
 
     with session_factory() as session:
         repository.seed_default_settings(session)
+        settings, _ = repository.get_settings(session)
 
     job_manager = JobManager(session_factory)
     recovered_job_count = job_manager.recover_interrupted_jobs()
+
+    # Clean orphaned scratch directories left by any prior unclean shutdown
+    if bool(settings.get("storage.auto_clean_temp", True)):
+        with session_factory() as session:
+            cleanup_storage(
+                config,
+                session,
+                active_job_ids=set(),
+                clean_temp=True,
+                clean_previews=False,
+                clean_orphan_artifacts=False,
+            )
+
+    job_worker = BackgroundJobWorker(
+        config=config,
+        session_factory=session_factory,
+        job_manager=job_manager,
+    )
 
     app = FastAPI(
         title="Kakapo VG Local Engine",
@@ -117,6 +139,7 @@ def create_engine_app(
         config=config,
         session_factory=session_factory,
         job_manager=job_manager,
+        job_worker=job_worker,
         recovered_job_count=recovered_job_count,
         shutdown_callback=shutdown_callback,
     )
@@ -128,6 +151,7 @@ def create_engine_app(
         db_engine=db_engine,
         session_factory=session_factory,
         job_manager=job_manager,
+        job_worker=job_worker,
         schema_revision=schema_revision,
         recovered_job_count=recovered_job_count,
     )

@@ -79,6 +79,7 @@ def engine_runtime(tmp_path: Path, auth_token: str) -> Iterator[EngineRuntime]:
     )
     runtime = create_engine_app(config)
     yield runtime
+    runtime.job_worker.shutdown(wait=True)
     runtime.db_engine.dispose()
 
 

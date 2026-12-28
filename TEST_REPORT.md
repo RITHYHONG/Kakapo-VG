@@ -58,6 +58,48 @@ This document records **actual observed test executions only**.
 
 ## M1 Acceptance Gate Summary
 
-- **Status:** **VERIFIED** (22 / 22 automated tests passing across Python, TypeScript, and Rust; 0 lint/clippy/mypy/tsc warnings; live native macOS Tauri 2 window running and authenticated against the local Python sidecar).
-- **Synthetic Smoke Fixture Ready:** 5-second 1280×720 H.264/AAC MP4 generated for hands-on UI check inside the running macOS window.
-- **Next Gate:** Confirm hands-on UI smoke check in the open window (import, inspect, backup, quit/relaunch), then begin planning **M2 — Video Processing**.
+- **Status:** **VERIFIED** (24 / 24 automated tests passing across Python, TypeScript, and Rust; 0 lint/clippy/mypy/tsc warnings; live native macOS Tauri 2 window running and authenticated against the local Python sidecar).
+
+---
+
+## Milestone M2 — Video Processing Test Results (2026-12-28)
+
+### Unified Gate (`./scripts/verify_m1.sh`)
+- **Result:** **PASS (exit code `0`, total duration `21s`, 34 / 34 automated tests)**
+
+### 1. Python 3.12 Local Engine (`engine/`)
+
+| Check | Command | Result | Details |
+|---|---|---|---|
+| Linter | `uv run ruff check kakapo_vg_engine tests` | **PASS** | 0 errors across 23 engine modules and test suites |
+| Static Typing | `uv run mypy kakapo_vg_engine` | **PASS** | `mypy --strict`: 0 issues across 23 source files |
+| Full M1 + M2 Suite | `uv run pytest -v` | **PASS (21/21)** | All 16 M1 tests + 5 new M2 tests in `tests/test_video_processing.py` (`9.65s`) |
+| M2 Multi-Format Thumbnails & Playability | `test_multiformat_import_generates_thumbnails_and_playability_flags` | **PASS** | Verified offline FFprobe + FFmpeg JPEG poster generation & Pillow dimension check on MP4, MOV, WebM (`native_preview_supported=True`) and MKV, AVI (`native_preview_supported=False`), plus authenticated `/v1/media/resolve/*` checks |
+| M2 Frame Extraction Modes | `test_frame_extraction_modes_fixed_adaptive_and_high_accuracy` | **PASS** | Verified `fixed`, `adaptive` (confirmed static-clip near-duplicate pruning `pruned_duplicate_count > 0`), `high_accuracy` atomic frame replacement, ordered timestamps, and clean `400 MODE_NOT_AVAILABLE` gate on M3 `scene` mode |
+| M2 Cancellation & Retry | `test_background_extraction_cancellation_and_retry` | **PASS** | Verified cooperative cancellation, temp scratch cleanup, and linked `retry_of_job_id` background re-execution to `COMPLETED` |
+| M2 Preview Proxy, Storage & Non-Destructive Delete | `test_preview_proxy_storage_cleanup_and_non_destructive_delete` | **PASS** | Verified on-demand AVI preview proxy generation & stream resolver switch, `GET /v1/storage/summary`, `POST /v1/storage/cleanup` freeing temp & proxy caches, and `DELETE /v1/videos/{id}` cleaning derived artifacts while preserving original source video |
+| M2 Media Resolver Auth Guard | `test_media_resolve_rejects_invalid_kind_unknown_id_and_unauth` | **PASS** | Verified `401` unauthenticated rejection, `400 INVALID_MEDIA_KIND`, and `404` unknown ID handling |
+
+### 2. Frontend React / TypeScript Desktop UI (`src/`)
+
+| Check | Command | Result | Details |
+|---|---|---|---|
+| TypeScript Check | `npm run typecheck` (`tsc --noEmit`) | **PASS** | 0 errors under `strict: true` |
+| Unit & Component Tests | `npm test` (`CI=true vitest run`) | **PASS (7/7)** | Timecode & ID-only `kakapomedia` URL helpers, Scanner multi-file import + auto frame extraction, Results `VideoPreviewPlayer` + `FrameFilmstrip` + lightbox + Re-extract, MKV/AVI `Create Local Preview` fallback, Library frame counts, History `Open Video`, Settings `Local Storage & Cache` cleanup (`678 ms`) |
+| Production Bundle | `npm run build` (`vite build`) | **PASS** | Clean production bundle into `dist/` (`1.40s`) |
+
+### 3. Tauri 2 Rust Host (`src-tauri/`)
+
+| Check | Command | Result | Details |
+|---|---|---|---|
+| Rust Linter | `cd src-tauri && cargo clippy --all-targets -- -D warnings` | **PASS** | 0 warnings, 0 errors across all targets |
+| Rust Unit & Sidecar Tests | `cd src-tauri && cargo test` | **PASS (6/6)** | Existing `security` (2/2) + live `sidecar` handshake (1/1) + new `media_protocol::tests` (3/3: allowlisted ID-only route parser & traversal rejection, RFC 9110 `bytes=0-1`/open-ended/suffix/`416` range parser with chunk capping, real temp-file byte slicing) |
+| Native Binary Build | `cd src-tauri && cargo build` | **PASS** | Native macOS `arm64` desktop binary compiled cleanly (`3.39s`) |
+
+---
+
+## M2 Acceptance Gate Summary
+
+- **Status:** **VERIFIED** (34 / 34 automated tests passing across Python, TypeScript, and Rust; 0 ruff/mypy/tsc/clippy issues; native macOS binary builds cleanly).
+- **Note:** Automated headless Chrome visual audit was skipped on M2 because Chrome remote debugging (`DevToolsActivePort`) was not active during verification; visual/playback smoke check can be run directly in `npm run tauri dev`.
+- **Next Gate:** Cross-platform GitHub Actions CI verification on PR `feat/m2-video-processing`, then plan **M3 — Scene Detection**.
