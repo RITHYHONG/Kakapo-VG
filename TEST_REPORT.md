@@ -139,5 +139,44 @@ This document records **actual observed test executions only**.
 
 ## M3 Acceptance Gate Summary
 
-- **Status:** **VERIFIED** (36 / 36 automated tests passing across Python, TypeScript, and Rust; 0 ruff/mypy/tsc/clippy warnings; `opencv-python-headless 4.14.0.94` deduplicated cleanly from `scenedetect 0.7.4`).
-- **Next Gate:** Cross-platform GitHub Actions CI verification on PR `feat/m3-scene-detection`, then plan **M4 — Visual AI**.
+- **Status:** **VERIFIED & MERGED** (`e0a7f8b`, PR #2; 36 / 36 local tests + 5 / 5 cross-platform GitHub Actions CI checks green).
+
+---
+
+## Milestone M4 — Visual AI Test Results (2026-12-28)
+
+### Unified Gate (`./scripts/verify_m1.sh`)
+- **Result:** **PASS (exit code `0`, total duration `34s`, 41 / 41 automated tests)**
+
+### 1. Python 3.12 Local Engine (`engine/`)
+
+| Check | Command | Result | Details |
+|---|---|---|---|
+| Linter | `uv run ruff check kakapo_vg_engine tests` | **PASS** | 0 errors across 29 engine modules and test suites |
+| Static Typing | `uv run mypy kakapo_vg_engine` | **PASS** | `mypy --strict`: 0 issues across 29 source files |
+| Full M1–M4 Suite | `uv run pytest -v` | **PASS (26/26)** | All 23 M1–M3 tests + 3 new offline deterministic M4 suites in `tests/test_visual_ai.py` (`17.34s` total; `test_visual_ai.py` runs in `4.48s` completely offline) |
+| M4 Perceptual Hashing & HSV | `test_perceptual_hashes_and_hsv_detect_similarity_and_separate_distinct_frames` | **PASS** | Verified 64-bit DCT `pHash`, 64-bit `dHash`, and 128-bin HSV color histogram exact identity (`1.0`), invariance under resize + brightness + JPEG re-encode (`>= 0.85`), and clear separation from visually distinct frames |
+| M4 Download Security & Recovery | `test_model_download_https_allowlist_and_startup_recovery` | **PASS** | Verified HTTPS-only redirect allowlist (`huggingface.co`, `*.hf.co`), rejection of HTTP downgrades and arbitrary hosts, startup cleanup of stray `.part` downloads, and reset of crashed `'downloading'` status |
+| M4 End-to-End Visual AI Pipeline | `test_end_to_end_visual_ai_models_embeddings_and_pairwise_comparison` | **PASS** | Synthesized deterministic valid ONNX vision graph offline (`224×224 → 32-dim`), verified tampered `.onnx` SHA-256 rejection (`422 MODEL_CHECKSUM_MISMATCH`) and non-`.onnx` rejection (`400`), verified air-gapped `.onnx` import & auto-activation, verified automatic perceptual fingerprinting + `GENERATING_EMBEDDINGS` via ONNX Runtime `1.32.0` (`CoreMLExecutionProvider`/`CPUExecutionProvider`), verified binary `.bin` embedding files outside SQLite, verified `POST /v1/videos/compare` scores resized/re-encoded copy (`max_clip_cosine >= 0.90`, `max_phash_similarity >= 0.80`) markedly above unrelated footage, verified FK-safe weight deletion & video embedding artifact cleanup |
+
+### 2. Frontend React / TypeScript Desktop UI (`src/`)
+
+| Check | Command | Result | Details |
+|---|---|---|---|
+| TypeScript Check | `npm run typecheck` (`tsc --noEmit`) | **PASS** | 0 errors under `strict: true` |
+| Unit & Component Tests | `npm test` (`CI=true vitest run`) | **PASS (8/8)** | Added M4 verification for **Settings → Models** (`SigLIP Base`, Execution Providers, Download, air-gapped `Import .onnx`) and **Analysis Results** (`Refresh Visual AI`, `Compare Against Local Video`, side-by-side frame pairs with separated `AI Cosine`, `pHash`, `dHash`, timestamps, and limitations) (`1.14s`) |
+| Production Bundle | `npm run build` (`vite build`) | **PASS** | Clean production bundle into `dist/` (`1.64s`) |
+
+### 3. Tauri 2 Rust Host (`src-tauri/`)
+
+| Check | Command | Result | Details |
+|---|---|---|---|
+| Rust Linter | `cd src-tauri && cargo clippy --all-targets -- -D warnings` | **PASS** | 0 warnings across 8 new M4 IPC commands (`list_models`, `download_model`, `cancel_model_download`, `import_model_file`, `activate_model`, `delete_model`, `embed_video_frames`, `compare_videos`) and existing targets |
+| Rust Unit & Sidecar Tests | `cd src-tauri && cargo test` | **PASS (7/7)** | Added `security::tests::validates_local_onnx_model_paths` verifying `.onnx` extension enforcement, path validation, and rejection of non-`.onnx`/relative/null-byte paths alongside existing `media_protocol` (3/3) and live `sidecar` handshake (1/1) (`1.35s`) |
+
+---
+
+## M4 Acceptance Gate Summary
+
+- **Status:** **VERIFIED** (41 / 41 automated tests passing across Python, TypeScript, and Rust; 0 ruff/mypy/tsc/clippy warnings; 100% offline deterministic CI coverage).
+- **Next Gate:** Cross-platform GitHub Actions CI verification on PR `feat/m4-visual-ai`, then plan **M5 — Reference Library**.

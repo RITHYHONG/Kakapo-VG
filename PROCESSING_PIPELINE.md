@@ -12,7 +12,7 @@ QUEUED
         └─▶ EXTRACTING_METADATA      [M1 — Active]
               └─▶ EXTRACTING_FRAMES  [M2 — Active]
                     └─▶ DETECTING_SCENES        [M3 — Active]
-                          └─▶ GENERATING_EMBEDDINGS   [M4]
+                          └─▶ GENERATING_EMBEDDINGS   [M4 — Active]
                                 └─▶ ANALYZING_AUDIO         [M6]
                                       └─▶ SEARCHING_REFERENCES    [M5]
                                             └─▶ MATCHING_SEGMENTS       [M7]
@@ -44,14 +44,17 @@ Any active state ──▶ FAILED    (persisted error_code, error_message, recov
   - **High Accuracy (`high_accuracy`):** Dense `<= 1.0 s` sampling up to `1280px` long edge for detailed inspection.
 - Store frame dimensions, exact timestamp, `scene_id`, SHA-256, and disk pointer (`extracted_frames`).
 
-### Stage 3 — Multi-Layer Visual Similarity (M4/M5)
-1. **Exact Frame Match:** Frame SHA-256 equality check against `extracted_frames`.
-2. **Perceptual Filtering:** 64-bit `pHash` + `dHash` (Hamming distance) + 3-channel HSV color histogram Bhattacharyya distance. Cheap candidate pruning before heavy vector queries.
-3. **AI Visual Embeddings (ONNX Runtime):**
-   - **Primary Model (Balanced/Eco):** OpenCLIP `ViT-B-32` (`laion2b_s34b_b79k`, **MIT license**) — **vision encoder only**, static `224×224` input, 512-dim L2-normalized embedding.
-   - **High-Accuracy Model (Performance / Opt-in):** Google `siglip-base-patch16-224` (**Apache 2.0 license**) — **vision encoder only**, 768-dim L2-normalized embedding for better crop/subtitle/watermark localization.
-   - **Hardware Providers:** Runtime probe selects `CoreMLExecutionProvider` (macOS Apple Silicon) or `DmlExecutionProvider` (Windows DX12) with strict verification against silent failures and automatic `CPUExecutionProvider` fallback.
-   - **Batching & Memory Discipline:** Fixed micro-batches (Eco: 4, Balanced: 8, Performance: 16); explicitly release NumPy tensors between batches; store embeddings in memory-mapped `.bin`/`.npy` files outside SQLite.
+### Stage 3 — Multi-Layer Visual Similarity (M4 — Active; Vector Library Indexing in M5)
+1. **Exact File & Frame Match (M1/M4):** File SHA-256 and per-frame SHA-256 equality checks against `videos` and `extracted_frames`.
+2. **Perceptual Filtering (`perceptual-v1`, M4):** Computed automatically after keyframe extraction (and lazily backfilled for pre-M4 frames during comparison): 64-bit 2D-DCT `pHash`, 64-bit horizontal `dHash` (vectorized Hamming distance), and L2-normalized 128-bin (`8×4×4`) 3D HSV color histogram stored as compact `<f4` bytes (`512` bytes/frame) in `frame_fingerprints`.
+3. **AI Visual Embeddings (ONNX Runtime, M4):**
+   - **Pinned Open-Source Vision Catalog (User-Triggered Download or Air-Gapped `.onnx` Import):**
+     - **Google `siglip-base-patch16-224` (`onnx_int8`, ~90 MB, Apache-2.0, 768-dim):** Recommended default for 8 GB RAM systems.
+     - **Google `siglip-base-patch16-224` (`onnx_fp16`, ~178 MB, Apache-2.0, 768-dim):** Higher-precision half-precision option.
+     - **OpenCLIP `ViT-B-32` (`laion2b_s34b_b79k`, `onnx_fp32`, ~335 MB, MIT, 512-dim):** Classic visual baseline.
+   - **Single-Model Residency & Hardware Providers:** Loads at most one `InferenceSession` at a time (evicting + `gc.collect()` on switch or uninstall); selects `CoreMLExecutionProvider` (macOS Apple Silicon, `.mlmodelc` cache in `<data_dir>/models/cache/`) or `DmlExecutionProvider` (Windows DX12) with automatic `CPUExecutionProvider` fallback and `ort.disable_telemetry_events()`.
+   - **Batching & External Binary Storage:** Profile-bounded micro-batches (`Eco: 4`, `Balanced: 8`, `Performance: 16`); unit-normalized `<f4` vectors written atomically to `artifacts/embeddings/{video_id}/{model_version_id}.bin` and indexed via offsets + deterministic 63-bit `vector_key` in `frame_embeddings`.
+   - **Pairwise Multi-Layer Comparison (M4):** `POST /v1/videos/compare` evaluates separated exact, perceptual, HSV, and ONNX cosine signals across two local videos and surfaces side-by-side frame previews with timestamps and explicit non-legal limitation notices.
 4. **Vector Candidate Retrieval (M5):**
    - Query local versioned **USearch** (`usearch`, Apache 2.0) cosine HNSW index (`top-K` per query frame) so runtime scales sub-linearly with library size (never `O(N×M)` brute force).
 

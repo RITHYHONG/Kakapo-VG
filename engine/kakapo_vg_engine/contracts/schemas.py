@@ -181,6 +181,9 @@ class VideoRecordDTO(BaseModel):
     native_preview_supported: bool = True
     extracted_frame_count: int = 0
     scene_count: int = 0
+    fingerprint_count: int = 0
+    embedding_count: int = 0
+    embedded_model_key: str | None = None
 
 
 class VideoImportData(BaseModel):
@@ -348,11 +351,14 @@ class StorageSummaryData(BaseModel):
     thumbnails_bytes: int
     frames_bytes: int
     previews_bytes: int
+    embeddings_bytes: int = 0
+    models_bytes: int = 0
     temp_bytes: int
     total_bytes: int
     thumbnail_count: int
     extracted_frame_count: int
     preview_proxy_count: int
+    embedding_count: int = 0
     temp_entry_count: int
 
 
@@ -381,6 +387,121 @@ class RetryJobData(BaseModel):
     job: JobRecordDTO
     video: VideoRecordDTO | None = None
     exact_duplicate_of_video_ids: list[str] = Field(default_factory=list)
+
+
+class ModelDownloadProgressDTO(BaseModel):
+    status: str
+    bytes_downloaded: int = 0
+    total_bytes: int = 0
+    progress_percent: float = 0.0
+    error_message: str | None = None
+
+
+class ModelVersionDTO(BaseModel):
+    id: str
+    model_id: str
+    model_key: str
+    display_name: str
+    modality: str
+    license_spdx: str
+    commercial_allowed: bool
+    embedding_dim: int | None = None
+    description: str
+    version_tag: str
+    format: str
+    file_size_bytes: int | None = None
+    expected_sha256: str
+    verified_sha256: str | None = None
+    install_status: str
+    is_active: bool = False
+    recommended: bool = False
+    download_progress: ModelDownloadProgressDTO | None = None
+    created_at: str
+
+
+class ModelListData(BaseModel):
+    items: list[ModelVersionDTO]
+    active_model_version_id: str | None = None
+    onnxruntime_installed: bool = False
+    available_execution_providers: list[str] = Field(default_factory=list)
+
+
+class ModelImportRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    source_path: str = Field(min_length=1, max_length=4096)
+
+
+class ModelDeleteData(BaseModel):
+    deleted_model_version_id: str
+    freed_bytes: int
+
+
+class ModelCancelData(BaseModel):
+    model_version_id: str
+    cancelled: bool
+
+
+class EmbedVideoRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    model_version_id: str | None = Field(default=None, max_length=64)
+    profile: ProcessingProfile | None = None
+    recompute_fingerprints: bool = False
+
+
+class CompareVideosRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    query_video_id: str = Field(min_length=1, max_length=64)
+    target_video_id: str = Field(min_length=1, max_length=64)
+    model_version_id: str | None = Field(default=None, max_length=64)
+    max_pairs: int = Field(default=24, ge=1, le=100)
+
+
+class FrameMatchPairDTO(BaseModel):
+    query_frame_id: str
+    query_frame_index: int
+    query_timestamp_sec: float
+    target_frame_id: str
+    target_frame_index: int
+    target_timestamp_sec: float
+    exact_frame_match: bool
+    phash_hamming: int | None = None
+    phash_similarity: float | None = None
+    dhash_hamming: int | None = None
+    dhash_similarity: float | None = None
+    color_hist_similarity: float | None = None
+    clip_cosine: float | None = None
+    signals: list[str] = Field(default_factory=list)
+
+
+class ComparisonSummaryDTO(BaseModel):
+    exact_file_match: bool
+    exact_frame_match_count: int
+    notable_pair_count: int
+    strong_visual_pair_count: int
+    query_frame_count: int
+    target_frame_count: int
+    max_phash_similarity: float | None = None
+    max_dhash_similarity: float | None = None
+    max_color_hist_similarity: float | None = None
+    max_clip_cosine: float | None = None
+
+
+class VideoComparisonData(BaseModel):
+    query_video_id: str
+    query_video_name: str
+    target_video_id: str
+    target_video_name: str
+    summary: ComparisonSummaryDTO
+    pairs: list[FrameMatchPairDTO]
+    perceptual_algorithm_version: str
+    embedding_layer_status: str
+    embedding_model_key: str | None = None
+    embedding_model_version_tag: str | None = None
+    embedding_model_format: str | None = None
+    limitations: list[str] = Field(default_factory=list)
 
 
 VideoImportData.model_rebuild()

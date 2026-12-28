@@ -21,6 +21,7 @@ const STATUS_FILTER_OPTIONS = [
   { value: "EXTRACTING_METADATA", label: "Inspecting Media" },
   { value: "DETECTING_SCENES", label: "Detecting Scenes" },
   { value: "EXTRACTING_FRAMES", label: "Sampling Frames" },
+  { value: "GENERATING_EMBEDDINGS", label: "Analyzing Visuals" },
 ];
 
 export function HistoryView() {

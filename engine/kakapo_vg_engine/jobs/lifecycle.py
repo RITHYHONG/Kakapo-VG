@@ -23,7 +23,12 @@ from kakapo_vg_engine.db.models import ScanJob, ScanJobEvent
 ALLOWED_TRANSITIONS: dict[JobStatus, frozenset[JobStatus]] = {
     JobStatus.QUEUED: frozenset({JobStatus.INITIALIZING, JobStatus.CANCELLED, JobStatus.FAILED}),
     JobStatus.INITIALIZING: frozenset(
-        {JobStatus.EXTRACTING_METADATA, JobStatus.CANCELLED, JobStatus.FAILED}
+        {
+            JobStatus.EXTRACTING_METADATA,
+            JobStatus.GENERATING_EMBEDDINGS,
+            JobStatus.CANCELLED,
+            JobStatus.FAILED,
+        }
     ),
     JobStatus.EXTRACTING_METADATA: frozenset(
         {

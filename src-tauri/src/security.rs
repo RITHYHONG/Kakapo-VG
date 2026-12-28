@@ -69,6 +69,76 @@ pub fn validate_local_video_path(raw: &str) -> Result<PathBuf, KakapoVgError> {
     Ok(canonical)
 }
 
+const MAX_MODEL_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Validate and canonicalize an air-gapped local `.onnx` vision model file path.
+pub fn validate_local_model_path(raw: &str) -> Result<PathBuf, KakapoVgError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(KakapoVgError::InvalidPath(
+            "Model path cannot be empty.".to_string(),
+        ));
+    }
+    if trimmed.contains('\0') || trimmed.chars().any(|c| (c as u32) < 32) {
+        return Err(KakapoVgError::InvalidPath(
+            "Model path contains disallowed control characters.".to_string(),
+        ));
+    }
+
+    let path = Path::new(trimmed);
+    if !path.is_absolute() {
+        return Err(KakapoVgError::InvalidPath(
+            "Model path must be an absolute local path.".to_string(),
+        ));
+    }
+
+    let has_onnx_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("onnx"))
+        .unwrap_or(false);
+    if !has_onnx_ext {
+        return Err(KakapoVgError::InvalidPath(
+            "Only verified .onnx model files can be imported.".to_string(),
+        ));
+    }
+
+    let canonical = std::fs::canonicalize(path)
+        .map_err(|_| KakapoVgError::InvalidPath("Selected model file does not exist.".to_string()))?;
+
+    let canonical_onnx = canonical
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("onnx"))
+        .unwrap_or(false);
+    if !canonical_onnx {
+        return Err(KakapoVgError::InvalidPath(
+            "Resolved model file must use the .onnx extension.".to_string(),
+        ));
+    }
+
+    let metadata = std::fs::metadata(&canonical)
+        .map_err(|_| KakapoVgError::InvalidPath("Unable to read selected model file metadata.".to_string()))?;
+
+    if !metadata.is_file() {
+        return Err(KakapoVgError::InvalidPath(
+            "Selected model path must point to a regular file.".to_string(),
+        ));
+    }
+    if metadata.len() == 0 {
+        return Err(KakapoVgError::InvalidPath(
+            "Selected model file is empty (0 bytes).".to_string(),
+        ));
+    }
+    if metadata.len() > MAX_MODEL_FILE_BYTES {
+        return Err(KakapoVgError::InvalidPath(
+            "Selected model file exceeds the 2 GiB safety limit.".to_string(),
+        ));
+    }
+
+    Ok(canonical)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -88,5 +158,28 @@ mod tests {
         assert!(validate_local_video_path("").is_err());
         assert!(validate_local_video_path("relative/video.mp4").is_err());
         assert!(validate_local_video_path("/tmp/bad\0video.mp4").is_err());
+    }
+
+    #[test]
+    fn validates_local_onnx_model_paths() {
+        assert!(validate_local_model_path("").is_err());
+        assert!(validate_local_model_path("relative/model.onnx").is_err());
+        assert!(validate_local_model_path("/tmp/bad\0model.onnx").is_err());
+        assert!(validate_local_model_path("/tmp/weights.pt").is_err());
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "kakapo-vg-rust-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let onnx_file = temp_dir.join("sample.onnx");
+        let txt_file = temp_dir.join("sample.txt");
+        std::fs::write(&onnx_file, b"onnx-bytes").expect("write sample onnx");
+        std::fs::write(&txt_file, b"text-bytes").expect("write sample txt");
+
+        assert!(validate_local_model_path(&onnx_file.to_string_lossy()).is_ok());
+        assert!(validate_local_model_path(&txt_file.to_string_lossy()).is_err());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

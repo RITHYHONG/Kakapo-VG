@@ -134,7 +134,7 @@ Every IPC exchange uses a uniform envelope verified by Pydantic v2 (Python), Ser
 }
 ```
 
-### Allowlisted M1–M3 Operations
+### Allowlisted M1–M4 Operations
 | Operation | HTTP Method & Path | Timeout | Description |
 |---|---|---|---|
 | `system.health` | `GET /v1/health` | 5 s | Authenticated liveness, engine version, DB schema version, hardware summary |
@@ -150,6 +150,14 @@ Every IPC exchange uses a uniform envelope verified by Pydantic v2 (Python), Ser
 | `video.extract_frames` | `POST /v1/videos/{video_id}/extract-frames` | 15 s | Enqueues background keyframe extraction (`scene`, `adaptive`, `fixed`, `high_accuracy`) on bounded `BackgroundJobWorker` |
 | `video.frames.list` | `GET /v1/videos/{video_id}/frames` | 10 s | Returns paginated persisted `extracted_frames` ordered by `frame_index` with optional `scene_id` filter |
 | `video.preview_proxy` | `POST /v1/videos/{video_id}/preview-proxy` | 15 s | Enqueues on-demand local 720p MP4/WebM preview proxy (or fast lossless remux) for non-native containers (MKV/AVI) |
+| `video.embed` | `POST /v1/videos/{video_id}/embed` | 15 s | Enqueues offline `perceptual-v1` fingerprinting + `GENERATING_EMBEDDINGS` ONNX inference into binary `.bin` storage |
+| `video.compare` | `POST /v1/videos/compare` | 60 s | Runs multi-layer pairwise visual comparison (exact file/frame SHA-256, pHash, dHash, HSV histogram, ONNX CLIP/SigLIP cosine) between two local videos |
+| `models.list` | `GET /v1/models` | 10 s | Lists pinned ONNX vision models, install status, active selection, live download progress, and available local ONNX execution providers |
+| `models.download` | `POST /v1/models/{model_version_id}/download` | 15 s | Starts user-triggered streaming HTTPS download from pinned Hugging Face allowlist with live progress and mandatory SHA-256 check |
+| `models.cancel` | `POST /v1/models/{model_version_id}/cancel` | 10 s | Cancels an in-flight model download and removes temporary `.part` files |
+| `models.import` | `POST /v1/models/{model_version_id}/import` | 120 s | Validates and imports a local `.onnx` file offline after strict SHA-256 verification against `expected_sha256` |
+| `models.activate` | `POST /v1/models/{model_version_id}/activate` | 10 s | Sets an installed model version as `processing.active_visual_model` |
+| `models.delete` | `DELETE /v1/models/{model_version_id}` | 15 s | Removes local `.onnx` weights and compiled CoreML cache while keeping DB catalog row intact for `frame_embeddings` FK integrity |
 | `media.resolve` | `GET /v1/media/resolve/{kind}/{item_id}` | 10 s | Internal authenticated descriptor lookup (`thumbnail`, `stream`, `frame`) used exclusively by Rust's `kakapomedia` protocol |
 | `storage.summary` | `GET /v1/storage/summary` | 15 s | Computes real local disk usage breakdown across DB/backups, thumbnails, frames, preview proxies, and temp scratch |
 | `storage.cleanup` | `POST /v1/storage/cleanup` | 30 s | Safely cleans inactive temp scratch, cached preview proxies, and orphaned artifacts without touching user source videos |

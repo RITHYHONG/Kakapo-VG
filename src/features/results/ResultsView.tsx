@@ -1,9 +1,10 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, Copy, Film, ShieldAlert } from "lucide-react";
+import { Check, Copy, Cpu, Film, Loader2, ShieldAlert } from "lucide-react";
 import { FrameFilmstrip } from "@/components/media/FrameFilmstrip";
 import { SceneTimeline } from "@/components/media/SceneTimeline";
 import { VideoPreviewPlayer, type SeekRequest } from "@/components/media/VideoPreviewPlayer";
+import { VisualComparisonPanel } from "@/features/results/VisualComparisonPanel";
 import { ErrorBanner } from "@/components/ui/ErrorBanner";
 import { StatusDot } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -36,6 +37,7 @@ export function ResultsView() {
   const [trackedProxyJobId, setTrackedProxyJobId] = useState<string | null>(null);
   const [extractError, setExtractError] = useState<string | null>(null);
   const [sceneError, setSceneError] = useState<string | null>(null);
+  const [embedError, setEmbedError] = useState<string | null>(null);
   const [proxyError, setProxyError] = useState<string | null>(null);
 
   const videosQuery = useQuery({
@@ -53,6 +55,7 @@ export function ResultsView() {
     setTrackedProxyJobId(null);
     setExtractError(null);
     setSceneError(null);
+    setEmbedError(null);
     setProxyError(null);
   }, [activeId]);
 
@@ -195,12 +198,28 @@ export function ResultsView() {
     onSuccess: (job) => {
       setSceneError(null);
       setExtractError(null);
+      setEmbedError(null);
       setSelectedSceneId(null);
       setTrackedExtractJobId(job.id);
       void queryClient.invalidateQueries({ queryKey: ["jobs"] });
     },
     onError: (err) => {
       setSceneError(err instanceof IpcClientError ? err.message : String(err));
+    },
+  });
+
+  const embedMutation = useMutation({
+    mutationFn: () =>
+      getBridge().embedVideoFrames({
+        video_id: activeId!,
+      }),
+    onSuccess: (job) => {
+      setEmbedError(null);
+      setTrackedExtractJobId(job.id);
+      void queryClient.invalidateQueries({ queryKey: ["jobs"] });
+    },
+    onError: (err) => {
+      setEmbedError(err instanceof IpcClientError ? err.message : String(err));
     },
   });
 
@@ -378,6 +397,16 @@ export function ResultsView() {
               actionError={extractError}
               activeScene={activeScene}
               onClearSceneFilter={() => setSelectedSceneId(null)}
+            />
+
+            <VisualComparisonPanel
+              queryVideo={video}
+              allVideos={allVideos}
+              onSeekToTime={(seconds) =>
+                setSeekRequest((prev) => ({ time: seconds, seq: (prev?.seq ?? 0) + 1 }))
+              }
+              onOpenVideo={(targetVideoId) => selectVideo(targetVideoId)}
+              onOpenModelSettings={() => setActiveSection("settings")}
             />
 
             <section className="space-y-6 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5">
@@ -599,14 +628,84 @@ export function ResultsView() {
                   </dd>
                 </div>
                 <div className="flex items-center justify-between py-2.5">
-                  <dt className="text-[var(--text-secondary)]">Visual scene matching</dt>
-                  <dd className="text-[var(--text-muted)]">Not yet enabled</dd>
+                  <dt className="text-[var(--text-secondary)]">Perceptual hashes</dt>
+                  <dd>
+                    {video.fingerprint_count > 0 ? (
+                      <StatusDot
+                        tone="ok"
+                        label={`${video.fingerprint_count} ${
+                          video.fingerprint_count === 1 ? "frame" : "frames"
+                        }`}
+                      />
+                    ) : (
+                      <span className="text-[var(--text-muted)]">Not computed</span>
+                    )}
+                  </dd>
                 </div>
+                <div className="flex items-center justify-between gap-2 py-2.5">
+                  <dt className="text-[var(--text-secondary)]">Visual AI embeddings</dt>
+                  <dd className="text-right">
+                    {video.embedding_count > 0 ? (
+                      <StatusDot
+                        tone="ok"
+                        label={`${video.embedding_count} ${
+                          video.embedding_count === 1 ? "vector" : "vectors"
+                        }`}
+                      />
+                    ) : (
+                      <span className="text-[var(--text-muted)]">Not generated</span>
+                    )}
+                  </dd>
+                </div>
+                {video.embedded_model_key ? (
+                  <div className="flex items-center justify-between gap-2 py-2.5">
+                    <dt className="text-[var(--text-secondary)]">Embedding model</dt>
+                    <dd
+                      className="font-mono-data truncate text-right text-[11px] text-[var(--text-primary)]"
+                      title={video.embedded_model_key}
+                    >
+                      {video.embedded_model_key}
+                    </dd>
+                  </div>
+                ) : null}
                 <div className="flex items-center justify-between py-2.5">
                   <dt className="text-[var(--text-secondary)]">Audio fingerprinting</dt>
                   <dd className="text-[var(--text-muted)]">Not yet enabled</dd>
                 </div>
               </dl>
+
+              {totalFrames > 0 ? (
+                <div className="mt-4 space-y-2 border-t border-[var(--border-subtle)] pt-3">
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    className="w-full"
+                    disabled={
+                      !getBridge().isDesktopRuntime() ||
+                      embedMutation.isPending ||
+                      Boolean(
+                        activeExtractJobId &&
+                          extractJobQuery.data &&
+                          !TERMINAL_STATES.has(extractJobQuery.data.status),
+                      )
+                    }
+                    onClick={() => embedMutation.mutate()}
+                  >
+                    {embedMutation.isPending ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <Cpu className="h-3.5 w-3.5" aria-hidden="true" />
+                    )}
+                    {video.embedding_count > 0 ? "Refresh Visual AI" : "Generate Visual AI"}
+                  </Button>
+                  {embedError ? (
+                    <p role="alert" className="text-xs text-[var(--status-error)]">
+                      {embedError}
+                    </p>
+                  ) : null}
+                </div>
+              ) : null}
             </section>
 
             {/* Concise Mandatory Legal Boundary */}

@@ -40,8 +40,12 @@ from kakapo_vg_engine.security.paths import (
     PathSecurityError,
     cleanup_temp_dir,
     create_safe_job_temp_dir,
+    resolve_confined_artifact_path,
     validate_import_video_path,
 )
+from kakapo_vg_engine.vision.embedder import EmbeddingError, OnnxVisualEmbedder
+from kakapo_vg_engine.vision.model_manager import ModelManager
+from kakapo_vg_engine.vision.perceptual import batch_compute_fingerprints
 
 
 def _select_max_workers() -> int:
@@ -59,11 +63,22 @@ class BackgroundJobWorker:
         config: EngineConfig,
         session_factory: sessionmaker[Session],
         job_manager: JobManager,
+        model_manager: ModelManager | None = None,
+        embedder: OnnxVisualEmbedder | None = None,
         max_workers: int | None = None,
     ) -> None:
         self._config = config
         self._session_factory = session_factory
         self._job_manager = job_manager
+        self._embedder = embedder or OnnxVisualEmbedder(
+            models_dir=config.models_dir,
+            artifacts_dir=config.artifacts_dir,
+        )
+        self._model_manager = model_manager or ModelManager(
+            models_dir=config.models_dir,
+            session_factory=session_factory,
+            on_model_unloaded=self._embedder.unload,
+        )
         workers = max(1, max_workers if max_workers is not None else _select_max_workers())
         self._executor = ThreadPoolExecutor(
             max_workers=workers,
@@ -90,6 +105,12 @@ class BackgroundJobWorker:
                 return
             self._executor.submit(self._run_preview_proxy_job, job_id)
 
+    def enqueue_embed_video(self, job_id: str) -> None:
+        with self._shutdown_lock:
+            if self._closed:
+                return
+            self._executor.submit(self._run_embed_video_job, job_id)
+
     def shutdown(self, *, wait: bool = True) -> None:
         with self._shutdown_lock:
             if self._closed:
@@ -97,10 +118,11 @@ class BackgroundJobWorker:
             self._closed = True
         self._job_manager.cancel_all_active_jobs(reason="Engine shutdown requested.")
         self._executor.shutdown(wait=wait, cancel_futures=True)
+        self._embedder.unload()
 
     def _load_runtime_settings(
         self,
-    ) -> tuple[int | None, bool, float | None, SceneDetectorType, SceneSensitivity, float]:
+    ) -> tuple[int | None, bool, float | None, SceneDetectorType, SceneSensitivity, float, str]:
         with self._session_factory() as session:
             settings, _ = repository.get_settings(session)
         raw_threads = settings.get("processing.max_cpu_threads")
@@ -118,7 +140,167 @@ class BackgroundJobWorker:
         min_scene_sec = (
             float(raw_min_scene) if isinstance(raw_min_scene, (int, float)) else 0.6
         )
-        return threads, auto_clean, interval, detector, sensitivity, min_scene_sec
+        hardware_accel = str(settings.get("processing.hardware_acceleration", "auto"))
+        return threads, auto_clean, interval, detector, sensitivity, min_scene_sec, hardware_accel
+
+    def _run_visual_analysis_stage(
+        self,
+        *,
+        job_id: str,
+        video_id: str,
+        profile: ProcessingProfile,
+        max_threads: int | None,
+        hardware_acceleration: str,
+        cancel_flag: threading.Event,
+        base_progress: float = 84.0,
+        recompute_fingerprints: bool = False,
+        preferred_model_version_id: str | None = None,
+        require_model: bool = False,
+        already_in_embedding_state: bool = False,
+    ) -> dict[str, Any]:
+        """Compute offline perceptual fingerprints and optional ONNX visual embeddings."""
+        with self._session_factory() as session:
+            frame_pairs = repository.list_video_frames_with_fingerprints(session, video_id)
+            if not frame_pairs:
+                raise EmbeddingError(
+                    "NO_FRAMES_AVAILABLE",
+                    "Extract keyframes before running visual fingerprinting or embeddings.",
+                    retryable=False,
+                )
+
+            all_frame_paths: list[tuple[str, Path]] = []
+            missing_fp_paths: list[tuple[str, Path]] = []
+            for frame, existing_fp in frame_pairs:
+                resolved = resolve_confined_artifact_path(
+                    self._config.artifacts_dir, frame.relative_path, must_exist=True
+                )
+                all_frame_paths.append((frame.id, resolved))
+                if recompute_fingerprints or existing_fp is None:
+                    missing_fp_paths.append((frame.id, resolved))
+
+        if missing_fp_paths:
+            with self._session_factory() as prog_session:
+                self._job_manager.update_progress(
+                    prog_session,
+                    job_id,
+                    progress_percent=base_progress,
+                    message=f"Computing perceptual hashes for {len(missing_fp_paths)} frames…",
+                )
+
+            def _on_fp_progress(fp_pct: float) -> None:
+                mapped = base_progress + (fp_pct / 100.0) * 4.0
+                with self._session_factory() as prog_session:
+                    self._job_manager.update_progress(
+                        prog_session,
+                        job_id,
+                        progress_percent=mapped,
+                        message=f"Computing perceptual hashes ({int(fp_pct)}%)…",
+                    )
+
+            computed_fps = batch_compute_fingerprints(
+                missing_fp_paths,
+                cancel_check=cancel_flag.is_set,
+                progress_callback=_on_fp_progress,
+            )
+            if cancel_flag.is_set():
+                raise OperationCancelledError("Perceptual fingerprinting cancelled by user.")
+            with self._session_factory() as session:
+                repository.upsert_frame_fingerprints(session, computed_fps)
+
+        fingerprint_count = len(all_frame_paths)
+
+        with self._session_factory() as session:
+            resolved_model = self._model_manager.resolve_active_installed_model(
+                session, preferred_version_id=preferred_model_version_id
+            )
+            if resolved_model is None:
+                if require_model:
+                    raise EmbeddingError(
+                        "MODEL_NOT_INSTALLED",
+                        "Requested local visual model is not installed.",
+                        retryable=False,
+                    )
+                return {
+                    "fingerprint_count": fingerprint_count,
+                    "embedding_count": 0,
+                    "embeddings_skipped_reason": "no_model_installed",
+                }
+            ver, reg, onnx_path, preprocess_profile = resolved_model
+            model_version_id = ver.id
+            model_key = reg.model_key
+            model_format = ver.format
+            expected_sha256 = ver.expected_sha256
+
+        emb_start = min(90.0, base_progress + 4.0)
+        if not already_in_embedding_state:
+            with self._session_factory() as session:
+                self._job_manager.transition(
+                    session,
+                    job_id,
+                    JobStatus.GENERATING_EMBEDDINGS,
+                    message=f"Generating visual embeddings locally ({model_key} · {model_format})…",
+                    progress_percent=emb_start,
+                    details={
+                        "model_version_id": model_version_id,
+                        "model_key": model_key,
+                        "model_format": model_format,
+                    },
+                )
+        else:
+            with self._session_factory() as prog_session:
+                self._job_manager.update_progress(
+                    prog_session,
+                    job_id,
+                    progress_percent=emb_start,
+                    message=f"Generating visual embeddings locally ({model_key} · {model_format})…",
+                )
+
+        def _on_emb_progress(emb_pct: float) -> None:
+            mapped = emb_start + (emb_pct / 100.0) * (99.0 - emb_start)
+            with self._session_factory() as prog_session:
+                self._job_manager.update_progress(
+                    prog_session,
+                    job_id,
+                    progress_percent=mapped,
+                    message=f"Generating visual embeddings ({int(emb_pct)}%)…",
+                )
+
+        emb_result = self._embedder.embed_video_frames(
+            video_id=video_id,
+            frame_entries=all_frame_paths,
+            model_version_id=model_version_id,
+            onnx_path=onnx_path,
+            expected_sha256=expected_sha256,
+            preprocess_profile=preprocess_profile,
+            profile=profile,
+            hardware_acceleration=hardware_acceleration,
+            max_cpu_threads=max_threads,
+            cancel_check=cancel_flag.is_set,
+            progress_callback=_on_emb_progress,
+        )
+
+        if cancel_flag.is_set():
+            raise OperationCancelledError(
+                "Visual embedding generation cancelled before persistence."
+            )
+
+        with self._session_factory() as session:
+            persisted_count = repository.replace_video_embeddings(
+                session,
+                video_id=video_id,
+                model_version_id=model_version_id,
+                embeddings=emb_result.embeddings,
+            )
+
+        return {
+            "fingerprint_count": fingerprint_count,
+            "embedding_count": persisted_count,
+            "embedding_model_version_id": model_version_id,
+            "embedding_model_key": model_key,
+            "embedding_model_format": model_format,
+            "embedding_dim": emb_result.embedding_dim,
+            "active_provider": emb_result.active_provider,
+        }
 
     def _ensure_poster_thumbnail(
         self,
@@ -167,6 +349,7 @@ class BackgroundJobWorker:
         sensitivity: SceneSensitivity,
         min_scene_sec: float,
         max_threads: int | None,
+        hardware_acceleration: str,
         extract_keyframes: bool,
         cancel_flag: threading.Event,
     ) -> None:
@@ -271,7 +454,7 @@ class BackgroundJobWorker:
         )
 
         def _on_frame_progress(frame_pct: float) -> None:
-            mapped = 62.0 + (frame_pct / 100.0) * 34.0
+            mapped = 62.0 + (frame_pct / 100.0) * 22.0
             with self._session_factory() as prog_session:
                 self._job_manager.update_progress(
                     prog_session,
@@ -302,14 +485,33 @@ class BackgroundJobWorker:
                 video_id=video_id,
                 frames=frame_result.frames,
             )
+
+        visual_details = self._run_visual_analysis_stage(
+            job_id=job_id,
+            video_id=video_id,
+            profile=profile,
+            max_threads=max_threads,
+            hardware_acceleration=hardware_acceleration,
+            cancel_flag=cancel_flag,
+            base_progress=85.0,
+        )
+
+        emb_count = int(visual_details.get("embedding_count", 0))
+        summary_suffix = (
+            f" and generated {emb_count} AI visual embeddings"
+            if emb_count > 0
+            else " with perceptual hashes"
+        )
+
+        with self._session_factory() as session:
             self._job_manager.transition(
                 session,
                 job_id,
                 JobStatus.COMPLETED,
                 message=(
                     f"Detected {len(persisted_tuples)} "
-                    f"{'scene' if len(persisted_tuples) == 1 else 'scenes'} and extracted "
-                    f"{len(persisted_frames)} representative keyframes offline."
+                    f"{'scene' if len(persisted_tuples) == 1 else 'scenes'}, extracted "
+                    f"{len(persisted_frames)} keyframes{summary_suffix} offline."
                 ),
                 progress_percent=100.0,
                 video_id=video_id,
@@ -322,6 +524,7 @@ class BackgroundJobWorker:
                     "raw_candidate_count": frame_result.raw_candidate_count,
                     "pruned_duplicate_count": frame_result.pruned_duplicate_count,
                     "extraction_mode": ExtractionMode.SCENE.value,
+                    **visual_details,
                 },
             )
 
@@ -356,6 +559,7 @@ class BackgroundJobWorker:
                 default_detector,
                 default_sensitivity,
                 default_min_scene,
+                hardware_accel,
             ) = self._load_runtime_settings()
 
             detector = (
@@ -420,6 +624,7 @@ class BackgroundJobWorker:
                 sensitivity=sensitivity,
                 min_scene_sec=min_scene_sec,
                 max_threads=max_threads,
+                hardware_acceleration=hardware_accel,
                 extract_keyframes=extract_keyframes,
                 cancel_flag=cancel_flag,
             )
@@ -432,6 +637,15 @@ class BackgroundJobWorker:
             with self._session_factory() as session:
                 self._fail_if_active(
                     session, job_id, code=exc.code, message=exc.message, recoverable=False
+                )
+        except EmbeddingError as exc:
+            with self._session_factory() as session:
+                self._fail_if_active(
+                    session,
+                    job_id,
+                    code=exc.code,
+                    message=exc.message,
+                    recoverable=exc.retryable,
                 )
         except MediaProcessingError as exc:
             with self._session_factory() as session:
@@ -489,6 +703,7 @@ class BackgroundJobWorker:
                 default_detector,
                 default_sensitivity,
                 default_min_scene,
+                hardware_accel,
             ) = self._load_runtime_settings()
             effective_interval = (
                 float(interval_override)
@@ -566,6 +781,7 @@ class BackgroundJobWorker:
                     sensitivity=sensitivity,
                     min_scene_sec=min_scene_sec,
                     max_threads=max_threads,
+                    hardware_acceleration=hardware_accel,
                     extract_keyframes=True,
                     cancel_flag=cancel_flag,
                 )
@@ -582,7 +798,7 @@ class BackgroundJobWorker:
                 )
 
             def _on_ffmpeg_progress(ffmpeg_pct: float) -> None:
-                mapped = 15.0 + (ffmpeg_pct / 100.0) * 77.0
+                mapped = 15.0 + (ffmpeg_pct / 100.0) * 65.0
                 with self._session_factory() as prog_session:
                     self._job_manager.update_progress(
                         prog_session,
@@ -615,15 +831,34 @@ class BackgroundJobWorker:
                     video_id=video_id,
                     frames=result.frames,
                 )
+
+            visual_details = self._run_visual_analysis_stage(
+                job_id=job_id,
+                video_id=video_id,
+                profile=profile,
+                max_threads=max_threads,
+                hardware_acceleration=hardware_accel,
+                cancel_flag=cancel_flag,
+                base_progress=82.0,
+            )
+
+            emb_count = int(visual_details.get("embedding_count", 0))
+            visual_note = (
+                f" and {emb_count} AI visual embeddings"
+                if emb_count > 0
+                else " with perceptual hashes"
+            )
+
+            with self._session_factory() as session:
                 self._job_manager.transition(
                     session,
                     job_id,
                     JobStatus.COMPLETED,
                     message=(
-                        f"Extracted {len(persisted)} keyframes offline "
+                        f"Extracted {len(persisted)} keyframes{visual_note} offline "
                         f"({result.pruned_duplicate_count} near-duplicates pruned)."
                         if result.pruned_duplicate_count > 0
-                        else f"Extracted {len(persisted)} keyframes offline."
+                        else f"Extracted {len(persisted)} keyframes{visual_note} offline."
                     ),
                     progress_percent=100.0,
                     video_id=video_id,
@@ -634,6 +869,7 @@ class BackgroundJobWorker:
                         "extraction_mode": mode.value,
                         "effective_interval_seconds": result.effective_interval_seconds,
                         "interval_clamped": result.interval_clamped,
+                        **visual_details,
                     },
                 )
 
@@ -649,6 +885,15 @@ class BackgroundJobWorker:
                     code=exc.code,
                     message=exc.message,
                     recoverable=False,
+                )
+        except EmbeddingError as exc:
+            with self._session_factory() as session:
+                self._fail_if_active(
+                    session,
+                    job_id,
+                    code=exc.code,
+                    message=exc.message,
+                    recoverable=exc.retryable,
                 )
         except MediaProcessingError as exc:
             with self._session_factory() as session:
@@ -696,7 +941,7 @@ class BackgroundJobWorker:
                     progress_percent=5.0,
                 )
 
-            max_threads, auto_clean, _, _, _, _ = self._load_runtime_settings()
+            max_threads, auto_clean, _, _, _, _, _ = self._load_runtime_settings()
 
             with self._session_factory() as session:
                 video = session.get(Video, video_id)
@@ -808,6 +1053,115 @@ class BackgroundJobWorker:
         finally:
             if job_temp_dir is not None and (auto_clean or cancelled):
                 cleanup_temp_dir(job_temp_dir, self._config.temp_dir)
+            self._job_manager.unregister_active_job(job_id)
+
+    def _run_embed_video_job(self, job_id: str) -> None:
+        cancel_flag = self._job_manager.register_active_job(job_id)
+        try:
+            with self._session_factory() as session:
+                job = session.get(ScanJob, job_id)
+                if job is None or JobStatus(job.status) in TERMINAL_JOB_STATUSES:
+                    return
+                cfg: dict[str, Any] = json.loads(job.config_json or "{}")
+                profile = ProcessingProfile(job.profile)
+                video_id = str(cfg.get("video_id") or job.video_id or "")
+                preferred_model = cfg.get("model_version_id")
+                recompute_fp = bool(cfg.get("recompute_fingerprints", False))
+
+                self._job_manager.transition(
+                    session,
+                    job_id,
+                    JobStatus.INITIALIZING,
+                    message="Preparing local visual fingerprinting and embedding inference.",
+                    progress_percent=5.0,
+                )
+
+            max_threads, _, _, _, _, _, hardware_accel = self._load_runtime_settings()
+
+            with self._session_factory() as session:
+                if session.get(Video, video_id) is None:
+                    raise EmbeddingError(
+                        "VIDEO_NOT_FOUND",
+                        "Target video record no longer exists.",
+                        retryable=False,
+                    )
+                self._job_manager.transition(
+                    session,
+                    job_id,
+                    JobStatus.GENERATING_EMBEDDINGS,
+                    message="Analyzing extracted keyframes locally…",
+                    progress_percent=12.0,
+                )
+
+            visual_details = self._run_visual_analysis_stage(
+                job_id=job_id,
+                video_id=video_id,
+                profile=profile,
+                max_threads=max_threads,
+                hardware_acceleration=hardware_accel,
+                cancel_flag=cancel_flag,
+                base_progress=15.0,
+                recompute_fingerprints=recompute_fp,
+                preferred_model_version_id=str(preferred_model) if preferred_model else None,
+                require_model=bool(preferred_model),
+                already_in_embedding_state=True,
+            )
+
+            emb_count = int(visual_details.get("embedding_count", 0))
+            fp_count = int(visual_details.get("fingerprint_count", 0))
+            model_label = visual_details.get("embedding_model_key")
+            completion_msg = (
+                f"Generated {emb_count} local visual embeddings ({model_label}) "
+                f"and verified {fp_count} perceptual hashes."
+                if emb_count > 0
+                else (
+                    f"Computed {fp_count} perceptual hashes offline. Install a local ONNX model in "
+                    "Settings → Models to generate AI visual embeddings."
+                )
+            )
+
+            with self._session_factory() as session:
+                self._job_manager.transition(
+                    session,
+                    job_id,
+                    JobStatus.COMPLETED,
+                    message=completion_msg,
+                    progress_percent=100.0,
+                    video_id=video_id,
+                    details=visual_details,
+                )
+
+        except OperationCancelledError as exc:
+            with self._session_factory() as session:
+                self._job_manager.cancel_job(session, job_id, reason=str(exc))
+        except PathSecurityError as exc:
+            with self._session_factory() as session:
+                self._fail_if_active(
+                    session,
+                    job_id,
+                    code=exc.code,
+                    message=exc.message,
+                    recoverable=False,
+                )
+        except EmbeddingError as exc:
+            with self._session_factory() as session:
+                self._fail_if_active(
+                    session,
+                    job_id,
+                    code=exc.code,
+                    message=exc.message,
+                    recoverable=exc.retryable,
+                )
+        except Exception:  # noqa: BLE001
+            with self._session_factory() as session:
+                self._fail_if_active(
+                    session,
+                    job_id,
+                    code="VISUAL_EMBEDDING_ERROR",
+                    message="Unexpected error while generating local visual embeddings.",
+                    recoverable=True,
+                )
+        finally:
             self._job_manager.unregister_active_job(job_id)
 
     def _fail_if_active(

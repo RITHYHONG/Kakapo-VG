@@ -37,6 +37,9 @@ function createTestBridge(overrides?: Partial<KakapoVgBridge>): KakapoVgBridge {
     native_preview_supported: true,
     extracted_frame_count: 2,
     scene_count: 2,
+    fingerprint_count: 2,
+    embedding_count: 2,
+    embedded_model_key: "siglip-base-patch16-224 (onnx_int8)",
     metadata: {
       duration_seconds: 94.5,
       width: 1920,
@@ -165,17 +168,99 @@ function createTestBridge(overrides?: Partial<KakapoVgBridge>): KakapoVgBridge {
     },
   ];
 
+  const secondVideo = {
+    ...sampleVideo,
+    id: "vid-002",
+    role: "query" as const,
+    display_name: "Edited Draft Cut",
+    original_filename: "edited_draft.mp4",
+    source_path: "/Users/demo/Movies/edited_draft.mp4",
+    sha256_checksum: "e".repeat(64),
+    notes: "Edited cut for comparison",
+  };
+
+  const sampleModel = {
+    id: "mv-siglip-int8",
+    model_id: "mod-siglip",
+    model_key: "siglip-base-patch16-224",
+    display_name: "SigLIP Base (Patch16-224)",
+    modality: "visual",
+    license_spdx: "Apache-2.0",
+    commercial_allowed: true,
+    embedding_dim: 768,
+    description: "Compact INT8 quantized Google SigLIP vision encoder (~90 MB).",
+    version_tag: "v1",
+    format: "onnx_int8",
+    file_size_bytes: 94_098_316,
+    expected_sha256: "6".repeat(64),
+    verified_sha256: null,
+    install_status: "not_installed",
+    is_active: false,
+    recommended: true,
+    download_progress: null,
+    created_at: "2026-12-28T06:00:00Z",
+  };
+
+  const sampleComparison = {
+    query_video_id: "vid-001",
+    query_video_name: "Original Reference Footage",
+    target_video_id: "vid-002",
+    target_video_name: "Edited Draft Cut",
+    summary: {
+      exact_file_match: false,
+      exact_frame_match_count: 0,
+      notable_pair_count: 1,
+      strong_visual_pair_count: 1,
+      query_frame_count: 2,
+      target_frame_count: 2,
+      max_phash_similarity: 0.9375,
+      max_dhash_similarity: 0.9219,
+      max_color_hist_similarity: 0.962,
+      max_clip_cosine: 0.941,
+    },
+    pairs: [
+      {
+        query_frame_id: "frame-001",
+        query_frame_index: 0,
+        query_timestamp_sec: 0,
+        target_frame_id: "frame-901",
+        target_frame_index: 1,
+        target_timestamp_sec: 12.5,
+        exact_frame_match: false,
+        phash_hamming: 4,
+        phash_similarity: 0.9375,
+        dhash_hamming: 5,
+        dhash_similarity: 0.9219,
+        color_hist_similarity: 0.962,
+        clip_cosine: 0.941,
+        signals: ["ai_visual", "perceptual_hash", "color_histogram"],
+      },
+    ],
+    perceptual_algorithm_version: "perceptual-v1",
+    embedding_layer_status: "used",
+    embedding_model_key: "siglip-base-patch16-224",
+    embedding_model_version_tag: "v1",
+    embedding_model_format: "onnx_int8",
+    limitations: [
+      "Comparison evaluates only the two selected local videos against each other.",
+      "Frame-level visual similarity does not establish copyright ownership, licensing, or infringement.",
+    ],
+  };
+
   const sampleStorage = {
     data_dir: "/tmp/kakapo-vg",
     db_bytes: 163_840,
     thumbnails_bytes: 24_576,
     frames_bytes: 512_000,
     previews_bytes: 1_048_576,
+    embeddings_bytes: 16_384,
+    models_bytes: 94_098_316,
     temp_bytes: 8_192,
-    total_bytes: 1_757_184,
+    total_bytes: 95_871_884,
     thumbnail_count: 1,
     extracted_frame_count: 2,
     preview_proxy_count: 1,
+    embedding_count: 4,
     temp_entry_count: 1,
   };
 
@@ -185,6 +270,7 @@ function createTestBridge(overrides?: Partial<KakapoVgBridge>): KakapoVgBridge {
       "/Users/demo/Movies/clip_one.mp4",
       "/Users/demo/Movies/clip_two.mp4",
     ]),
+    pickModelFile: vi.fn().mockResolvedValue("/Users/demo/Models/vision_model_int8.onnx"),
     subscribeFileDrop: vi.fn().mockResolvedValue(() => {}),
     getSidecarStatus: vi.fn().mockResolvedValue({
       running: true,
@@ -256,7 +342,7 @@ function createTestBridge(overrides?: Partial<KakapoVgBridge>): KakapoVgBridge {
       job: sampleJob,
       exact_duplicate_of_video_ids: [],
     }),
-    listVideos: vi.fn().mockResolvedValue({ items: [sampleVideo], total: 1 }),
+    listVideos: vi.fn().mockResolvedValue({ items: [sampleVideo, secondVideo], total: 2 }),
     getVideo: vi.fn().mockResolvedValue(sampleVideo),
     deleteVideo: vi.fn().mockResolvedValue({
       deleted_video_id: "vid-001",
@@ -345,6 +431,51 @@ function createTestBridge(overrides?: Partial<KakapoVgBridge>): KakapoVgBridge {
       integrity_check: "ok",
       created_at: "2026-12-28T06:05:00Z",
     }),
+    listModels: vi.fn().mockResolvedValue({
+      items: [sampleModel],
+      active_model_version_id: null,
+      onnxruntime_installed: true,
+      available_execution_providers: ["CoreMLExecutionProvider", "CPUExecutionProvider"],
+    }),
+    downloadModel: vi.fn().mockResolvedValue({
+      ...sampleModel,
+      install_status: "downloading",
+      download_progress: {
+        status: "downloading",
+        bytes_downloaded: 10_000_000,
+        total_bytes: 94_098_316,
+        progress_percent: 10.6,
+        error_message: null,
+      },
+    }),
+    cancelModelDownload: vi.fn().mockResolvedValue({
+      model_version_id: "mv-siglip-int8",
+      cancelled: true,
+    }),
+    importModelFile: vi.fn().mockResolvedValue({
+      ...sampleModel,
+      install_status: "installed",
+      verified_sha256: "6".repeat(64),
+      is_active: true,
+    }),
+    activateModel: vi.fn().mockResolvedValue({
+      items: [{ ...sampleModel, install_status: "installed", is_active: true }],
+      active_model_version_id: "mv-siglip-int8",
+      onnxruntime_installed: true,
+      available_execution_providers: ["CoreMLExecutionProvider", "CPUExecutionProvider"],
+    }),
+    deleteModel: vi.fn().mockResolvedValue({
+      deleted_model_version_id: "mv-siglip-int8",
+      freed_bytes: 94_098_316,
+    }),
+    embedVideoFrames: vi.fn().mockResolvedValue({
+      ...sampleJob,
+      id: "job-embed-001",
+      job_type: "analyze_video",
+      status: "COMPLETED" as const,
+      current_step_message: "Generated 2 local visual embeddings.",
+    }),
+    compareVideos: vi.fn().mockResolvedValue(sampleComparison),
     ...overrides,
   };
 }
@@ -493,7 +624,7 @@ describe("Kakapo VG Studio Monochrome desktop interface (M1–M2)", () => {
     await waitFor(() => {
       expect(screen.getByRole("heading", { level: 1, name: "Reference Library" })).toBeInTheDocument();
     });
-    expect(await screen.findByText("2 frames")).toBeInTheDocument();
+    expect((await screen.findAllByText("2 frames")).length).toBeGreaterThan(0);
     expect(screen.getByRole("button", { name: "List view" })).toHaveAttribute("aria-pressed", "true");
 
     // Scan History renders keyboard-accessible job button, timeline, and Open Video link
@@ -526,6 +657,9 @@ describe("Kakapo VG Studio Monochrome desktop interface (M1–M2)", () => {
       native_preview_supported: false,
       extracted_frame_count: 0,
       scene_count: 0,
+      fingerprint_count: 0,
+      embedding_count: 0,
+      embedded_model_key: null,
       metadata: null,
     };
 
@@ -620,5 +754,61 @@ describe("Kakapo VG Studio Monochrome desktop interface (M1–M2)", () => {
       expect(screen.getByRole("alert")).toHaveTextContent("Local engine is temporarily unreachable.");
     });
     expect(screen.queryByText(/Your local library is empty/i)).not.toBeInTheDocument();
+  });
+
+  it("manages local ONNX models in Settings → Models and compares videos side-by-side in Results (M4)", async () => {
+    const bridge = createTestBridge();
+    setBridgeForTesting(bridge);
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const user = userEvent.setup();
+
+    render(<App queryClient={qc} />);
+
+    // Settings → Models tab renders curated model catalog, providers, download & offline import
+    await user.click(screen.getByRole("button", { name: /Settings/i }));
+    await user.click(screen.getByRole("tab", { name: /^Models$/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText("SigLIP Base (Patch16-224)")).toBeInTheDocument();
+      expect(screen.getByText(/Apple CoreML · CPU/i)).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("button", { name: /^Download$/i }));
+    await waitFor(() => {
+      expect(bridge.downloadModel).toHaveBeenCalledWith("mv-siglip-int8");
+    });
+
+    await user.click(screen.getByRole("button", { name: /Import \.onnx/i }));
+    await waitFor(() => {
+      expect(bridge.pickModelFile).toHaveBeenCalledTimes(1);
+      expect(bridge.importModelFile).toHaveBeenCalledWith(
+        "mv-siglip-int8",
+        "/Users/demo/Models/vision_model_int8.onnx",
+      );
+    });
+
+    // Analysis Results displays Visual AI signals, triggers on-demand embedding, and runs pairwise comparison
+    await user.click(screen.getByRole("button", { name: /Analysis Results/i }));
+    await waitFor(() => {
+      expect(screen.getByText("Compare Against Local Video")).toBeInTheDocument();
+      expect(screen.getByText("siglip-base-patch16-224 (onnx_int8)")).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("button", { name: /Refresh Visual AI/i }));
+    await waitFor(() => {
+      expect(bridge.embedVideoFrames).toHaveBeenCalledWith({ video_id: "vid-001" });
+    });
+
+    await user.click(screen.getByRole("button", { name: /Compare Visually/i }));
+    await waitFor(() => {
+      expect(bridge.compareVideos).toHaveBeenCalledWith({
+        query_video_id: "vid-001",
+        target_video_id: "vid-002",
+        max_pairs: 24,
+      });
+      expect(screen.getByText(/AI Cosine 0\.941/)).toBeInTheDocument();
+      expect(screen.getByText(/pHash 0\.938 \(H=4\/64\)/)).toBeInTheDocument();
+      expect(screen.getByText(/00:12\.5/)).toBeInTheDocument();
+    });
   });
 });

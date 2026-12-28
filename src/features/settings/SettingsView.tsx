@@ -8,6 +8,7 @@ import {
   SCENE_DETECTOR_OPTIONS,
   SCENE_SENSITIVITY_OPTIONS,
 } from "@/components/media/SceneTimeline";
+import { ModelManagerSection } from "@/features/settings/ModelManagerSection";
 import { ErrorBanner } from "@/components/ui/ErrorBanner";
 import { StatusDot } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -214,6 +215,7 @@ export function SettingsView() {
       <Tabs defaultValue="general">
         <TabsList>
           <TabsTrigger value="general">General</TabsTrigger>
+          <TabsTrigger value="models">Models</TabsTrigger>
           <TabsTrigger value="privacy">Storage &amp; Privacy</TabsTrigger>
           <TabsTrigger value="engine">Engine &amp; Backup</TabsTrigger>
         </TabsList>
@@ -606,6 +608,14 @@ export function SettingsView() {
                     value={formatBytes(storage.frames_bytes)}
                   />
                   <InfoRow
+                    label={`Visual Embeddings (${storage.embedding_count})`}
+                    value={formatBytes(storage.embeddings_bytes)}
+                  />
+                  <InfoRow
+                    label="Visual AI Models"
+                    value={formatBytes(storage.models_bytes)}
+                  />
+                  <InfoRow
                     label={`Local Preview Copies (${storage.preview_proxy_count})`}
                     value={formatBytes(storage.previews_bytes)}
                   />
@@ -624,7 +634,12 @@ export function SettingsView() {
           </TabsContent>
         </form>
 
-        {/* TAB 3: ENGINE & BACKUP */}
+        {/* TAB 2: MODELS */}
+        <TabsContent value="models" className="space-y-6">
+          <ModelManagerSection />
+        </TabsContent>
+
+        {/* TAB 4: ENGINE & BACKUP */}
         <TabsContent value="engine" className="space-y-8">
           <section className="space-y-4">
             <div className="flex items-center justify-between gap-4">
@@ -667,6 +682,14 @@ export function SettingsView() {
                 <InfoRow
                   label="Media Inspector"
                   value={diag.hardware.ffprobe.available ? "Ready" : "Unavailable"}
+                />
+                <InfoRow
+                  label="ONNX Providers"
+                  value={
+                    diag.hardware.onnxruntime_installed
+                      ? diag.hardware.available_execution_providers.join(", ")
+                      : "Unavailable"
+                  }
                 />
                 <InfoRow label="Local Database Size" value={formatBytes(diag.db_size_bytes)} />
                 <InfoRow label="Schema Revision" value={diag.schema_revision} />

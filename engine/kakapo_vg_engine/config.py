@@ -27,6 +27,7 @@ DEFAULT_SETTINGS: dict[str, tuple[str, Any]] = {
     "processing.scene_detector": ("processing", "adaptive"),
     "processing.scene_sensitivity": ("processing", "default"),
     "processing.min_scene_len_seconds": ("processing", 0.6),
+    "processing.active_visual_model": ("processing", None),
     "storage.copy_imported_videos": ("storage", False),
     "storage.auto_clean_temp": ("storage", True),
     "privacy.online_discovery_enabled": ("privacy", False),
@@ -136,6 +137,7 @@ class EngineConfig:
             self.artifacts_dir / "indexes",
             self.artifacts_dir / "reports",
             self.models_dir,
+            self.models_dir / "cache",
             self.temp_dir,
             self.logs_dir,
         ):
@@ -189,8 +191,19 @@ def detect_hardware(
     try:
         import onnxruntime as ort
 
+        with contextlib.suppress(Exception):
+            ort.disable_telemetry_events()
         onnxruntime_installed = True
-        execution_providers = list(ort.get_available_providers())
+        local_provider_allowlist = {
+            "CoreMLExecutionProvider",
+            "DmlExecutionProvider",
+            "CUDAExecutionProvider",
+            "ROCMExecutionProvider",
+            "OpenVINOExecutionProvider",
+            "CPUExecutionProvider",
+        }
+        detected = [p for p in ort.get_available_providers() if p in local_provider_allowlist]
+        execution_providers = detected or ["CPUExecutionProvider"]
     except ImportError:
         pass
 

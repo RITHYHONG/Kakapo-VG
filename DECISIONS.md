@@ -19,7 +19,14 @@ All major architectural, model, runtime, licensing, and storage decisions are re
   - **Apple MobileCLIP official weights:** Code is MIT, **official pretrained weights are governed by the Apple Machine Learning Research Model Terms of Use (Research-Only / Non-Commercial)**. Rejected for Kakapo VG distribution.
   - **OpenCLIP `ViT-B-32` (`laion2b_s34b_b79k`):** Released under the **MIT License**. Exporting **only the vision encoder** to static `224×224` ONNX halves size and memory (~335 MB FP32 / ~170 MB FP16 / ~88 MB INT8; ~350–600 MB runtime RAM) because Kakapo VG performs image-to-image matching and does not need the text tower.
   - **Google `siglip-base-patch16-224`:** Released under **Apache 2.0** (commercially permissive with notices). Vision-only ONNX tower provides finer 16×16 patch resolution (768-dim) as an opt-in high-accuracy tier.
-- **Decision:** Standardize on vision-only ONNX exports of OpenCLIP ViT-B/32 (default Balanced/Eco) and SigLIP-base-patch16-224 (optional Performance/High-Accuracy), pinned by SHA-256 checksums in `model_versions`.
+- **Decision:** Standardize on vision-only ONNX exports of OpenCLIP ViT-B/32 (`laion2b_s34b_b79k`, FP32 ~335 MB, MIT) and SigLIP-base-patch16-224 (`onnx_int8` ~90 MB recommended for 8 GB RAM + `onnx_fp16` ~178 MB, Apache-2.0), pinned by exact Hugging Face LFS SHA-256 checksums in `model_versions` with explicit user-triggered HTTPS download (host-allowlisted to `huggingface.co`/`hf.co`) or air-gapped local `.onnx` file import.
+
+---
+
+## ADR-009: ONNX Runtime Cross-Platform Packaging (`onnxruntime` + `onnxruntime-directml`) & Privacy Guard
+- **Status:** Accepted (M4, 2026-12-28)
+- **Context:** Windows x64 requires `onnxruntime-directml` to expose `DmlExecutionProvider`, while macOS arm64/Linux use standard `onnxruntime` (which bundles `CoreMLExecutionProvider` on macOS). Additionally, ONNX Runtime logs telemetry device-ID initialization warnings and exposes `AzureExecutionProvider` in `get_available_providers()` by default.
+- **Decision:** Pin `"onnxruntime>=1.19.0,<2.0; sys_platform != 'win32'"` (`1.32.0`) and `"onnxruntime-directml>=1.19.0,<2.0; sys_platform == 'win32'"` (`1.24.4`) in `engine/pyproject.toml` (both verified compatible with Python 3.12 + NumPy 2.5.5 via `uv.lock`). Call `onnxruntime.disable_telemetry_events()`, filter non-local cloud providers (`AzureExecutionProvider`) out of hardware diagnostics, and always wrap hardware session initialization with mandatory `CPUExecutionProvider` fallback.
 
 ---
 
