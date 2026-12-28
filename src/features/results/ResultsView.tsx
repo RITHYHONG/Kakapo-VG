@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, Copy, Film, ShieldAlert } from "lucide-react";
 import { FrameFilmstrip } from "@/components/media/FrameFilmstrip";
+import { SceneTimeline } from "@/components/media/SceneTimeline";
 import { VideoPreviewPlayer, type SeekRequest } from "@/components/media/VideoPreviewPlayer";
 import { ErrorBanner } from "@/components/ui/ErrorBanner";
 import { StatusDot } from "@/components/ui/badge";
@@ -10,7 +11,12 @@ import { SelectField } from "@/components/ui/input";
 import { getBridge, IpcClientError } from "@/lib/ipc-client";
 import { formatBitrate, formatBytes, formatDuration, formatTimestamp } from "@/lib/utils";
 import { useAppStore } from "@/stores/app-store";
-import type { ExtractionMode } from "@/types/ipc";
+import type {
+  ExtractionMode,
+  SceneDetectorType,
+  SceneRecord,
+  SceneSensitivity,
+} from "@/types/ipc";
 
 const TERMINAL_STATES = new Set(["COMPLETED", "FAILED", "CANCELLED"]);
 
@@ -21,11 +27,15 @@ export function ResultsView() {
   const setActiveSection = useAppStore((s) => s.setActiveSection);
 
   const [copiedField, setCopiedField] = useState<"sha" | "path" | null>(null);
-  const [selectedMode, setSelectedMode] = useState<ExtractionMode>("adaptive");
+  const [selectedMode, setSelectedMode] = useState<ExtractionMode>("scene");
+  const [sceneDetector, setSceneDetector] = useState<SceneDetectorType>("adaptive");
+  const [sceneSensitivity, setSceneSensitivity] = useState<SceneSensitivity>("default");
+  const [selectedSceneId, setSelectedSceneId] = useState<string | null>(null);
   const [seekRequest, setSeekRequest] = useState<SeekRequest | null>(null);
   const [trackedExtractJobId, setTrackedExtractJobId] = useState<string | null>(null);
   const [trackedProxyJobId, setTrackedProxyJobId] = useState<string | null>(null);
   const [extractError, setExtractError] = useState<string | null>(null);
+  const [sceneError, setSceneError] = useState<string | null>(null);
   const [proxyError, setProxyError] = useState<string | null>(null);
 
   const videosQuery = useQuery({
@@ -38,15 +48,24 @@ export function ResultsView() {
 
   useEffect(() => {
     setSeekRequest(null);
+    setSelectedSceneId(null);
     setTrackedExtractJobId(null);
     setTrackedProxyJobId(null);
     setExtractError(null);
+    setSceneError(null);
     setProxyError(null);
   }, [activeId]);
 
   const videoDetailQuery = useQuery({
     queryKey: ["video-detail", activeId],
     queryFn: () => getBridge().getVideo(activeId!),
+    enabled: Boolean(activeId),
+    retry: false,
+  });
+
+  const scenesQuery = useQuery({
+    queryKey: ["video-scenes", activeId],
+    queryFn: () => getBridge().listVideoScenes(activeId!),
     enabled: Boolean(activeId),
     retry: false,
   });
@@ -120,6 +139,7 @@ export function ResultsView() {
       setExtractError(extractJobQuery.data.error_message);
     }
     setTrackedExtractJobId(null);
+    void queryClient.invalidateQueries({ queryKey: ["video-scenes", activeId] });
     void queryClient.invalidateQueries({ queryKey: ["video-frames", activeId] });
     void queryClient.invalidateQueries({ queryKey: ["video-detail", activeId] });
     void queryClient.invalidateQueries({ queryKey: ["videos"] });
@@ -149,14 +169,38 @@ export function ResultsView() {
       getBridge().extractVideoFrames({
         video_id: activeId!,
         extraction_mode: selectedMode,
+        detector: selectedMode === "scene" ? sceneDetector : undefined,
+        sensitivity: selectedMode === "scene" ? sceneSensitivity : undefined,
       }),
     onSuccess: (job) => {
       setExtractError(null);
+      setSceneError(null);
+      setSelectedSceneId(null);
       setTrackedExtractJobId(job.id);
       void queryClient.invalidateQueries({ queryKey: ["jobs"] });
     },
     onError: (err) => {
       setExtractError(err instanceof IpcClientError ? err.message : String(err));
+    },
+  });
+
+  const detectScenesMutation = useMutation({
+    mutationFn: () =>
+      getBridge().detectVideoScenes({
+        video_id: activeId!,
+        detector: sceneDetector,
+        sensitivity: sceneSensitivity,
+        extract_keyframes: true,
+      }),
+    onSuccess: (job) => {
+      setSceneError(null);
+      setExtractError(null);
+      setSelectedSceneId(null);
+      setTrackedExtractJobId(job.id);
+      void queryClient.invalidateQueries({ queryKey: ["jobs"] });
+    },
+    onError: (err) => {
+      setSceneError(err instanceof IpcClientError ? err.message : String(err));
     },
   });
 
@@ -209,8 +253,22 @@ export function ResultsView() {
 
   const allVideos = videosQuery.data?.items ?? [];
   const video = videoDetailQuery.data;
-  const frames = framesQuery.data?.items ?? [];
+  const scenes = scenesQuery.data?.items ?? [];
+  const totalScenes = scenesQuery.data?.total ?? video?.scene_count ?? 0;
+  const allFrames = framesQuery.data?.items ?? [];
+  const activeScene: SceneRecord | null =
+    selectedSceneId ? scenes.find((s) => s.id === selectedSceneId) ?? null : null;
+  const visibleFrames = activeScene
+    ? allFrames.filter((f) => f.scene_id === activeScene.id)
+    : allFrames;
   const totalFrames = framesQuery.data?.total ?? video?.extracted_frame_count ?? 0;
+
+  const handleSelectScene = (scene: SceneRecord | null) => {
+    setSelectedSceneId(scene ? scene.id : null);
+    if (scene) {
+      setSeekRequest((prev) => ({ time: scene.start_time_sec, seq: (prev?.seq ?? 0) + 1 }));
+    }
+  };
 
   const matchingDuplicates = video
     ? allVideos.filter(
@@ -277,9 +335,31 @@ export function ResultsView() {
               onCancelProxy={(jobId) => cancelMutation.mutate(jobId)}
             />
 
+            <SceneTimeline
+              video={video}
+              scenes={scenes}
+              detectorName={scenesQuery.data?.detector_name ?? null}
+              totalDurationSec={
+                scenesQuery.data?.duration_seconds ?? video.metadata?.duration_seconds ?? null
+              }
+              loading={scenesQuery.isLoading}
+              error={scenesQuery.isError ? (scenesQuery.error as IpcClientError).message : null}
+              selectedSceneId={selectedSceneId}
+              onSelectScene={handleSelectScene}
+              detector={sceneDetector}
+              onDetectorChange={setSceneDetector}
+              sensitivity={sceneSensitivity}
+              onSensitivityChange={setSceneSensitivity}
+              activeJob={extractJobQuery.data ?? discoveredExtractJob ?? null}
+              detectPending={detectScenesMutation.isPending}
+              actionError={sceneError}
+              onDetectScenes={() => detectScenesMutation.mutate()}
+              onCancelJob={(jobId) => cancelMutation.mutate(jobId)}
+            />
+
             <FrameFilmstrip
               video={video}
-              frames={frames}
+              frames={visibleFrames}
               totalFrames={totalFrames}
               extractionMode={framesQuery.data?.extraction_mode ?? null}
               loading={framesQuery.isLoading}
@@ -296,6 +376,8 @@ export function ResultsView() {
               }
               extractPending={extractMutation.isPending}
               actionError={extractError}
+              activeScene={activeScene}
+              onClearSceneFilter={() => setSelectedSceneId(null)}
             />
 
             <section className="space-y-6 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5">
@@ -488,6 +570,19 @@ export function ResultsView() {
                       tone={video.duplicate_count > 0 ? "warn" : "ok"}
                       label={video.duplicate_count > 0 ? "Match found" : "Checked"}
                     />
+                  </dd>
+                </div>
+                <div className="flex items-center justify-between py-2.5">
+                  <dt className="text-[var(--text-secondary)]">Detected scenes</dt>
+                  <dd>
+                    {totalScenes > 0 ? (
+                      <StatusDot
+                        tone="ok"
+                        label={`${totalScenes} ${totalScenes === 1 ? "scene" : "scenes"}`}
+                      />
+                    ) : (
+                      <span className="text-[var(--text-muted)]">Not detected</span>
+                    )}
                   </dd>
                 </div>
                 <div className="flex items-center justify-between py-2.5">

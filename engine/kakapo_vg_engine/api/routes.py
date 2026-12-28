@@ -23,11 +23,11 @@ from kakapo_vg_engine.contracts.schemas import (
     BackupData,
     DashboardStatsData,
     DeleteVideoData,
+    DetectScenesRequest,
     DiagnosticsData,
     EventLevel,
     ExtractedFrameListData,
     ExtractFramesRequest,
-    ExtractionMode,
     HealthData,
     JobListData,
     JobRecordDTO,
@@ -36,6 +36,7 @@ from kakapo_vg_engine.contracts.schemas import (
     ProcessingProfile,
     ResolvedMediaData,
     RetryJobData,
+    SceneListData,
     SettingsData,
     SettingsUpdateRequest,
     ShutdownData,
@@ -498,18 +499,6 @@ def create_router(
         _, corr_id = _request_ids(request)
         req = payload or ExtractFramesRequest()
 
-        if req.extraction_mode == ExtractionMode.SCENE:
-            return _fail(
-                request,
-                "video.extract_frames",
-                status_code=400,
-                code="MODE_NOT_AVAILABLE",
-                message=(
-                    "Scene-based extraction unlocks in M3 scene detection. "
-                    "Choose Adaptive, Fixed Interval, or High Accuracy."
-                ),
-            )
-
         with session_factory() as session:
             video = session.get(Video, video_id)
             if video is None:
@@ -540,6 +529,9 @@ def create_router(
                     "video_id": video_id,
                     "extraction_mode": req.extraction_mode.value,
                     "interval_seconds": req.interval_seconds,
+                    "detector": req.detector.value if req.detector else None,
+                    "sensitivity": req.sensitivity.value if req.sensitivity else None,
+                    "min_scene_len_seconds": req.min_scene_len_seconds,
                 },
                 initial_message=f"Queued local keyframe extraction ({req.extraction_mode.value}).",
             )
@@ -549,10 +541,85 @@ def create_router(
         job_worker.enqueue_extract_frames(job_dto.id)
         return _ok(request, "video.extract_frames", job_dto)
 
+    @router.post("/videos/{video_id}/detect-scenes")
+    def detect_scenes(
+        request: Request,
+        video_id: str,
+        payload: DetectScenesRequest | None = None,
+    ) -> Any:
+        _, corr_id = _request_ids(request)
+        req = payload or DetectScenesRequest()
+
+        with session_factory() as session:
+            video = session.get(Video, video_id)
+            if video is None:
+                return _fail(
+                    request,
+                    "video.detect_scenes",
+                    status_code=404,
+                    code="VIDEO_NOT_FOUND",
+                    message="Requested video record does not exist.",
+                )
+            settings, _ = repository.get_settings(session)
+            profile = req.profile or ProcessingProfile(
+                str(settings.get("processing.profile", ProcessingProfile.BALANCED.value))
+            )
+            job_type = (
+                JobType.INDEX_REFERENCE
+                if video.role == VideoRole.REFERENCE.value
+                else JobType.ANALYZE_VIDEO
+            )
+            job = job_manager.create_job(
+                session,
+                job_type=job_type,
+                profile=profile,
+                correlation_id=corr_id,
+                video_id=video_id,
+                config={
+                    "task": "detect_scenes",
+                    "video_id": video_id,
+                    "detector": req.detector.value if req.detector else None,
+                    "sensitivity": req.sensitivity.value if req.sensitivity else None,
+                    "min_scene_len_seconds": req.min_scene_len_seconds,
+                    "extract_keyframes": req.extract_keyframes,
+                },
+                initial_message="Queued local shot boundary detection.",
+            )
+            job_dto = repository.get_job_with_events(session, job.id)
+            assert job_dto is not None
+
+        job_worker.enqueue_detect_scenes(job_dto.id)
+        return _ok(request, "video.detect_scenes", job_dto)
+
+    @router.get("/videos/{video_id}/scenes")
+    def list_video_scenes(request: Request, video_id: str) -> Any:
+        with session_factory() as session:
+            if session.get(Video, video_id) is None:
+                return _fail(
+                    request,
+                    "video.scenes.list",
+                    status_code=404,
+                    code="VIDEO_NOT_FOUND",
+                    message="Requested video record does not exist.",
+                )
+            items, detector_name, duration_seconds = repository.list_scenes(session, video_id)
+        return _ok(
+            request,
+            "video.scenes.list",
+            SceneListData(
+                video_id=video_id,
+                items=items,
+                total=len(items),
+                detector_name=detector_name,
+                duration_seconds=duration_seconds,
+            ),
+        )
+
     @router.get("/videos/{video_id}/frames")
     def list_video_frames(
         request: Request,
         video_id: str,
+        scene_id: Annotated[str | None, Query(max_length=64)] = None,
         limit: Annotated[int, Query(ge=1, le=1000)] = 200,
         offset: Annotated[int, Query(ge=0)] = 0,
     ) -> Any:
@@ -566,7 +633,7 @@ def create_router(
                     message="Requested video record does not exist.",
                 )
             items, total, mode = repository.list_extracted_frames(
-                session, video_id, limit=limit, offset=offset
+                session, video_id, scene_id=scene_id, limit=limit, offset=offset
             )
         return _ok(
             request,
@@ -818,7 +885,7 @@ def create_router(
             task = str(cfg.get("task") or "import_metadata")
             profile = ProcessingProfile(original.profile)
 
-            if task in {"extract_frames", "preview_proxy"}:
+            if task in {"extract_frames", "detect_scenes", "preview_proxy"}:
                 video_id = str(cfg.get("video_id") or original.video_id or "")
                 video_dto = repository.get_video(session, video_id) if video_id else None
                 if video_dto is None:
@@ -829,6 +896,15 @@ def create_router(
                         code="VIDEO_NOT_FOUND",
                         message="Original video record no longer exists and cannot be retried.",
                     )
+                retry_msg = (
+                    "Retrying local shot boundary detection."
+                    if task == "detect_scenes"
+                    else (
+                        "Retrying local keyframe extraction."
+                        if task == "extract_frames"
+                        else "Retrying local preview proxy generation."
+                    )
+                )
                 new_job = job_manager.create_job(
                     session,
                     job_type=JobType(original.job_type),
@@ -837,16 +913,14 @@ def create_router(
                     video_id=video_id,
                     config=cfg,
                     retry_of_job_id=job_id,
-                    initial_message=(
-                        "Retrying local keyframe extraction."
-                        if task == "extract_frames"
-                        else "Retrying local preview proxy generation."
-                    ),
+                    initial_message=retry_msg,
                 )
                 new_job_dto = repository.get_job_with_events(session, new_job.id)
                 assert new_job_dto is not None
 
-                if task == "extract_frames":
+                if task == "detect_scenes":
+                    job_worker.enqueue_detect_scenes(new_job_dto.id)
+                elif task == "extract_frames":
                     job_worker.enqueue_extract_frames(new_job_dto.id)
                 else:
                     job_worker.enqueue_preview_proxy(new_job_dto.id)

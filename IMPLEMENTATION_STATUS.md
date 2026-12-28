@@ -1,7 +1,7 @@
 # Kakapo VG — Implementation Status
 
 **Last Updated:** 2026-12-28  
-**Active Milestone:** **M2 — Video Processing (`VERIFIED`)** → Ready to plan **M3 — Scene Detection**
+**Active Milestone:** **M3 — Scene Detection (`VERIFIED`)** → Ready to plan **M4 — Visual AI**
 
 ### Status Legend
 - `NOT STARTED` — Planned in roadmap, no code authored.
@@ -19,9 +19,9 @@
 | Milestone | Name | Status | Notes |
 |---|---|---|---|
 | **M1** | Desktop Foundation | `VERIFIED` | `./scripts/verify_m1.sh` exited `0` across Python, Frontend, and Rust; live `npm run tauri dev` macOS desktop launch verified with authenticated sidecar handshake |
-| **M2** | Video Processing | `VERIFIED` | `./scripts/verify_m1.sh` exited `0` (21s, **34/34 tests**): multi-format offline FFmpeg thumbnails & frame extraction (`fixed`/`adaptive`/`high_accuracy`), bounded background worker with cooperative cancellation & retry, on-demand MKV/AVI preview proxy, Rust `kakapomedia` byte-range protocol (`6/6` Rust tests), React video preview + filmstrip + storage cleanup (`7/7` Vitest) |
-| M3 | Scene Detection | `PLANNED` | Unlocked now that M2 passed full 3-stack automated verification |
-| M4 | Visual AI | `PLANNED` | Vision-only OpenCLIP ViT-B/32 (MIT) + SigLIP Base (Apache 2.0) finalized (ADR-002, ADR-003) |
+| **M2** | Video Processing | `VERIFIED` | Merged to `main` (`c662dfa`, PR #1); passed Frontend + Windows CI and local macOS verification |
+| **M3** | Scene Detection | `VERIFIED` | `./scripts/verify_m1.sh` exited `0` (34s, **36/36 tests**): PySceneDetect `0.7.4` (`AdaptiveDetector` & `ContentDetector` with `Low`/`Default`/`High` sensitivity presets) + deduplicated `opencv-python-headless 4.14.0.94`, persisted `scenes`, `scene_id`-linked representative keyframes, proportional `SceneTimeline` UI with click-to-seek & filmstrip filtering |
+| M4 | Visual AI | `PLANNED` | Unlocked now that M3 passed full 3-stack automated verification; OpenCLIP ViT-B/32 (MIT) + SigLIP Base (Apache 2.0) finalized (ADR-002, ADR-003) |
 | M5 | Reference Library | `PLANNED` | USearch local vector index finalized (ADR-004) |
 | M6 | Audio Intelligence | `PLANNED` | Local offline Chromaprint inverted index finalized (ADR-005) |
 | M7 | Advanced Matching | `PLANNED` | Temporal alignment & transformation benchmark strategy defined |
@@ -43,7 +43,7 @@
 | React + TS + Tailwind + shadcn/ui 6-view desktop UI + native drag-and-drop | M1 | `VERIFIED` | `tsc --noEmit` (0 errors), Vitest (3/3 passed), `vite build` clean bundle, Tauri `onDragDropEvent` wired behind `KakapoVgBridge` |
 | Tauri 2 Rust host + sidecar supervisor + IPC commands | M1 | `VERIFIED` | `cargo clippy --all-targets -- -D warnings` (0 warnings), `cargo test` (3/3 passed), `cargo build` succeeded, live `npm run tauri dev` launched native macOS app connected to `127.0.0.1` sidecar |
 | FFmpeg thumbnails, preview & keyframe extraction | M2 | `VERIFIED` | `test_video_processing.py` (5/5): MP4/MOV/AVI/MKV/WebM poster thumbnails, `fixed`/`adaptive`/`high_accuracy` extraction with static-frame pruning, background cancellation & retry, on-demand MKV/AVI preview proxy, storage summary/cleanup & non-destructive delete; Rust `media_protocol::tests` (3/3): ID-only routes & RFC 9110 `206` range slicing; Vitest `app.test.tsx` (7/7) |
-| PySceneDetect scene segmentation | M3 | `PLANNED` | — |
+| PySceneDetect scene segmentation | M3 | `VERIFIED` | `test_scene_detection.py` (2/2): deterministic 3-scene cut accuracy under `AdaptiveDetector` & `ContentDetector`, single continuous shot handling (`start_in_scene=True`), `scene_id`-linked representative keyframes & server-side `/frames?scene_id=` filter, cancellation/retry & non-destructive delete; Vitest `app.test.tsx` (7/7) verifying `SceneTimeline` filter, `All Scenes` reset, `Scene List`, and `Re-detect` |
 | Perceptual hashes (pHash/dHash/histogram) & ONNX CLIP embeddings | M4 | `PLANNED` | — |
 | USearch reference library, collections & incremental indexing | M5 | `PLANNED` | — |
 | Chromaprint local audio fingerprinting & segment alignment | M6 | `PLANNED` | — |

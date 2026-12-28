@@ -18,11 +18,11 @@ Implementation strictly follows sequential milestone verification. **No mileston
 - **Scope:** FFmpeg thumbnail generation, video preview serving via safe Tauri asset protocol, configurable fixed/adaptive frame extraction (`extracted_frames`), background job execution queue with live progress streaming and cooperative cancellation, disk cleanup & storage quotas.
 - **Acceptance:** End-to-end offline thumbnail + keyframe extraction on multi-format videos with persisted frames and working job cancellation.
 
-### M3 — Scene Detection *(Next Milestone)*
+### M3 — Scene Detection *(Verified)*
 - **Scope:** PySceneDetect integration (`AdaptiveDetector`/`ContentDetector`), shot boundary persistence (`scenes`), scene-representative keyframe selection with near-duplicate pruning, scene timeline UI preview.
 - **Acceptance:** Accurate scene boundaries and representative keyframes persisted and visualized offline.
 
-### M4 — Visual AI
+### M4 — Visual AI *(Next Milestone)*
 - **Scope:** ONNX Runtime model manager with SHA-256 verification (`model_registry`/`model_versions`), OpenCLIP ViT-B/32 vision-only ONNX inference (CoreML/DirectML + CPU fallback), perceptual hashing (`pHash`/`dHash`/color histograms), disk-backed embedding storage (`frame_embeddings`), pairwise visual similarity evaluation.
 - **Acceptance:** Detects known visual matches between two local videos with verified RAM caps on 8 GB M2 hardware.
 

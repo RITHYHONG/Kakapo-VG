@@ -27,6 +27,12 @@ export type ProcessingProfile = z.infer<typeof ProcessingProfileSchema>;
 export const ExtractionModeSchema = z.enum(["fixed", "scene", "adaptive", "high_accuracy"]);
 export type ExtractionMode = z.infer<typeof ExtractionModeSchema>;
 
+export const SceneDetectorTypeSchema = z.enum(["adaptive", "content"]);
+export type SceneDetectorType = z.infer<typeof SceneDetectorTypeSchema>;
+
+export const SceneSensitivitySchema = z.enum(["low", "default", "high"]);
+export type SceneSensitivity = z.infer<typeof SceneSensitivitySchema>;
+
 export const ApiErrorSchema = z.object({
   code: z.string(),
   message: z.string(),
@@ -78,6 +84,7 @@ export const VideoRecordSchema = z.object({
   has_preview_proxy: z.boolean().default(false),
   native_preview_supported: z.boolean().default(true),
   extracted_frame_count: z.number().int().default(0),
+  scene_count: z.number().int().default(0),
 });
 export type VideoRecord = z.infer<typeof VideoRecordSchema>;
 
@@ -238,6 +245,32 @@ export const ExtractedFrameListSchema = z.object({
   extraction_mode: z.string().nullable().optional(),
 });
 export type ExtractedFrameList = z.infer<typeof ExtractedFrameListSchema>;
+
+export const SceneRecordSchema = z.object({
+  id: z.string(),
+  video_id: z.string(),
+  scene_index: z.number().int(),
+  start_time_sec: z.number(),
+  end_time_sec: z.number(),
+  duration_sec: z.number(),
+  start_frame: z.number().int(),
+  end_frame: z.number().int(),
+  detector_name: z.string(),
+  detector_params: z.record(z.string(), z.unknown()).default({}),
+  frame_count: z.number().int().default(0),
+  representative_frame_id: z.string().nullable().optional(),
+  created_at: z.string(),
+});
+export type SceneRecord = z.infer<typeof SceneRecordSchema>;
+
+export const SceneListSchema = z.object({
+  video_id: z.string(),
+  items: z.array(SceneRecordSchema),
+  total: z.number().int(),
+  detector_name: z.string().nullable().optional(),
+  duration_seconds: z.number().nullable().optional(),
+});
+export type SceneList = z.infer<typeof SceneListSchema>;
 
 export const StorageSummarySchema = z.object({
   data_dir: z.string(),

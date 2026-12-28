@@ -36,6 +36,7 @@ function createTestBridge(overrides?: Partial<KakapoVgBridge>): KakapoVgBridge {
     has_preview_proxy: false,
     native_preview_supported: true,
     extracted_frame_count: 2,
+    scene_count: 2,
     metadata: {
       duration_seconds: 94.5,
       width: 1920,
@@ -102,14 +103,47 @@ function createTestBridge(overrides?: Partial<KakapoVgBridge>): KakapoVgBridge {
     ],
   };
 
+  const sampleScenes = [
+    {
+      id: "scene-001",
+      video_id: "vid-001",
+      scene_index: 0,
+      start_time_sec: 0,
+      end_time_sec: 45,
+      duration_sec: 45,
+      start_frame: 0,
+      end_frame: 1350,
+      detector_name: "AdaptiveDetector",
+      detector_params: { sensitivity: "default" },
+      frame_count: 1,
+      representative_frame_id: "frame-001",
+      created_at: "2026-12-28T06:00:30Z",
+    },
+    {
+      id: "scene-002",
+      video_id: "vid-001",
+      scene_index: 1,
+      start_time_sec: 45,
+      end_time_sec: 94.5,
+      duration_sec: 49.5,
+      start_frame: 1350,
+      end_frame: 2835,
+      detector_name: "AdaptiveDetector",
+      detector_params: { sensitivity: "default" },
+      frame_count: 1,
+      representative_frame_id: "frame-002",
+      created_at: "2026-12-28T06:00:30Z",
+    },
+  ];
+
   const sampleFrames = [
     {
       id: "frame-001",
       video_id: "vid-001",
-      scene_id: null,
+      scene_id: "scene-001",
       frame_index: 0,
       timestamp_sec: 0,
-      extraction_mode: "adaptive",
+      extraction_mode: "scene",
       width: 1280,
       height: 720,
       sha256_checksum: "b".repeat(64),
@@ -119,10 +153,10 @@ function createTestBridge(overrides?: Partial<KakapoVgBridge>): KakapoVgBridge {
     {
       id: "frame-002",
       video_id: "vid-001",
-      scene_id: null,
+      scene_id: "scene-002",
       frame_index: 1,
-      timestamp_sec: 2.5,
-      extraction_mode: "adaptive",
+      timestamp_sec: 47.5,
+      extraction_mode: "scene",
       width: 1280,
       height: 720,
       sha256_checksum: "c".repeat(64),
@@ -243,11 +277,25 @@ function createTestBridge(overrides?: Partial<KakapoVgBridge>): KakapoVgBridge {
       status: "COMPLETED" as const,
       current_step_message: "Extracted 2 keyframes offline.",
     }),
+    detectVideoScenes: vi.fn().mockResolvedValue({
+      ...sampleJob,
+      id: "job-scenes-001",
+      job_type: "analyze_video",
+      status: "COMPLETED" as const,
+      current_step_message: "Detected 2 scenes offline.",
+    }),
+    listVideoScenes: vi.fn().mockResolvedValue({
+      video_id: "vid-001",
+      items: sampleScenes,
+      total: 2,
+      detector_name: "AdaptiveDetector",
+      duration_seconds: 94.5,
+    }),
     listVideoFrames: vi.fn().mockResolvedValue({
       video_id: "vid-001",
       items: sampleFrames,
       total: 2,
-      extraction_mode: "adaptive",
+      extraction_mode: "scene",
     }),
     generatePreviewProxy: vi.fn().mockResolvedValue({
       ...sampleJob,
@@ -271,7 +319,10 @@ function createTestBridge(overrides?: Partial<KakapoVgBridge>): KakapoVgBridge {
     getSettings: vi.fn().mockResolvedValue({
       settings: {
         "processing.profile": "balanced",
-        "processing.extraction_mode": "adaptive",
+        "processing.extraction_mode": "scene",
+        "processing.scene_detector": "adaptive",
+        "processing.scene_sensitivity": "default",
+        "processing.min_scene_len_seconds": 0.6,
         "processing.max_memory_mb": 2560,
         "processing.max_cpu_threads": 4,
         "processing.hardware_acceleration": "auto",
@@ -392,11 +443,38 @@ describe("Kakapo VG Studio Monochrome desktop interface (M1–M2)", () => {
     expect(videoSelector).toHaveAttribute("title", "Original Reference Footage (Reference)");
     expect(videoSelector.className).toContain("overflow-hidden");
     expect(screen.getByLabelText("Local preview for Original Reference Footage")).toBeInTheDocument();
+    expect(screen.getByText("Scene Timeline")).toBeInTheDocument();
     expect(screen.getByText("Extracted Keyframes")).toBeInTheDocument();
-    expect(screen.getByText("00:02.5")).toBeInTheDocument();
+    expect(screen.getByText("00:47.5")).toBeInTheDocument();
     expect(screen.getByText(/not YouTube Content ID/i)).toBeInTheDocument();
     expect(screen.getByText(/Unique file — checksum check only/i)).toBeInTheDocument();
     expect(screen.queryByText(/Scheduled M4/i)).not.toBeInTheDocument();
+
+    // Clicking Scene #2 in SceneTimeline filters FrameFilmstrip to Scene #2, and All Scenes resets it
+    await user.click(screen.getByRole("button", { name: /Scene #2 · 00:45\.0/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Showing Scene #2/i)).toBeInTheDocument();
+    });
+    expect(screen.queryByText("00:00.0")).not.toBeInTheDocument();
+    expect(screen.getByText("00:47.5")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /All Scenes/i }));
+    await waitFor(() => {
+      expect(screen.getByText("00:00.0")).toBeInTheDocument();
+    });
+
+    // Expanding collapsible Scene List and triggering Re-detect
+    await user.click(screen.getByRole("button", { name: /Scene List \(2\)/i }));
+    expect(screen.getByRole("button", { name: "Scene #1" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Re-detect/i }));
+    await waitFor(() => {
+      expect(bridge.detectVideoScenes).toHaveBeenCalledWith({
+        video_id: "vid-001",
+        detector: "adaptive",
+        sensitivity: "default",
+        extract_keyframes: true,
+      });
+    });
 
     // Opening full-size frame lightbox and triggering Re-extract
     await user.click(screen.getByRole("button", { name: "Inspect frame 1 full size" }));
@@ -447,12 +525,20 @@ describe("Kakapo VG Studio Monochrome desktop interface (M1–M2)", () => {
       has_preview_proxy: false,
       native_preview_supported: false,
       extracted_frame_count: 0,
+      scene_count: 0,
       metadata: null,
     };
 
     const bridge = createTestBridge({
       listVideos: vi.fn().mockResolvedValue({ items: [mkvVideo], total: 1 }),
       getVideo: vi.fn().mockResolvedValue(mkvVideo),
+      listVideoScenes: vi.fn().mockResolvedValue({
+        video_id: "vid-mkv",
+        items: [],
+        total: 0,
+        detector_name: null,
+        duration_seconds: null,
+      }),
       listVideoFrames: vi.fn().mockResolvedValue({
         video_id: "vid-mkv",
         items: [],

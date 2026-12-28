@@ -28,6 +28,7 @@ ALLOWED_TRANSITIONS: dict[JobStatus, frozenset[JobStatus]] = {
     JobStatus.EXTRACTING_METADATA: frozenset(
         {
             JobStatus.EXTRACTING_FRAMES,
+            JobStatus.DETECTING_SCENES,
             JobStatus.COMPLETED,
             JobStatus.CANCELLED,
             JobStatus.FAILED,
@@ -44,6 +45,7 @@ ALLOWED_TRANSITIONS: dict[JobStatus, frozenset[JobStatus]] = {
     ),
     JobStatus.DETECTING_SCENES: frozenset(
         {
+            JobStatus.EXTRACTING_FRAMES,
             JobStatus.GENERATING_EMBEDDINGS,
             JobStatus.COMPLETED,
             JobStatus.CANCELLED,

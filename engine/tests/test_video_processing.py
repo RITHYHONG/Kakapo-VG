@@ -144,16 +144,7 @@ def test_frame_extraction_modes_fixed_adaptive_and_high_accuracy(
         json={"source_path": str(dynamic_path), "role": "reference"},
     ).json()["data"]["video"]["id"]
 
-    # 1. Scene mode is cleanly gated until M3
-    scene_resp = api_client.post(
-        f"/v1/videos/{dyn_video_id}/extract-frames",
-        headers=auth_headers,
-        json={"extraction_mode": "scene"},
-    )
-    assert scene_resp.status_code == 400
-    assert scene_resp.json()["error"]["code"] == "MODE_NOT_AVAILABLE"
-
-    # 2. Fixed interval (1.0s over 4s video)
+    # 1. Fixed interval (1.0s over 4s video)
     fixed_job_resp = api_client.post(
         f"/v1/videos/{dyn_video_id}/extract-frames",
         headers=auth_headers,

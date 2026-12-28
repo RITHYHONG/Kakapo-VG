@@ -16,9 +16,9 @@ This document tracks licenses and redistribution obligations for all approved ru
 | SQLAlchemy, Alembic | Python | MIT | Permitted | Include license notices |
 | SQLite | C / Native | Public Domain | Permitted | No restrictions |
 | Pillow (`pillow==12.3.0`, active M2) | Python | HPND / MIT-CMU | Permitted | Installed in `engine/uv.lock`; include notices |
-| NumPy (M3/M4) | Python | BSD-3-Clause | Permitted | Include notices |
-| OpenCV (`opencv-python-headless`) | Python | Apache-2.0 | Permitted | Verify non-free contrib modules remain excluded |
-| PySceneDetect (M3) | Python | BSD-3-Clause | Permitted | Retain copyright notice & disclaimer |
+| NumPy (`numpy==2.5.5`, active M3) | Python | BSD-3-Clause | Permitted | Installed in `engine/uv.lock`; include notices |
+| OpenCV (`opencv-python-headless==4.14.0.94`, active M3) | Python | Apache-2.0 | Permitted | Non-free contrib modules excluded; GUI `opencv-python` excluded via `tool.uv.exclude-dependencies` |
+| PySceneDetect (`scenedetect==0.7.4`, active M3) | Python | BSD-3-Clause | Permitted | Installed in `engine/uv.lock`; retain copyright notice & disclaimer |
 | ONNX Runtime / `onnxruntime-directml` (M4) | Python / C++ | MIT | Permitted | Include license notices |
 | USearch (`usearch`, M5) | Python / C++ | Apache-2.0 | Permitted | Retain Apache 2.0 notice |
 

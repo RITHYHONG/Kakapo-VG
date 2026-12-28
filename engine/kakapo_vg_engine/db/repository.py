@@ -18,6 +18,7 @@ from kakapo_vg_engine.contracts.schemas import (
     JobRecordDTO,
     JobStatus,
     ProcessingProfile,
+    SceneDTO,
     VideoMetadataDTO,
     VideoRecordDTO,
     VideoRole,
@@ -29,6 +30,7 @@ from kakapo_vg_engine.db.models import (
     IndexVersion,
     Match,
     ScanJob,
+    Scene,
     Video,
     VideoAsset,
     VideoMetadata,
@@ -39,6 +41,7 @@ from kakapo_vg_engine.media.ffmpeg import (
     is_natively_playable,
 )
 from kakapo_vg_engine.media.ffprobe import ProbedMediaInfo
+from kakapo_vg_engine.media.scene_detect import DetectedSceneInfo
 
 ALLOWED_SETTING_KEYS: frozenset[str] = frozenset(DEFAULT_SETTINGS.keys())
 
@@ -132,6 +135,7 @@ def _to_video_dto(
     has_thumbnail: bool = False,
     has_preview_proxy: bool = False,
     extracted_frame_count: int = 0,
+    scene_count: int = 0,
 ) -> VideoRecordDTO:
     meta = video.video_metadata
     native_supported = (
@@ -167,6 +171,7 @@ def _to_video_dto(
         has_preview_proxy=has_preview_proxy,
         native_preview_supported=native_supported,
         extracted_frame_count=extracted_frame_count,
+        scene_count=scene_count,
     )
 
 
@@ -188,9 +193,9 @@ def _to_frame_dto(frame: ExtractedFrame) -> ExtractedFrameDTO:
 
 def _video_enrichment_maps(
     session: Session, video_ids: list[str]
-) -> tuple[set[str], set[str], dict[str, int]]:
+) -> tuple[set[str], set[str], dict[str, int], dict[str, int]]:
     if not video_ids:
-        return set(), set(), {}
+        return set(), set(), {}, {}
     asset_rows = session.execute(
         select(VideoAsset.video_id, VideoAsset.asset_type).where(
             VideoAsset.video_id.in_(video_ids),
@@ -213,7 +218,15 @@ def _video_enrichment_maps(
             .group_by(ExtractedFrame.video_id)
         ).all()
     }
-    return thumb_ids, proxy_ids, frame_counts
+    scene_counts = {
+        vid: int(cnt)
+        for vid, cnt in session.execute(
+            select(Scene.video_id, func.count(Scene.id))
+            .where(Scene.video_id.in_(video_ids))
+            .group_by(Scene.video_id)
+        ).all()
+    }
+    return thumb_ids, proxy_ids, frame_counts, scene_counts
 
 
 def to_job_dto(
@@ -369,7 +382,9 @@ def list_videos(
         ).all()
     )
     dup_map = _duplicate_counts_by_sha(session, [v.sha256_checksum for v in rows])
-    thumb_ids, proxy_ids, frame_counts = _video_enrichment_maps(session, [v.id for v in rows])
+    thumb_ids, proxy_ids, frame_counts, scene_counts = _video_enrichment_maps(
+        session, [v.id for v in rows]
+    )
     items = [
         _to_video_dto(
             v,
@@ -377,6 +392,7 @@ def list_videos(
             has_thumbnail=v.id in thumb_ids,
             has_preview_proxy=v.id in proxy_ids,
             extracted_frame_count=frame_counts.get(v.id, 0),
+            scene_count=scene_counts.get(v.id, 0),
         )
         for v in rows
     ]
@@ -398,13 +414,14 @@ def get_video(session: Session, video_id: str) -> VideoRecordDTO | None:
         )
         or 0
     )
-    thumb_ids, proxy_ids, frame_counts = _video_enrichment_maps(session, [video.id])
+    thumb_ids, proxy_ids, frame_counts, scene_counts = _video_enrichment_maps(session, [video.id])
     return _to_video_dto(
         video,
         duplicate_count=dup_count,
         has_thumbnail=video.id in thumb_ids,
         has_preview_proxy=video.id in proxy_ids,
         extracted_frame_count=frame_counts.get(video.id, 0),
+        scene_count=scene_counts.get(video.id, 0),
     )
 
 
@@ -452,6 +469,93 @@ def get_video_asset(session: Session, video_id: str, asset_type: str) -> VideoAs
     )
 
 
+def replace_scenes(
+    session: Session,
+    *,
+    video_id: str,
+    scenes: list[DetectedSceneInfo],
+) -> list[Scene]:
+    """Atomically replace persisted scenes for a video."""
+    now = utc_now_iso()
+    session.execute(delete(Scene).where(Scene.video_id == video_id))
+    rows: list[Scene] = []
+    for item in scenes:
+        row = Scene(
+            id=str(uuid.uuid4()),
+            video_id=video_id,
+            scene_index=item.scene_index,
+            start_time_sec=item.start_time_sec,
+            end_time_sec=item.end_time_sec,
+            start_frame=item.start_frame,
+            end_frame=item.end_frame,
+            detector_name=item.detector_name,
+            detector_params_json=json.dumps(item.detector_params),
+            created_at=now,
+        )
+        session.add(row)
+        rows.append(row)
+
+    video = session.get(Video, video_id)
+    if video is not None:
+        video.updated_at = now
+    session.commit()
+    return rows
+
+
+def list_scenes(
+    session: Session,
+    video_id: str,
+) -> tuple[list[SceneDTO], str | None, float | None]:
+    """Return ordered scenes enriched with per-scene frame counts and representative frame IDs."""
+    rows = list(
+        session.scalars(
+            select(Scene).where(Scene.video_id == video_id).order_by(Scene.scene_index.asc())
+        ).all()
+    )
+    video_meta = session.get(VideoMetadata, video_id)
+    duration_sec = video_meta.duration_seconds if video_meta else None
+    if not rows:
+        return [], None, duration_sec
+
+    frame_rows = session.execute(
+        select(ExtractedFrame.scene_id, ExtractedFrame.id)
+        .where(ExtractedFrame.video_id == video_id, ExtractedFrame.scene_id.is_not(None))
+        .order_by(ExtractedFrame.frame_index.asc())
+    ).all()
+    frame_counts: dict[str, int] = {}
+    rep_frame_ids: dict[str, str] = {}
+    for sid, fid in frame_rows:
+        if sid is None:
+            continue
+        frame_counts[sid] = frame_counts.get(sid, 0) + 1
+        if sid not in rep_frame_ids:
+            rep_frame_ids[sid] = fid
+
+    items: list[SceneDTO] = []
+    for row in rows:
+        params = json.loads(row.detector_params_json) if row.detector_params_json else {}
+        items.append(
+            SceneDTO(
+                id=row.id,
+                video_id=row.video_id,
+                scene_index=row.scene_index,
+                start_time_sec=row.start_time_sec,
+                end_time_sec=row.end_time_sec,
+                duration_sec=round(max(0.0, row.end_time_sec - row.start_time_sec), 3),
+                start_frame=row.start_frame,
+                end_frame=row.end_frame,
+                detector_name=row.detector_name,
+                detector_params=params,
+                frame_count=frame_counts.get(row.id, 0),
+                representative_frame_id=rep_frame_ids.get(row.id),
+                created_at=row.created_at,
+            )
+        )
+
+    effective_duration = duration_sec if duration_sec else items[-1].end_time_sec
+    return items, rows[0].detector_name, effective_duration
+
+
 def replace_extracted_frames(
     session: Session,
     *,
@@ -466,7 +570,7 @@ def replace_extracted_frames(
         row = ExtractedFrame(
             id=str(uuid.uuid4()),
             video_id=video_id,
-            scene_id=None,
+            scene_id=item.scene_id,
             frame_index=item.frame_index,
             timestamp_sec=item.timestamp_sec,
             extraction_mode=item.extraction_mode,
@@ -491,22 +595,20 @@ def list_extracted_frames(
     session: Session,
     video_id: str,
     *,
+    scene_id: str | None = None,
     limit: int = 200,
     offset: int = 0,
 ) -> tuple[list[ExtractedFrameDTO], int, str | None]:
-    total = int(
-        session.scalar(
-            select(func.count(ExtractedFrame.id)).where(ExtractedFrame.video_id == video_id)
-        )
-        or 0
-    )
+    count_stmt = select(func.count(ExtractedFrame.id)).where(ExtractedFrame.video_id == video_id)
+    rows_stmt = select(ExtractedFrame).where(ExtractedFrame.video_id == video_id)
+    if scene_id:
+        count_stmt = count_stmt.where(ExtractedFrame.scene_id == scene_id)
+        rows_stmt = rows_stmt.where(ExtractedFrame.scene_id == scene_id)
+
+    total = int(session.scalar(count_stmt) or 0)
     rows = list(
         session.scalars(
-            select(ExtractedFrame)
-            .where(ExtractedFrame.video_id == video_id)
-            .order_by(ExtractedFrame.frame_index.asc())
-            .offset(offset)
-            .limit(limit)
+            rows_stmt.order_by(ExtractedFrame.frame_index.asc()).offset(offset).limit(limit)
         ).all()
     )
     mode = rows[0].extraction_mode if rows else None

@@ -60,6 +60,17 @@ class ExtractionMode(StrEnum):
     HIGH_ACCURACY = "high_accuracy"
 
 
+class SceneDetectorType(StrEnum):
+    ADAPTIVE = "adaptive"
+    CONTENT = "content"
+
+
+class SceneSensitivity(StrEnum):
+    LOW = "low"
+    DEFAULT = "default"
+    HIGH = "high"
+
+
 class RiskCategory(StrEnum):
     LOW = "LOW"
     MEDIUM = "MEDIUM"
@@ -169,6 +180,7 @@ class VideoRecordDTO(BaseModel):
     has_preview_proxy: bool = False
     native_preview_supported: bool = True
     extracted_frame_count: int = 0
+    scene_count: int = 0
 
 
 class VideoImportData(BaseModel):
@@ -267,9 +279,46 @@ class ShutdownData(BaseModel):
 class ExtractFramesRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    extraction_mode: ExtractionMode = ExtractionMode.ADAPTIVE
+    extraction_mode: ExtractionMode = ExtractionMode.SCENE
     profile: ProcessingProfile | None = None
     interval_seconds: float | None = Field(default=None, ge=0.5, le=30.0)
+    detector: SceneDetectorType | None = None
+    sensitivity: SceneSensitivity | None = None
+    min_scene_len_seconds: float | None = Field(default=None, ge=0.2, le=10.0)
+
+
+class DetectScenesRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    detector: SceneDetectorType | None = None
+    sensitivity: SceneSensitivity | None = None
+    min_scene_len_seconds: float | None = Field(default=None, ge=0.2, le=10.0)
+    profile: ProcessingProfile | None = None
+    extract_keyframes: bool = True
+
+
+class SceneDTO(BaseModel):
+    id: str
+    video_id: str
+    scene_index: int
+    start_time_sec: float
+    end_time_sec: float
+    duration_sec: float
+    start_frame: int
+    end_frame: int
+    detector_name: str
+    detector_params: dict[str, Any] = Field(default_factory=dict)
+    frame_count: int = 0
+    representative_frame_id: str | None = None
+    created_at: str
+
+
+class SceneListData(BaseModel):
+    video_id: str
+    items: list[SceneDTO]
+    total: int
+    detector_name: str | None = None
+    duration_seconds: float | None = None
 
 
 class ExtractedFrameDTO(BaseModel):
