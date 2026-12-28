@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ChevronDown, ChevronRight, RefreshCw, RotateCcw, StopCircle } from "lucide-react";
+import { ArrowRight, ChevronDown, ChevronRight, RefreshCw, RotateCcw, StopCircle } from "lucide-react";
 import { formatJobStatusLabel, JobStatusBadge } from "@/components/layout/JobStatusBadge";
 import { ErrorBanner } from "@/components/ui/ErrorBanner";
 import { Button } from "@/components/ui/button";
@@ -19,12 +19,14 @@ const STATUS_FILTER_OPTIONS = [
   { value: "CANCELLED", label: "Cancelled" },
   { value: "QUEUED", label: "Queued" },
   { value: "EXTRACTING_METADATA", label: "Inspecting Media" },
+  { value: "EXTRACTING_FRAMES", label: "Sampling Frames" },
 ];
 
 export function HistoryView() {
   const queryClient = useQueryClient();
   const selectedJobId = useAppStore((s) => s.selectedJobId);
   const selectJob = useAppStore((s) => s.selectJob);
+  const selectVideo = useAppStore((s) => s.selectVideo);
   const statusFilter = useAppStore((s) => s.historyStatusFilter);
   const setStatusFilter = useAppStore((s) => s.setHistoryStatusFilter);
 
@@ -39,7 +41,7 @@ export function HistoryView() {
       }),
     refetchInterval: (query) => {
       const items = query.state.data?.items ?? [];
-      return items.some((j) => !TERMINAL_STATES.has(j.status)) ? 2000 : false;
+      return items.some((j) => !TERMINAL_STATES.has(j.status)) ? 1000 : false;
     },
     retry: false,
   });
@@ -52,7 +54,7 @@ export function HistoryView() {
     enabled: Boolean(activeJobId),
     refetchInterval: (query) => {
       const status = query.state.data?.status;
-      return status && !TERMINAL_STATES.has(status) ? 2000 : false;
+      return status && !TERMINAL_STATES.has(status) ? 1000 : false;
     },
     retry: false,
   });
@@ -231,6 +233,17 @@ export function HistoryView() {
                     >
                       <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
                       Retry Inspection
+                    </Button>
+                  ) : null}
+
+                  {detail.video_id ? (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => selectVideo(detail.video_id!, true)}
+                    >
+                      Open Video
+                      <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
                     </Button>
                   ) : null}
                 </div>

@@ -1,6 +1,8 @@
-import { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useEffect, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, Copy, Film, ShieldAlert } from "lucide-react";
+import { FrameFilmstrip } from "@/components/media/FrameFilmstrip";
+import { VideoPreviewPlayer, type SeekRequest } from "@/components/media/VideoPreviewPlayer";
 import { ErrorBanner } from "@/components/ui/ErrorBanner";
 import { StatusDot } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -8,12 +10,23 @@ import { SelectField } from "@/components/ui/input";
 import { getBridge, IpcClientError } from "@/lib/ipc-client";
 import { formatBitrate, formatBytes, formatDuration, formatTimestamp } from "@/lib/utils";
 import { useAppStore } from "@/stores/app-store";
+import type { ExtractionMode } from "@/types/ipc";
+
+const TERMINAL_STATES = new Set(["COMPLETED", "FAILED", "CANCELLED"]);
 
 export function ResultsView() {
+  const queryClient = useQueryClient();
   const selectedVideoId = useAppStore((s) => s.selectedVideoId);
   const selectVideo = useAppStore((s) => s.selectVideo);
   const setActiveSection = useAppStore((s) => s.setActiveSection);
+
   const [copiedField, setCopiedField] = useState<"sha" | "path" | null>(null);
+  const [selectedMode, setSelectedMode] = useState<ExtractionMode>("adaptive");
+  const [seekRequest, setSeekRequest] = useState<SeekRequest | null>(null);
+  const [trackedExtractJobId, setTrackedExtractJobId] = useState<string | null>(null);
+  const [trackedProxyJobId, setTrackedProxyJobId] = useState<string | null>(null);
+  const [extractError, setExtractError] = useState<string | null>(null);
+  const [proxyError, setProxyError] = useState<string | null>(null);
 
   const videosQuery = useQuery({
     queryKey: ["videos", "all"],
@@ -23,11 +36,155 @@ export function ResultsView() {
 
   const activeId = selectedVideoId ?? videosQuery.data?.items[0]?.id ?? null;
 
+  useEffect(() => {
+    setSeekRequest(null);
+    setTrackedExtractJobId(null);
+    setTrackedProxyJobId(null);
+    setExtractError(null);
+    setProxyError(null);
+  }, [activeId]);
+
   const videoDetailQuery = useQuery({
     queryKey: ["video-detail", activeId],
     queryFn: () => getBridge().getVideo(activeId!),
     enabled: Boolean(activeId),
     retry: false,
+  });
+
+  const framesQuery = useQuery({
+    queryKey: ["video-frames", activeId],
+    queryFn: () => getBridge().listVideoFrames(activeId!, { limit: 200 }),
+    enabled: Boolean(activeId),
+    retry: false,
+  });
+
+  // Discover any active job already running for this video (e.g. kicked off from Scanner)
+  const jobsQuery = useQuery({
+    queryKey: ["jobs", "all"],
+    queryFn: () => getBridge().listJobs(),
+    enabled: Boolean(activeId),
+    refetchInterval: (query) => {
+      const items = query.state.data?.items ?? [];
+      return items.some((j) => j.video_id === activeId && !TERMINAL_STATES.has(j.status))
+        ? 1000
+        : false;
+    },
+    retry: false,
+  });
+
+  const discoveredExtractJob = (jobsQuery.data?.items ?? []).find(
+    (j) =>
+      j.video_id === activeId &&
+      !TERMINAL_STATES.has(j.status) &&
+      (j.job_type === "analyze_video" || j.job_type === "index_reference"),
+  );
+  const discoveredProxyJob = (jobsQuery.data?.items ?? []).find(
+    (j) =>
+      j.video_id === activeId &&
+      !TERMINAL_STATES.has(j.status) &&
+      j.job_type === "import_metadata",
+  );
+
+  const activeExtractJobId = trackedExtractJobId ?? discoveredExtractJob?.id ?? null;
+  const activeProxyJobId = trackedProxyJobId ?? discoveredProxyJob?.id ?? null;
+
+  const extractJobQuery = useQuery({
+    queryKey: ["job-detail", activeExtractJobId],
+    queryFn: () => getBridge().getJob(activeExtractJobId!),
+    enabled: Boolean(activeExtractJobId),
+    refetchInterval: (query) => {
+      const st = query.state.data?.status;
+      return st && !TERMINAL_STATES.has(st) ? 1000 : false;
+    },
+    retry: false,
+  });
+
+  const proxyJobQuery = useQuery({
+    queryKey: ["job-detail", activeProxyJobId],
+    queryFn: () => getBridge().getJob(activeProxyJobId!),
+    enabled: Boolean(activeProxyJobId),
+    refetchInterval: (query) => {
+      const st = query.state.data?.status;
+      return st && !TERMINAL_STATES.has(st) ? 1000 : false;
+    },
+    retry: false,
+  });
+
+  // Refresh frames and video detail as soon as an extraction job finishes
+  const extractJobStatus = extractJobQuery.data?.status;
+  useEffect(() => {
+    if (!trackedExtractJobId || !extractJobStatus || !TERMINAL_STATES.has(extractJobStatus)) {
+      return;
+    }
+    if (extractJobStatus === "FAILED" && extractJobQuery.data?.error_message) {
+      setExtractError(extractJobQuery.data.error_message);
+    }
+    setTrackedExtractJobId(null);
+    void queryClient.invalidateQueries({ queryKey: ["video-frames", activeId] });
+    void queryClient.invalidateQueries({ queryKey: ["video-detail", activeId] });
+    void queryClient.invalidateQueries({ queryKey: ["videos"] });
+    void queryClient.invalidateQueries({ queryKey: ["jobs"] });
+    void queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] });
+    void queryClient.invalidateQueries({ queryKey: ["storage-summary"] });
+  }, [trackedExtractJobId, extractJobStatus, extractJobQuery.data?.error_message, activeId, queryClient]);
+
+  // Refresh video detail as soon as a preview proxy job finishes
+  const proxyJobStatus = proxyJobQuery.data?.status;
+  useEffect(() => {
+    if (!trackedProxyJobId || !proxyJobStatus || !TERMINAL_STATES.has(proxyJobStatus)) {
+      return;
+    }
+    if (proxyJobStatus === "FAILED" && proxyJobQuery.data?.error_message) {
+      setProxyError(proxyJobQuery.data.error_message);
+    }
+    setTrackedProxyJobId(null);
+    void queryClient.invalidateQueries({ queryKey: ["video-detail", activeId] });
+    void queryClient.invalidateQueries({ queryKey: ["videos"] });
+    void queryClient.invalidateQueries({ queryKey: ["jobs"] });
+    void queryClient.invalidateQueries({ queryKey: ["storage-summary"] });
+  }, [trackedProxyJobId, proxyJobStatus, proxyJobQuery.data?.error_message, activeId, queryClient]);
+
+  const extractMutation = useMutation({
+    mutationFn: () =>
+      getBridge().extractVideoFrames({
+        video_id: activeId!,
+        extraction_mode: selectedMode,
+      }),
+    onSuccess: (job) => {
+      setExtractError(null);
+      setTrackedExtractJobId(job.id);
+      void queryClient.invalidateQueries({ queryKey: ["jobs"] });
+    },
+    onError: (err) => {
+      setExtractError(err instanceof IpcClientError ? err.message : String(err));
+    },
+  });
+
+  const proxyMutation = useMutation({
+    mutationFn: () => getBridge().generatePreviewProxy(activeId!),
+    onSuccess: (job) => {
+      setProxyError(null);
+      setTrackedProxyJobId(job.id);
+      void queryClient.invalidateQueries({ queryKey: ["jobs"] });
+    },
+    onError: (err) => {
+      setProxyError(err instanceof IpcClientError ? err.message : String(err));
+    },
+  });
+
+  const cancelMutation = useMutation({
+    mutationFn: (jobId: string) => getBridge().cancelJob(jobId),
+    onSuccess: (job) => {
+      if (job.id === activeExtractJobId) {
+        setTrackedExtractJobId(null);
+      }
+      if (job.id === activeProxyJobId) {
+        setTrackedProxyJobId(null);
+      }
+      void queryClient.invalidateQueries({ queryKey: ["jobs"] });
+      void queryClient.invalidateQueries({ queryKey: ["job-detail", job.id] });
+      void queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] });
+    },
   });
 
   const handleCopy = async (field: "sha" | "path", value: string) => {
@@ -52,6 +209,8 @@ export function ResultsView() {
 
   const allVideos = videosQuery.data?.items ?? [];
   const video = videoDetailQuery.data;
+  const frames = framesQuery.data?.items ?? [];
+  const totalFrames = framesQuery.data?.total ?? video?.extracted_frame_count ?? 0;
 
   const matchingDuplicates = video
     ? allVideos.filter(
@@ -65,7 +224,7 @@ export function ResultsView() {
       {/* Selector Row */}
       {allVideos.length > 0 ? (
         <div className="flex flex-wrap items-center justify-between gap-4">
-          <div className="w-full max-w-sm">
+          <div className="min-w-0 flex-1 max-w-md">
             <SelectField
               ariaLabel="Select inspected video"
               value={activeId ?? ""}
@@ -95,8 +254,8 @@ export function ResultsView() {
             No video selected
           </h2>
           <p className="mx-auto mt-1 max-w-md text-xs leading-relaxed text-[var(--text-secondary)]">
-            Inspect a local video in Video Scanner to review its media details, file fingerprint,
-            and comparison signals here.
+            Inspect a local video in Video Scanner to preview playback, browse extracted keyframes,
+            and review media fingerprints here.
           </p>
           <div className="mt-4">
             <Button size="sm" onClick={() => setActiveSection("scanner")}>
@@ -106,134 +265,179 @@ export function ResultsView() {
         </section>
       ) : (
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
-          {/* Primary Media Specification Column */}
-          <section className="space-y-6 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 lg:col-span-2">
-            <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[var(--border-subtle)] pb-4">
-              <div className="min-w-0">
-                <h2 className="text-base font-semibold tracking-tight text-[var(--text-primary)]">
-                  {video.display_name}
-                </h2>
-                <div className="mt-1 flex items-center gap-2">
-                  <span className="font-mono-data truncate text-xs text-[var(--text-muted)]" title={video.source_path}>
-                    {video.source_path}
-                  </span>
-                  <button
-                    type="button"
-                    aria-label="Copy file path"
-                    onClick={() => void handleCopy("path", video.source_path)}
-                    className="shrink-0 rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)] cursor-pointer"
-                  >
-                    {copiedField === "path" ? (
-                      <Check className="h-3.5 w-3.5 text-[var(--status-ok)]" aria-hidden="true" />
-                    ) : (
-                      <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                    )}
-                  </button>
-                </div>
-              </div>
+          {/* Primary Media Column: Preview + Keyframe Filmstrip + Technical Specs */}
+          <div className="space-y-6 lg:col-span-2">
+            <VideoPreviewPlayer
+              video={video}
+              seekRequest={seekRequest}
+              activeProxyJob={proxyJobQuery.data ?? discoveredProxyJob ?? null}
+              proxyPending={proxyMutation.isPending}
+              proxyError={proxyError}
+              onGenerateProxy={() => proxyMutation.mutate()}
+              onCancelProxy={(jobId) => cancelMutation.mutate(jobId)}
+            />
 
-              <span className="text-xs font-medium text-[var(--text-secondary)]">
-                {video.role === "reference" ? "Reference Clip" : "Draft Video"}
-              </span>
-            </div>
+            <FrameFilmstrip
+              video={video}
+              frames={frames}
+              totalFrames={totalFrames}
+              extractionMode={framesQuery.data?.extraction_mode ?? null}
+              loading={framesQuery.isLoading}
+              error={
+                framesQuery.isError ? (framesQuery.error as IpcClientError).message : null
+              }
+              activeJob={extractJobQuery.data ?? discoveredExtractJob ?? null}
+              selectedMode={selectedMode}
+              onSelectedModeChange={setSelectedMode}
+              onExtractFrames={() => extractMutation.mutate()}
+              onCancelJob={(jobId) => cancelMutation.mutate(jobId)}
+              onSeekToTime={(seconds) =>
+                setSeekRequest((prev) => ({ time: seconds, seq: (prev?.seq ?? 0) + 1 }))
+              }
+              extractPending={extractMutation.isPending}
+              actionError={extractError}
+            />
 
-            {/* Chunked Technical Groups (<= 4 items per group) */}
-            <div className="space-y-5">
-              <div>
-                <h3 className="text-xs font-semibold text-[var(--text-secondary)]">Video Stream</h3>
-                <dl className="mt-2.5 grid grid-cols-2 gap-x-6 gap-y-3 text-xs sm:grid-cols-4">
-                  <SpecItem
-                    label="Resolution"
-                    value={
-                      video.metadata?.width && video.metadata?.height
-                        ? `${video.metadata.width} × ${video.metadata.height}`
-                        : "—"
-                    }
-                  />
-                  <SpecItem label="Duration" value={formatDuration(video.metadata?.duration_seconds)} />
-                  <SpecItem
-                    label="Frame Rate"
-                    value={video.metadata?.fps ? `${video.metadata.fps} fps` : "—"}
-                  />
-                  <SpecItem label="Codec" value={video.metadata?.video_codec ?? "—"} />
-                </dl>
-              </div>
-
-              <div className="border-t border-[var(--border-subtle)] pt-4">
-                <h3 className="text-xs font-semibold text-[var(--text-secondary)]">Audio Stream</h3>
-                <dl className="mt-2.5 grid grid-cols-2 gap-x-6 gap-y-3 text-xs sm:grid-cols-4">
-                  <SpecItem
-                    label="Track"
-                    value={video.metadata?.has_audio ? "Present" : "No audio"}
-                  />
-                  <SpecItem label="Codec" value={video.metadata?.audio_codec ?? "—"} />
-                  <SpecItem
-                    label="Channels"
-                    value={
-                      video.metadata?.audio_channels != null
-                        ? String(video.metadata.audio_channels)
-                        : "—"
-                    }
-                  />
-                  <SpecItem
-                    label="Sample Rate"
-                    value={
-                      video.metadata?.audio_sample_rate
-                        ? `${video.metadata.audio_sample_rate} Hz`
-                        : "—"
-                    }
-                  />
-                </dl>
-              </div>
-
-              <div className="border-t border-[var(--border-subtle)] pt-4">
-                <h3 className="text-xs font-semibold text-[var(--text-secondary)]">
-                  File &amp; Fingerprint
-                </h3>
-                <dl className="mt-2.5 grid grid-cols-2 gap-x-6 gap-y-3 text-xs sm:grid-cols-4">
-                  <SpecItem label="File Size" value={formatBytes(video.file_size_bytes)} />
-                  <SpecItem label="Bitrate" value={formatBitrate(video.metadata?.bitrate_bps)} />
-                  <SpecItem label="Container" value={video.container_format ?? "—"} />
-                  <SpecItem label="Checked" value={formatTimestamp(video.created_at)} />
-                </dl>
-
-                <div className="mt-4">
-                  <div className="flex items-center justify-between text-xs text-[var(--text-muted)]">
-                    <span>File SHA-256</span>
+            <section className="space-y-6 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5">
+              <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[var(--border-subtle)] pb-4">
+                <div className="min-w-0">
+                  <h2 className="text-base font-semibold tracking-tight text-[var(--text-primary)]">
+                    {video.display_name}
+                  </h2>
+                  <div className="mt-1 flex items-center gap-2">
+                    <span
+                      className="font-mono-data truncate text-xs text-[var(--text-muted)]"
+                      title={video.source_path}
+                    >
+                      {video.source_path}
+                    </span>
                     <button
                       type="button"
-                      onClick={() => void handleCopy("sha", video.sha256_checksum)}
-                      className="inline-flex items-center gap-1 text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                      aria-label="Copy file path"
+                      onClick={() => void handleCopy("path", video.source_path)}
+                      className="shrink-0 rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)] cursor-pointer"
                     >
-                      {copiedField === "sha" ? (
-                        <>
-                          <Check className="h-3 w-3 text-[var(--status-ok)]" aria-hidden="true" />
-                          Copied
-                        </>
+                      {copiedField === "path" ? (
+                        <Check className="h-3.5 w-3.5 text-[var(--status-ok)]" aria-hidden="true" />
                       ) : (
-                        <>
-                          <Copy className="h-3 w-3" aria-hidden="true" />
-                          Copy
-                        </>
+                        <Copy className="h-3.5 w-3.5" aria-hidden="true" />
                       )}
                     </button>
                   </div>
-                  <div className="font-mono-data mt-1.5 break-all rounded-md bg-[var(--bg-elevated)] px-3 py-2 text-xs text-[var(--text-primary)]">
-                    {video.sha256_checksum}
-                  </div>
                 </div>
+
+                <span className="text-xs font-medium text-[var(--text-secondary)]">
+                  {video.role === "reference" ? "Reference Clip" : "Draft Video"}
+                </span>
               </div>
 
-              {video.notes ? (
-                <div className="border-t border-[var(--border-subtle)] pt-4">
-                  <h3 className="text-xs font-semibold text-[var(--text-secondary)]">Notes</h3>
-                  <p className="mt-1.5 whitespace-pre-wrap text-xs leading-relaxed text-[var(--text-primary)]">
-                    {video.notes}
-                  </p>
+              <div className="space-y-5">
+                <div>
+                  <h3 className="text-xs font-semibold text-[var(--text-secondary)]">
+                    Video Stream
+                  </h3>
+                  <dl className="mt-2.5 grid grid-cols-2 gap-x-6 gap-y-3 text-xs sm:grid-cols-4">
+                    <SpecItem
+                      label="Resolution"
+                      value={
+                        video.metadata?.width && video.metadata?.height
+                          ? `${video.metadata.width} × ${video.metadata.height}`
+                          : "—"
+                      }
+                    />
+                    <SpecItem
+                      label="Duration"
+                      value={formatDuration(video.metadata?.duration_seconds)}
+                    />
+                    <SpecItem
+                      label="Frame Rate"
+                      value={video.metadata?.fps ? `${video.metadata.fps} fps` : "—"}
+                    />
+                    <SpecItem label="Codec" value={video.metadata?.video_codec ?? "—"} />
+                  </dl>
                 </div>
-              ) : null}
-            </div>
-          </section>
+
+                <div className="border-t border-[var(--border-subtle)] pt-4">
+                  <h3 className="text-xs font-semibold text-[var(--text-secondary)]">
+                    Audio Stream
+                  </h3>
+                  <dl className="mt-2.5 grid grid-cols-2 gap-x-6 gap-y-3 text-xs sm:grid-cols-4">
+                    <SpecItem
+                      label="Track"
+                      value={video.metadata?.has_audio ? "Present" : "No audio"}
+                    />
+                    <SpecItem label="Codec" value={video.metadata?.audio_codec ?? "—"} />
+                    <SpecItem
+                      label="Channels"
+                      value={
+                        video.metadata?.audio_channels != null
+                          ? String(video.metadata.audio_channels)
+                          : "—"
+                      }
+                    />
+                    <SpecItem
+                      label="Sample Rate"
+                      value={
+                        video.metadata?.audio_sample_rate
+                          ? `${video.metadata.audio_sample_rate} Hz`
+                          : "—"
+                      }
+                    />
+                  </dl>
+                </div>
+
+                <div className="border-t border-[var(--border-subtle)] pt-4">
+                  <h3 className="text-xs font-semibold text-[var(--text-secondary)]">
+                    File &amp; Fingerprint
+                  </h3>
+                  <dl className="mt-2.5 grid grid-cols-2 gap-x-6 gap-y-3 text-xs sm:grid-cols-4">
+                    <SpecItem label="File Size" value={formatBytes(video.file_size_bytes)} />
+                    <SpecItem label="Bitrate" value={formatBitrate(video.metadata?.bitrate_bps)} />
+                    <SpecItem label="Container" value={video.container_format ?? "—"} />
+                    <SpecItem label="Checked" value={formatTimestamp(video.created_at)} />
+                  </dl>
+
+                  <div className="mt-4">
+                    <div className="flex items-center justify-between text-xs text-[var(--text-muted)]">
+                      <span>File SHA-256</span>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopy("sha", video.sha256_checksum)}
+                        className="inline-flex items-center gap-1 text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                      >
+                        {copiedField === "sha" ? (
+                          <>
+                            <Check
+                              className="h-3 w-3 text-[var(--status-ok)]"
+                              aria-hidden="true"
+                            />
+                            Copied
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="h-3 w-3" aria-hidden="true" />
+                            Copy
+                          </>
+                        )}
+                      </button>
+                    </div>
+                    <div className="font-mono-data mt-1.5 break-all rounded-md bg-[var(--bg-elevated)] px-3 py-2 text-xs text-[var(--text-primary)]">
+                      {video.sha256_checksum}
+                    </div>
+                  </div>
+                </div>
+
+                {video.notes ? (
+                  <div className="border-t border-[var(--border-subtle)] pt-4">
+                    <h3 className="text-xs font-semibold text-[var(--text-secondary)]">Notes</h3>
+                    <p className="mt-1.5 whitespace-pre-wrap text-xs leading-relaxed text-[var(--text-primary)]">
+                      {video.notes}
+                    </p>
+                  </div>
+                ) : null}
+              </div>
+            </section>
+          </div>
 
           {/* Assessment & Boundary Column */}
           <aside className="space-y-4">
@@ -287,6 +491,19 @@ export function ResultsView() {
                   </dd>
                 </div>
                 <div className="flex items-center justify-between py-2.5">
+                  <dt className="text-[var(--text-secondary)]">Extracted keyframes</dt>
+                  <dd>
+                    {totalFrames > 0 ? (
+                      <StatusDot
+                        tone="ok"
+                        label={`${totalFrames} ${totalFrames === 1 ? "frame" : "frames"}`}
+                      />
+                    ) : (
+                      <span className="text-[var(--text-muted)]">Not extracted</span>
+                    )}
+                  </dd>
+                </div>
+                <div className="flex items-center justify-between py-2.5">
                   <dt className="text-[var(--text-secondary)]">Visual scene matching</dt>
                   <dd className="text-[var(--text-muted)]">Not yet enabled</dd>
                 </div>
@@ -300,7 +517,10 @@ export function ResultsView() {
             {/* Concise Mandatory Legal Boundary */}
             <section className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 text-xs leading-relaxed text-[var(--text-secondary)]">
               <div className="flex items-center gap-2 font-medium text-[var(--text-primary)]">
-                <ShieldAlert className="h-3.5 w-3.5 text-[var(--status-warn-dot)]" aria-hidden="true" />
+                <ShieldAlert
+                  className="h-3.5 w-3.5 text-[var(--status-warn-dot)]"
+                  aria-hidden="true"
+                />
                 Scope &amp; Legal Boundary
               </div>
               <p className="mt-1.5">

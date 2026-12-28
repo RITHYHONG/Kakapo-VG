@@ -10,7 +10,7 @@ Kakapo VG deliberately avoids relying on a single neural model or opaque score. 
 QUEUED
   └─▶ INITIALIZING
         └─▶ EXTRACTING_METADATA      [M1 — Active]
-              └─▶ EXTRACTING_FRAMES  [M2]
+              └─▶ EXTRACTING_FRAMES  [M2 — Active]
                     └─▶ DETECTING_SCENES        [M3]
                           └─▶ GENERATING_EMBEDDINGS   [M4]
                                 └─▶ ANALYZING_AUDIO         [M6]
@@ -34,13 +34,15 @@ Any active state ──▶ FAILED    (persisted error_code, error_message, recov
 - Stream SHA-256 checksum in 1 MiB chunks (`O(1)` memory) to catch exact file duplicates immediately.
 - Persist container, resolution, FPS, video/audio codecs, bitrate, stream counts, audio availability, and creation timestamps.
 
-### Stage 2 — Frame Extraction & Scene Segmentation (M2/M3)
-- Run PySceneDetect (`AdaptiveDetector` / `ContentDetector`) to locate abrupt cuts, transitions, and long static shots.
-- Extract representative keyframes according to the active resource profile:
-  - **Eco:** 1 frame every 5.0 s + scene midpoints (capped at 720p decoded size).
-  - **Balanced:** 1 frame every 2.5 s + scene start/mid/end representative frames; deduplicate near-identical consecutive frames via fast dHash threshold.
-  - **Performance:** 1 frame every 1.0 s + full scene boundary sampling.
-- Store frame dimensions, exact timestamp, scene ID, SHA-256, and disk pointer.
+### Stage 2 — Poster Thumbnails, Preview Proxies & Frame Extraction (M2 / M3)
+- **Poster Thumbnails (M2):** Automatically extracts a `640×360` max JPEG poster (`artifacts/thumbnails/{video_id}/poster.jpg`, persisted in `video_assets`) during video import using safe argv-only FFmpeg.
+- **Local Video Preview (M2):** Streams WebView-native MP4/MOV/WebM directly over Rust's ID-only `kakapomedia` byte-range protocol (`2 MiB` chunk cap), and provides on-demand local 720p preview proxies (fast lossless remux for H.264/AAC MKV, or web-safe H.264/VP9 transcode) for MKV/AVI/unsupported codecs.
+- **Configurable Keyframe Extraction (M2):** Runs asynchronously on a bounded `BackgroundJobWorker` (`max_workers = 1` on `<= 8 GB` RAM hosts) with FFmpeg `-progress pipe:1` progress tracking and cooperative cancellation:
+  - **Fixed (`fixed`):** Uniform interval sampling (`Eco` 5.0 s / `Balanced` 2.5 s / `Performance` 1.0 s, or custom 0.5–30.0 s).
+  - **Adaptive (`adaptive`, default):** Finer sampling pass with Pillow 8×8 grayscale mean-absolute-difference pruning of consecutive static duplicate frames while enforcing a maximum timestamp gap.
+  - **High Accuracy (`high_accuracy`):** Dense `<= 1.0 s` sampling up to `1280px` long edge for detailed inspection.
+  - **Scene-Based (`scene`, M3):** Gated cleanly until PySceneDetect (`AdaptiveDetector`/`ContentDetector`) lands in M3.
+- Store frame dimensions, exact timestamp, scene ID (M3), SHA-256, and disk pointer (`extracted_frames`).
 
 ### Stage 3 — Multi-Layer Visual Similarity (M4/M5)
 1. **Exact Frame Match:** Frame SHA-256 equality check against `extracted_frames`.

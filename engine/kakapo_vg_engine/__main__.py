@@ -143,6 +143,7 @@ def main() -> int:
     try:
         server.run(sockets=[sock])
     finally:
+        runtime.job_worker.shutdown(wait=True)
         sock.close()
         runtime.db_engine.dispose()
 

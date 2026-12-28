@@ -24,6 +24,35 @@ pub struct ImportVideoArgs {
     pub profile: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct ExtractFramesArgs {
+    pub video_id: String,
+    pub extraction_mode: Option<String>,
+    pub profile: Option<String>,
+    pub interval_seconds: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct StorageCleanupArgs {
+    pub clean_temp: Option<bool>,
+    pub clean_previews: Option<bool>,
+    pub clean_orphan_artifacts: Option<bool>,
+}
+
+fn validate_identifier(id: &str, label: &str) -> Result<(), CommandErrorPayload> {
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(CommandErrorPayload::from(KakapoVgError::InvalidPath(
+            format!("Invalid {label} identifier."),
+        )));
+    }
+    Ok(())
+}
+
 async fn forward_to_engine(
     state: &State<'_, AppState>,
     method: Method,
@@ -268,6 +297,109 @@ pub async fn backup_database(state: State<'_, AppState>) -> Result<Value, Comman
         Method::POST,
         "/v1/database/backup",
         None,
+        Duration::from_secs(30),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn extract_video_frames(
+    state: State<'_, AppState>,
+    args: ExtractFramesArgs,
+) -> Result<Value, CommandErrorPayload> {
+    validate_identifier(&args.video_id, "video")?;
+    let mut body = serde_json::Map::new();
+    body.insert(
+        "extraction_mode".to_string(),
+        json!(args.extraction_mode.unwrap_or_else(|| "adaptive".to_string())),
+    );
+    if let Some(profile) = args.profile {
+        body.insert("profile".to_string(), json!(profile));
+    }
+    if let Some(interval) = args.interval_seconds {
+        body.insert("interval_seconds".to_string(), json!(interval));
+    }
+    forward_to_engine(
+        &state,
+        Method::POST,
+        &format!("/v1/videos/{}/extract-frames", args.video_id),
+        Some(Value::Object(body)),
+        Duration::from_secs(15),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn list_video_frames(
+    state: State<'_, AppState>,
+    video_id: String,
+    limit: Option<u32>,
+    offset: Option<u32>,
+) -> Result<Value, CommandErrorPayload> {
+    validate_identifier(&video_id, "video")?;
+    let mut query: Vec<String> = Vec::new();
+    if let Some(l) = limit {
+        query.push(format!("limit={}", l.clamp(1, 1000)));
+    }
+    if let Some(o) = offset {
+        query.push(format!("offset={o}"));
+    }
+    let path = if query.is_empty() {
+        format!("/v1/videos/{video_id}/frames")
+    } else {
+        format!("/v1/videos/{video_id}/frames?{}", query.join("&"))
+    };
+    forward_to_engine(&state, Method::GET, &path, None, Duration::from_secs(10)).await
+}
+
+#[tauri::command]
+pub async fn generate_preview_proxy(
+    state: State<'_, AppState>,
+    video_id: String,
+) -> Result<Value, CommandErrorPayload> {
+    validate_identifier(&video_id, "video")?;
+    forward_to_engine(
+        &state,
+        Method::POST,
+        &format!("/v1/videos/{video_id}/preview-proxy"),
+        None,
+        Duration::from_secs(15),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn get_storage_summary(state: State<'_, AppState>) -> Result<Value, CommandErrorPayload> {
+    forward_to_engine(
+        &state,
+        Method::GET,
+        "/v1/storage/summary",
+        None,
+        Duration::from_secs(15),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn cleanup_storage(
+    state: State<'_, AppState>,
+    args: Option<StorageCleanupArgs>,
+) -> Result<Value, CommandErrorPayload> {
+    let payload = args.unwrap_or(StorageCleanupArgs {
+        clean_temp: Some(true),
+        clean_previews: Some(false),
+        clean_orphan_artifacts: Some(false),
+    });
+    let body = json!({
+        "clean_temp": payload.clean_temp.unwrap_or(true),
+        "clean_previews": payload.clean_previews.unwrap_or(false),
+        "clean_orphan_artifacts": payload.clean_orphan_artifacts.unwrap_or(false),
+    });
+    forward_to_engine(
+        &state,
+        Method::POST,
+        "/v1/storage/cleanup",
+        Some(body),
         Duration::from_secs(30),
     )
     .await

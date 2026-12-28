@@ -98,3 +98,83 @@ def cleanup_temp_dir(path: Path, temp_root: Path) -> None:
     if resolved_target == resolved_root:
         return
     shutil.rmtree(resolved_target, ignore_errors=True)
+
+
+def ensure_confined_artifact_dir(artifacts_root: Path, category: str, video_id: str) -> Path:
+    """Create and return an artifact subdirectory strictly confined inside artifacts_root."""
+    if category not in {"thumbnails", "frames", "previews", "embeddings", "indexes", "reports"}:
+        raise PathSecurityError("INVALID_ARTIFACT_CATEGORY", "Disallowed artifact category.")
+    if not _SAFE_ID_RE.match(video_id):
+        raise PathSecurityError("INVALID_VIDEO_ID", "Invalid video identifier for artifact path.")
+
+    resolved_root = artifacts_root.resolve()
+    target = (resolved_root / category / video_id).resolve()
+    try:
+        target.relative_to(resolved_root)
+    except ValueError as exc:
+        raise PathSecurityError(
+            "PATH_TRAVERSAL", "Artifact directory escapes configured root."
+        ) from exc
+
+    target.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        with contextlib.suppress(OSError):
+            os.chmod(target, 0o700)
+    return target
+
+
+def resolve_confined_artifact_path(
+    artifacts_root: Path,
+    relative_path: str,
+    *,
+    must_exist: bool = True,
+) -> Path:
+    """Resolve a relative artifact path and guarantee it cannot escape artifacts_root."""
+    if not relative_path or "\x00" in relative_path or any(ord(ch) < 32 for ch in relative_path):
+        raise PathSecurityError("INVALID_PATH", "Artifact path contains invalid characters.")
+
+    normalized = relative_path.replace("\\", "/").strip()
+    if normalized.startswith("/") or re.match(r"^[a-zA-Z]:", normalized):
+        raise PathSecurityError("PATH_TRAVERSAL", "Artifact path must be relative.")
+
+    resolved_root = artifacts_root.resolve()
+    candidate = resolved_root / normalized
+    try:
+        resolved = candidate.resolve(strict=must_exist)
+    except (FileNotFoundError, OSError) as exc:
+        raise PathSecurityError("FILE_NOT_FOUND", "Artifact file does not exist.") from exc
+
+    try:
+        resolved.relative_to(resolved_root)
+    except ValueError as exc:
+        raise PathSecurityError(
+            "PATH_TRAVERSAL", "Artifact path escapes configured artifacts directory."
+        ) from exc
+
+    if must_exist:
+        file_stat = resolved.stat()
+        if not stat.S_ISREG(file_stat.st_mode):
+            raise PathSecurityError("INVALID_PATH", "Artifact path must point to a regular file.")
+
+    return resolved
+
+
+def cleanup_video_artifacts(artifacts_root: Path, video_id: str) -> int:
+    """Delete derived thumbnails, frames, and preview proxies for a video ID safely."""
+    if not _SAFE_ID_RE.match(video_id):
+        return 0
+
+    resolved_root = artifacts_root.resolve()
+    removed = 0
+    for category in ("thumbnails", "frames", "previews"):
+        target = (resolved_root / category / video_id).resolve()
+        try:
+            target.relative_to(resolved_root)
+        except ValueError:
+            continue
+        if target.is_dir():
+            for entry in target.rglob("*"):
+                if entry.is_file() and not entry.is_symlink():
+                    removed += 1
+            shutil.rmtree(target, ignore_errors=True)
+    return removed

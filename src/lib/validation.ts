@@ -19,6 +19,7 @@ export type ImportFormValues = z.infer<typeof ImportFormSchema>;
 
 export const SettingsFormSchema = z.object({
   profile: z.enum(["eco", "balanced", "performance"]),
+  extractionMode: z.enum(["adaptive", "fixed", "high_accuracy"]),
   maxMemoryMb: z.coerce.number().int().min(512).max(32768),
   maxCpuThreads: z.coerce.number().int().min(1).max(64),
   hardwareAcceleration: z.enum(["auto", "cpu", "coreml", "directml"]),

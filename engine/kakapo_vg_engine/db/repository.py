@@ -6,13 +6,14 @@ import json
 import uuid
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session, selectinload
 
 from kakapo_vg_engine.config import DEFAULT_SETTINGS
 from kakapo_vg_engine.contracts.schemas import (
     TERMINAL_JOB_STATUSES,
     DashboardStatsData,
+    ExtractedFrameDTO,
     JobEventDTO,
     JobRecordDTO,
     JobStatus,
@@ -24,11 +25,18 @@ from kakapo_vg_engine.contracts.schemas import (
 )
 from kakapo_vg_engine.db.models import (
     ApplicationSetting,
+    ExtractedFrame,
     IndexVersion,
     Match,
     ScanJob,
     Video,
+    VideoAsset,
     VideoMetadata,
+)
+from kakapo_vg_engine.media.ffmpeg import (
+    ExtractedFrameInfo,
+    GeneratedAssetInfo,
+    is_natively_playable,
 )
 from kakapo_vg_engine.media.ffprobe import ProbedMediaInfo
 
@@ -117,7 +125,27 @@ def _to_metadata_dto(meta: VideoMetadata | None) -> VideoMetadataDTO | None:
     )
 
 
-def _to_video_dto(video: Video, duplicate_count: int = 0) -> VideoRecordDTO:
+def _to_video_dto(
+    video: Video,
+    *,
+    duplicate_count: int = 0,
+    has_thumbnail: bool = False,
+    has_preview_proxy: bool = False,
+    extracted_frame_count: int = 0,
+) -> VideoRecordDTO:
+    meta = video.video_metadata
+    native_supported = (
+        is_natively_playable(
+            video.container_format,
+            meta.video_codec,
+            meta.audio_codec,
+            has_audio=bool(meta.has_audio),
+            filename=video.original_filename,
+            mime_type=video.mime_type,
+        )
+        if meta is not None
+        else False
+    )
     return VideoRecordDTO(
         id=video.id,
         role=VideoRole(video.role),
@@ -133,9 +161,59 @@ def _to_video_dto(video: Video, duplicate_count: int = 0) -> VideoRecordDTO:
         notes=video.notes,
         created_at=video.created_at,
         updated_at=video.updated_at,
-        metadata=_to_metadata_dto(video.video_metadata),
+        metadata=_to_metadata_dto(meta),
         duplicate_count=duplicate_count,
+        has_thumbnail=has_thumbnail,
+        has_preview_proxy=has_preview_proxy,
+        native_preview_supported=native_supported,
+        extracted_frame_count=extracted_frame_count,
     )
+
+
+def _to_frame_dto(frame: ExtractedFrame) -> ExtractedFrameDTO:
+    return ExtractedFrameDTO(
+        id=frame.id,
+        video_id=frame.video_id,
+        scene_id=frame.scene_id,
+        frame_index=frame.frame_index,
+        timestamp_sec=frame.timestamp_sec,
+        extraction_mode=frame.extraction_mode,
+        width=frame.width,
+        height=frame.height,
+        sha256_checksum=frame.sha256_checksum,
+        is_representative=bool(frame.is_representative),
+        created_at=frame.created_at,
+    )
+
+
+def _video_enrichment_maps(
+    session: Session, video_ids: list[str]
+) -> tuple[set[str], set[str], dict[str, int]]:
+    if not video_ids:
+        return set(), set(), {}
+    asset_rows = session.execute(
+        select(VideoAsset.video_id, VideoAsset.asset_type).where(
+            VideoAsset.video_id.in_(video_ids),
+            VideoAsset.asset_type.in_(["thumbnail", "preview_proxy"]),
+        )
+    ).all()
+    thumb_ids: set[str] = set()
+    proxy_ids: set[str] = set()
+    for vid, atype in asset_rows:
+        if atype == "thumbnail":
+            thumb_ids.add(vid)
+        elif atype == "preview_proxy":
+            proxy_ids.add(vid)
+
+    frame_counts = {
+        vid: int(cnt)
+        for vid, cnt in session.execute(
+            select(ExtractedFrame.video_id, func.count(ExtractedFrame.id))
+            .where(ExtractedFrame.video_id.in_(video_ids))
+            .group_by(ExtractedFrame.video_id)
+        ).all()
+    }
+    return thumb_ids, proxy_ids, frame_counts
 
 
 def to_job_dto(
@@ -291,7 +369,17 @@ def list_videos(
         ).all()
     )
     dup_map = _duplicate_counts_by_sha(session, [v.sha256_checksum for v in rows])
-    items = [_to_video_dto(v, duplicate_count=dup_map.get(v.sha256_checksum, 0)) for v in rows]
+    thumb_ids, proxy_ids, frame_counts = _video_enrichment_maps(session, [v.id for v in rows])
+    items = [
+        _to_video_dto(
+            v,
+            duplicate_count=dup_map.get(v.sha256_checksum, 0),
+            has_thumbnail=v.id in thumb_ids,
+            has_preview_proxy=v.id in proxy_ids,
+            extracted_frame_count=frame_counts.get(v.id, 0),
+        )
+        for v in rows
+    ]
     return items, total
 
 
@@ -310,7 +398,123 @@ def get_video(session: Session, video_id: str) -> VideoRecordDTO | None:
         )
         or 0
     )
-    return _to_video_dto(video, duplicate_count=dup_count)
+    thumb_ids, proxy_ids, frame_counts = _video_enrichment_maps(session, [video.id])
+    return _to_video_dto(
+        video,
+        duplicate_count=dup_count,
+        has_thumbnail=video.id in thumb_ids,
+        has_preview_proxy=video.id in proxy_ids,
+        extracted_frame_count=frame_counts.get(video.id, 0),
+    )
+
+
+def upsert_video_asset(
+    session: Session,
+    *,
+    video_id: str,
+    asset_type: str,
+    asset: GeneratedAssetInfo,
+) -> VideoAsset:
+    """Atomically replace a single derived asset (thumbnail or preview_proxy) for a video."""
+    now = utc_now_iso()
+    session.execute(
+        delete(VideoAsset).where(
+            VideoAsset.video_id == video_id,
+            VideoAsset.asset_type == asset_type,
+        )
+    )
+    row = VideoAsset(
+        id=str(uuid.uuid4()),
+        video_id=video_id,
+        asset_type=asset_type,
+        relative_path=asset.relative_path,
+        file_size_bytes=asset.file_size_bytes,
+        sha256_checksum=asset.sha256_checksum,
+        mime_type=asset.mime_type,
+        width=asset.width,
+        height=asset.height,
+        created_at=now,
+    )
+    session.add(row)
+    video = session.get(Video, video_id)
+    if video is not None:
+        video.updated_at = now
+    session.commit()
+    return row
+
+
+def get_video_asset(session: Session, video_id: str, asset_type: str) -> VideoAsset | None:
+    return session.scalar(
+        select(VideoAsset)
+        .where(VideoAsset.video_id == video_id, VideoAsset.asset_type == asset_type)
+        .order_by(VideoAsset.created_at.desc())
+        .limit(1)
+    )
+
+
+def replace_extracted_frames(
+    session: Session,
+    *,
+    video_id: str,
+    frames: list[ExtractedFrameInfo],
+) -> list[ExtractedFrameDTO]:
+    """Atomically replace persisted extracted_frames rows for a video."""
+    now = utc_now_iso()
+    session.execute(delete(ExtractedFrame).where(ExtractedFrame.video_id == video_id))
+    rows: list[ExtractedFrame] = []
+    for item in frames:
+        row = ExtractedFrame(
+            id=str(uuid.uuid4()),
+            video_id=video_id,
+            scene_id=None,
+            frame_index=item.frame_index,
+            timestamp_sec=item.timestamp_sec,
+            extraction_mode=item.extraction_mode,
+            width=item.width,
+            height=item.height,
+            relative_path=item.relative_path,
+            sha256_checksum=item.sha256_checksum,
+            is_representative=1 if item.is_representative else 0,
+            created_at=now,
+        )
+        session.add(row)
+        rows.append(row)
+
+    video = session.get(Video, video_id)
+    if video is not None:
+        video.updated_at = now
+    session.commit()
+    return [_to_frame_dto(r) for r in rows]
+
+
+def list_extracted_frames(
+    session: Session,
+    video_id: str,
+    *,
+    limit: int = 200,
+    offset: int = 0,
+) -> tuple[list[ExtractedFrameDTO], int, str | None]:
+    total = int(
+        session.scalar(
+            select(func.count(ExtractedFrame.id)).where(ExtractedFrame.video_id == video_id)
+        )
+        or 0
+    )
+    rows = list(
+        session.scalars(
+            select(ExtractedFrame)
+            .where(ExtractedFrame.video_id == video_id)
+            .order_by(ExtractedFrame.frame_index.asc())
+            .offset(offset)
+            .limit(limit)
+        ).all()
+    )
+    mode = rows[0].extraction_mode if rows else None
+    return [_to_frame_dto(r) for r in rows], total, mode
+
+
+def get_extracted_frame(session: Session, frame_id: str) -> ExtractedFrame | None:
+    return session.get(ExtractedFrame, frame_id)
 
 
 def delete_video(session: Session, video_id: str) -> bool:

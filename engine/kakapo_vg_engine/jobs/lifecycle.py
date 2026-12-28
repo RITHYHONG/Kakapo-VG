@@ -119,6 +119,28 @@ class JobManager:
         with self._lock:
             return len(self._cancel_flags)
 
+    def active_job_ids(self) -> set[str]:
+        with self._lock:
+            return set(self._cancel_flags.keys())
+
+    def update_progress(
+        self,
+        session: Session,
+        job_id: str,
+        *,
+        progress_percent: float,
+        message: str | None = None,
+    ) -> None:
+        """Update in-flight job progress without adding noisy transition rows."""
+        job = session.get(ScanJob, job_id)
+        if job is None or JobStatus(job.status) in TERMINAL_JOB_STATUSES:
+            return
+        job.progress_percent = max(0.0, min(99.0, round(progress_percent, 1)))
+        if message is not None:
+            job.current_step_message = message
+        job.updated_at = utc_now_iso()
+        session.commit()
+
     def create_job(
         self,
         session: Session,

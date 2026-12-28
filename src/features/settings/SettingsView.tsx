@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, Copy, DatabaseBackup, RefreshCw, Save } from "lucide-react";
+import { Check, Copy, DatabaseBackup, RefreshCw, Save, Trash2 } from "lucide-react";
 import { Controller, useForm } from "react-hook-form";
+import { EXTRACTION_MODE_OPTIONS } from "@/components/media/FrameFilmstrip";
 import { ErrorBanner } from "@/components/ui/ErrorBanner";
 import { StatusDot } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -43,6 +44,7 @@ export function SettingsView() {
   const setTheme = useAppStore((s) => s.setTheme);
 
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
+  const [cleanupNotice, setCleanupNotice] = useState<string | null>(null);
   const [backupResult, setBackupResult] = useState<{
     path: string;
     size: number;
@@ -62,10 +64,17 @@ export function SettingsView() {
     retry: false,
   });
 
+  const storageQuery = useQuery({
+    queryKey: ["storage-summary"],
+    queryFn: () => getBridge().getStorageSummary(),
+    retry: false,
+  });
+
   const form = useForm<SettingsFormValues>({
     resolver: zodResolver(SettingsFormSchema),
     defaultValues: {
       profile: "balanced",
+      extractionMode: "adaptive",
       maxMemoryMb: 2560,
       maxCpuThreads: 4,
       hardwareAcceleration: "auto",
@@ -84,6 +93,8 @@ export function SettingsView() {
     if (!s) return;
     form.reset({
       profile: (s["processing.profile"] as SettingsFormValues["profile"]) ?? "balanced",
+      extractionMode:
+        (s["processing.extraction_mode"] as SettingsFormValues["extractionMode"]) ?? "adaptive",
       maxMemoryMb: Number(s["processing.max_memory_mb"] ?? 2560),
       maxCpuThreads: Number(s["processing.max_cpu_threads"] ?? 4),
       hardwareAcceleration:
@@ -116,6 +127,7 @@ export function SettingsView() {
     mutationFn: (values: SettingsFormValues) =>
       getBridge().updateSettings({
         "processing.profile": values.profile,
+        "processing.extraction_mode": values.extractionMode,
         "processing.max_memory_mb": values.maxMemoryMb,
         "processing.max_cpu_threads": values.maxCpuThreads,
         "processing.hardware_acceleration": values.hardwareAcceleration,
@@ -131,6 +143,23 @@ export function SettingsView() {
       form.reset(values);
       setSavedNotice("Preferences saved.");
       void queryClient.invalidateQueries({ queryKey: ["settings"] });
+    },
+  });
+
+  const cleanupMutation = useMutation({
+    mutationFn: (opts: { clean_temp: boolean; clean_previews: boolean; clean_orphan_artifacts?: boolean }) =>
+      getBridge().cleanupStorage(opts),
+    onSuccess: (res) => {
+      setCleanupNotice(
+        res.removed_files > 0
+          ? `Freed ${formatBytes(res.freed_bytes)} (${res.removed_files} ${
+              res.removed_files === 1 ? "file" : "files"
+            } removed).`
+          : "No cached files needed cleanup.",
+      );
+      void queryClient.invalidateQueries({ queryKey: ["storage-summary"] });
+      void queryClient.invalidateQueries({ queryKey: ["videos"] });
+      void queryClient.invalidateQueries({ queryKey: ["video-detail"] });
     },
   });
 
@@ -165,6 +194,7 @@ export function SettingsView() {
   };
 
   const diag = diagnosticsQuery.data;
+  const storage = storageQuery.data;
   const errors = form.formState.errors;
 
   return (
@@ -325,6 +355,29 @@ export function SettingsView() {
 
                 <div>
                   <label
+                    id="setting-extraction-mode-label"
+                    htmlFor="setting-extraction-mode"
+                    className="mb-1.5 block text-xs font-medium text-[var(--text-secondary)]"
+                  >
+                    Default Frame Extraction Mode
+                  </label>
+                  <Controller
+                    control={form.control}
+                    name="extractionMode"
+                    render={({ field }) => (
+                      <SelectField
+                        id="setting-extraction-mode"
+                        ariaLabelledBy="setting-extraction-mode-label"
+                        value={field.value}
+                        onValueChange={field.onChange}
+                        options={EXTRACTION_MODE_OPTIONS}
+                      />
+                    )}
+                  />
+                </div>
+
+                <div>
+                  <label
                     htmlFor="setting-frame-interval"
                     className="mb-1.5 block text-xs font-medium text-[var(--text-secondary)]"
                   >
@@ -362,7 +415,7 @@ export function SettingsView() {
           </TabsContent>
 
           {/* TAB 2: STORAGE & PRIVACY (Hairline macOS Preference List — zero nested boxes) */}
-          <TabsContent value="privacy" className="space-y-6">
+          <TabsContent value="privacy" className="space-y-8">
             <section>
               <h2 className="text-sm font-semibold text-[var(--text-primary)]">
                 Files &amp; Offline Privacy
@@ -424,6 +477,92 @@ export function SettingsView() {
               isSaving={saveMutation.isPending}
               disabled={!getBridge().isDesktopRuntime()}
             />
+
+            <section className="space-y-4 border-t border-[var(--border-subtle)] pt-6">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-sm font-semibold text-[var(--text-primary)]">
+                    Local Storage &amp; Cache
+                  </h2>
+                  <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+                    Managed thumbnails, extracted keyframes, preview copies, and scratch files.
+                    Cleanup never touches your original video files.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    disabled={cleanupMutation.isPending || !getBridge().isDesktopRuntime()}
+                    onClick={() =>
+                      cleanupMutation.mutate({
+                        clean_temp: true,
+                        clean_previews: false,
+                        clean_orphan_artifacts: true,
+                      })
+                    }
+                  >
+                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    Clean Temp Files
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    disabled={cleanupMutation.isPending || !getBridge().isDesktopRuntime()}
+                    onClick={() =>
+                      cleanupMutation.mutate({
+                        clean_temp: false,
+                        clean_previews: true,
+                      })
+                    }
+                  >
+                    Clear Preview Copies
+                  </Button>
+                </div>
+              </div>
+
+              {cleanupMutation.isError ? (
+                <ErrorBanner
+                  title="Cleanup failed"
+                  message={(cleanupMutation.error as IpcClientError).message}
+                />
+              ) : null}
+
+              {cleanupNotice ? (
+                <div aria-live="polite" className="text-xs">
+                  <StatusDot tone="ok" label={cleanupNotice} />
+                </div>
+              ) : null}
+
+              {storage ? (
+                <dl className="divide-y divide-[var(--border-subtle)] border-y border-[var(--border-subtle)] text-xs">
+                  <InfoRow label="Database & Backups" value={formatBytes(storage.db_bytes)} />
+                  <InfoRow
+                    label={`Poster Thumbnails (${storage.thumbnail_count})`}
+                    value={formatBytes(storage.thumbnails_bytes)}
+                  />
+                  <InfoRow
+                    label={`Extracted Keyframes (${storage.extracted_frame_count})`}
+                    value={formatBytes(storage.frames_bytes)}
+                  />
+                  <InfoRow
+                    label={`Local Preview Copies (${storage.preview_proxy_count})`}
+                    value={formatBytes(storage.previews_bytes)}
+                  />
+                  <InfoRow
+                    label={`Temporary Scratch (${storage.temp_entry_count})`}
+                    value={formatBytes(storage.temp_bytes)}
+                  />
+                  <InfoRow label="Total Managed Storage" value={formatBytes(storage.total_bytes)} />
+                </dl>
+              ) : (
+                <p className="text-xs text-[var(--text-muted)]">
+                  Storage telemetry appears when running inside the Kakapo VG desktop application.
+                </p>
+              )}
+            </section>
           </TabsContent>
         </form>
 

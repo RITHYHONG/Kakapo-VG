@@ -53,6 +53,13 @@ class ProcessingProfile(StrEnum):
     PERFORMANCE = "performance"
 
 
+class ExtractionMode(StrEnum):
+    FIXED = "fixed"
+    SCENE = "scene"
+    ADAPTIVE = "adaptive"
+    HIGH_ACCURACY = "high_accuracy"
+
+
 class RiskCategory(StrEnum):
     LOW = "LOW"
     MEDIUM = "MEDIUM"
@@ -158,6 +165,10 @@ class VideoRecordDTO(BaseModel):
     updated_at: str
     metadata: VideoMetadataDTO | None = None
     duplicate_count: int = 0
+    has_thumbnail: bool = False
+    has_preview_proxy: bool = False
+    native_preview_supported: bool = True
+    extracted_frame_count: int = 0
 
 
 class VideoImportData(BaseModel):
@@ -253,4 +264,75 @@ class ShutdownData(BaseModel):
     cancelled_jobs: int = 0
 
 
+class ExtractFramesRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    extraction_mode: ExtractionMode = ExtractionMode.ADAPTIVE
+    profile: ProcessingProfile | None = None
+    interval_seconds: float | None = Field(default=None, ge=0.5, le=30.0)
+
+
+class ExtractedFrameDTO(BaseModel):
+    id: str
+    video_id: str
+    scene_id: str | None = None
+    frame_index: int
+    timestamp_sec: float
+    extraction_mode: str
+    width: int
+    height: int
+    sha256_checksum: str
+    is_representative: bool = True
+    created_at: str
+
+
+class ExtractedFrameListData(BaseModel):
+    video_id: str
+    items: list[ExtractedFrameDTO]
+    total: int
+    extraction_mode: str | None = None
+
+
+class StorageSummaryData(BaseModel):
+    data_dir: str
+    db_bytes: int
+    thumbnails_bytes: int
+    frames_bytes: int
+    previews_bytes: int
+    temp_bytes: int
+    total_bytes: int
+    thumbnail_count: int
+    extracted_frame_count: int
+    preview_proxy_count: int
+    temp_entry_count: int
+
+
+class StorageCleanupRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    clean_temp: bool = True
+    clean_previews: bool = False
+    clean_orphan_artifacts: bool = False
+
+
+class StorageCleanupData(BaseModel):
+    freed_bytes: int
+    removed_files: int
+    summary: StorageSummaryData
+
+
+class ResolvedMediaData(BaseModel):
+    file_path: str
+    mime_type: str
+    file_size_bytes: int
+    etag: str
+
+
+class RetryJobData(BaseModel):
+    job: JobRecordDTO
+    video: VideoRecordDTO | None = None
+    exact_duplicate_of_video_ids: list[str] = Field(default_factory=list)
+
+
 VideoImportData.model_rebuild()
+RetryJobData.model_rebuild()

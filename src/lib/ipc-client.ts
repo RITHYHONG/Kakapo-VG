@@ -6,10 +6,14 @@ import {
   BackupDataSchema,
   DashboardStatsSchema,
   DiagnosticsSchema,
+  ExtractedFrameListSchema,
   JobListSchema,
   JobRecordSchema,
+  RetryJobResultSchema,
   SettingsDataSchema,
   SidecarStatusSchema,
+  StorageCleanupResultSchema,
+  StorageSummarySchema,
   VideoImportResultSchema,
   VideoListSchema,
   VideoRecordSchema,
@@ -17,11 +21,16 @@ import {
   type BackupData,
   type DashboardStats,
   type DiagnosticsData,
+  type ExtractedFrameList,
+  type ExtractionMode,
   type JobList,
   type JobRecord,
   type ProcessingProfile,
+  type RetryJobResult,
   type SettingsData,
   type SidecarStatus,
+  type StorageCleanupResult,
+  type StorageSummary,
   type VideoImportResult,
   type VideoList,
   type VideoRecord,
@@ -48,6 +57,19 @@ export interface ImportVideoInput {
   profile?: ProcessingProfile;
 }
 
+export interface ExtractFramesInput {
+  video_id: string;
+  extraction_mode?: ExtractionMode;
+  profile?: ProcessingProfile;
+  interval_seconds?: number;
+}
+
+export interface StorageCleanupInput {
+  clean_temp?: boolean;
+  clean_previews?: boolean;
+  clean_orphan_artifacts?: boolean;
+}
+
 export interface FileDropHandlers {
   onHoverChange?: (active: boolean) => void;
   onDropPaths: (paths: string[]) => void;
@@ -68,7 +90,12 @@ export interface KakapoVgBridge {
   listJobs(params?: { status?: string }): Promise<JobList>;
   getJob(jobId: string): Promise<JobRecord>;
   cancelJob(jobId: string): Promise<JobRecord>;
-  retryJob(jobId: string): Promise<VideoImportResult>;
+  retryJob(jobId: string): Promise<RetryJobResult>;
+  extractVideoFrames(input: ExtractFramesInput): Promise<JobRecord>;
+  listVideoFrames(videoId: string, params?: { limit?: number; offset?: number }): Promise<ExtractedFrameList>;
+  generatePreviewProxy(videoId: string): Promise<JobRecord>;
+  getStorageSummary(): Promise<StorageSummary>;
+  cleanupStorage(input?: StorageCleanupInput): Promise<StorageCleanupResult>;
   getSettings(): Promise<SettingsData>;
   updateSettings(updates: Record<string, unknown>): Promise<SettingsData>;
   backupDatabase(): Promise<BackupData>;
@@ -227,7 +254,20 @@ const defaultTauriBridge: KakapoVgBridge = {
     invokeEnvelope("list_jobs", JobListSchema, { status: params?.status ?? null }),
   getJob: (jobId) => invokeEnvelope("get_job", JobRecordSchema, { jobId }),
   cancelJob: (jobId) => invokeEnvelope("cancel_job", JobRecordSchema, { jobId }),
-  retryJob: (jobId) => invokeEnvelope("retry_job", VideoImportResultSchema, { jobId }),
+  retryJob: (jobId) => invokeEnvelope("retry_job", RetryJobResultSchema, { jobId }),
+  extractVideoFrames: (input) =>
+    invokeEnvelope("extract_video_frames", JobRecordSchema, { args: input }),
+  listVideoFrames: (videoId, params) =>
+    invokeEnvelope("list_video_frames", ExtractedFrameListSchema, {
+      videoId,
+      limit: params?.limit ?? null,
+      offset: params?.offset ?? null,
+    }),
+  generatePreviewProxy: (videoId) =>
+    invokeEnvelope("generate_preview_proxy", JobRecordSchema, { videoId }),
+  getStorageSummary: () => invokeEnvelope("get_storage_summary", StorageSummarySchema),
+  cleanupStorage: (input) =>
+    invokeEnvelope("cleanup_storage", StorageCleanupResultSchema, { args: input ?? null }),
   getSettings: () => invokeEnvelope("get_settings", SettingsDataSchema),
   updateSettings: (updates) =>
     invokeEnvelope("update_settings", SettingsDataSchema, { updates }),

@@ -1,6 +1,7 @@
 pub mod commands;
 pub mod error;
 pub mod ipc;
+pub mod media_protocol;
 pub mod security;
 pub mod sidecar;
 
@@ -23,6 +24,12 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
+        .register_asynchronous_uri_scheme_protocol(
+            media_protocol::MEDIA_SCHEME,
+            |ctx, request, responder| {
+                media_protocol::handle_media_request(ctx.app_handle().clone(), request, responder);
+            },
+        )
         .setup(|app| {
             let data_dir = app
                 .path()
@@ -60,6 +67,11 @@ pub fn run() {
             commands::get_settings,
             commands::update_settings,
             commands::backup_database,
+            commands::extract_video_frames,
+            commands::list_video_frames,
+            commands::generate_preview_proxy,
+            commands::get_storage_summary,
+            commands::cleanup_storage,
         ])
         .build(tauri::generate_context!())
         .expect("Failed to build Kakapo VG desktop application");

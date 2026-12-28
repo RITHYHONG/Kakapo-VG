@@ -4,7 +4,14 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "@/App";
 import { IpcClientError, setBridgeForTesting, type KakapoVgBridge } from "@/lib/ipc-client";
-import { formatBitrate, formatBytes, formatDuration, shortHash } from "@/lib/utils";
+import { buildFrameImageUrl, buildThumbnailUrl, buildVideoStreamUrl } from "@/lib/media-url";
+import {
+  formatBitrate,
+  formatBytes,
+  formatDuration,
+  formatPreciseTimecode,
+  shortHash,
+} from "@/lib/utils";
 import { ImportFormSchema } from "@/lib/validation";
 import { useAppStore } from "@/stores/app-store";
 
@@ -25,6 +32,10 @@ function createTestBridge(overrides?: Partial<KakapoVgBridge>): KakapoVgBridge {
     created_at: "2026-12-28T06:00:00Z",
     updated_at: "2026-12-28T06:00:00Z",
     duplicate_count: 0,
+    has_thumbnail: true,
+    has_preview_proxy: false,
+    native_preview_supported: true,
+    extracted_frame_count: 2,
     metadata: {
       duration_seconds: 94.5,
       width: 1920,
@@ -89,6 +100,49 @@ function createTestBridge(overrides?: Partial<KakapoVgBridge>): KakapoVgBridge {
         created_at: "2026-12-28T06:00:01Z",
       },
     ],
+  };
+
+  const sampleFrames = [
+    {
+      id: "frame-001",
+      video_id: "vid-001",
+      scene_id: null,
+      frame_index: 0,
+      timestamp_sec: 0,
+      extraction_mode: "adaptive",
+      width: 1280,
+      height: 720,
+      sha256_checksum: "b".repeat(64),
+      is_representative: true,
+      created_at: "2026-12-28T06:01:00Z",
+    },
+    {
+      id: "frame-002",
+      video_id: "vid-001",
+      scene_id: null,
+      frame_index: 1,
+      timestamp_sec: 2.5,
+      extraction_mode: "adaptive",
+      width: 1280,
+      height: 720,
+      sha256_checksum: "c".repeat(64),
+      is_representative: true,
+      created_at: "2026-12-28T06:01:01Z",
+    },
+  ];
+
+  const sampleStorage = {
+    data_dir: "/tmp/kakapo-vg",
+    db_bytes: 163_840,
+    thumbnails_bytes: 24_576,
+    frames_bytes: 512_000,
+    previews_bytes: 1_048_576,
+    temp_bytes: 8_192,
+    total_bytes: 1_757_184,
+    thumbnail_count: 1,
+    extracted_frame_count: 2,
+    preview_proxy_count: 1,
+    temp_entry_count: 1,
   };
 
   return {
@@ -182,9 +236,42 @@ function createTestBridge(overrides?: Partial<KakapoVgBridge>): KakapoVgBridge {
       job: sampleJob,
       exact_duplicate_of_video_ids: [],
     }),
+    extractVideoFrames: vi.fn().mockResolvedValue({
+      ...sampleJob,
+      id: "job-extract-001",
+      job_type: "analyze_video",
+      status: "COMPLETED" as const,
+      current_step_message: "Extracted 2 keyframes offline.",
+    }),
+    listVideoFrames: vi.fn().mockResolvedValue({
+      video_id: "vid-001",
+      items: sampleFrames,
+      total: 2,
+      extraction_mode: "adaptive",
+    }),
+    generatePreviewProxy: vi.fn().mockResolvedValue({
+      ...sampleJob,
+      id: "job-proxy-001",
+      job_type: "import_metadata",
+      status: "QUEUED" as const,
+      progress_percent: 0,
+      current_step_message: "Queued local preview proxy generation.",
+    }),
+    getStorageSummary: vi.fn().mockResolvedValue(sampleStorage),
+    cleanupStorage: vi.fn().mockResolvedValue({
+      freed_bytes: 8_192,
+      removed_files: 1,
+      summary: {
+        ...sampleStorage,
+        temp_bytes: 0,
+        temp_entry_count: 0,
+        total_bytes: sampleStorage.total_bytes - 8_192,
+      },
+    }),
     getSettings: vi.fn().mockResolvedValue({
       settings: {
         "processing.profile": "balanced",
+        "processing.extraction_mode": "adaptive",
         "processing.max_memory_mb": 2560,
         "processing.max_cpu_threads": 4,
         "processing.hardware_acceleration": "auto",
@@ -227,13 +314,25 @@ afterEach(() => {
   });
 });
 
-describe("Kakapo VG formatting and schema utilities", () => {
-  it("formats technical media metrics deterministically", () => {
+describe("Kakapo VG formatting, media URLs, and schema utilities", () => {
+  it("formats technical media metrics and timecodes deterministically", () => {
     expect(formatBytes(1024 * 1024 * 12.5)).toBe("12.5 MB");
     expect(formatDuration(94.5)).toBe("01:34");
     expect(formatDuration(3661)).toBe("1:01:01");
+    expect(formatPreciseTimecode(2.5)).toBe("00:02.5");
+    expect(formatPreciseTimecode(3661.4)).toBe("1:01:01.4");
     expect(formatBitrate(4_500_000)).toBe("4.50 Mbps");
     expect(shortHash("abcdef01234567890000ffff")).toBe("abcdef012345…ffff");
+  });
+
+  it("builds strictly ID-based kakapomedia URLs only in desktop runtime", () => {
+    expect(buildThumbnailUrl("vid-1", false)).toBeNull();
+    expect(buildVideoStreamUrl("vid-1", false)).toBeNull();
+    expect(buildFrameImageUrl("frm-1", false)).toBeNull();
+
+    expect(buildThumbnailUrl("vid-1", true)).toContain("/videos/vid-1/thumbnail");
+    expect(buildVideoStreamUrl("vid-1", true, "v2")).toContain("/videos/vid-1/stream?v=v2");
+    expect(buildFrameImageUrl("frm-1", true)).toContain("/frames/frm-1");
   });
 
   it("validates import form absolute paths via Zod", () => {
@@ -255,8 +354,8 @@ describe("Kakapo VG formatting and schema utilities", () => {
   });
 });
 
-describe("Kakapo VG Studio Monochrome desktop interface", () => {
-  it("navigates all 6 sections cleanly, queues multi-file imports, and avoids milestone jargon", async () => {
+describe("Kakapo VG Studio Monochrome desktop interface (M1–M2)", () => {
+  it("navigates all 6 sections cleanly, queues multi-file imports + auto frame extraction, and avoids milestone jargon", async () => {
     const bridge = createTestBridge();
     setBridgeForTesting(bridge);
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -273,7 +372,7 @@ describe("Kakapo VG Studio Monochrome desktop interface", () => {
     expect(screen.queryByText(/M1 Foundation Scope/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/127\.0\.0\.1:54321/)).not.toBeInTheDocument();
 
-    // Multi-file selection queues and imports ALL chosen files
+    // Multi-file selection queues, imports ALL chosen files, and triggers auto frame extraction
     await user.click(screen.getByRole("button", { name: /Video Scanner/i }));
     await user.click(screen.getByRole("button", { name: /Choose Files/i }));
     expect(screen.getByText("Ready to inspect (2)")).toBeInTheDocument();
@@ -281,32 +380,101 @@ describe("Kakapo VG Studio Monochrome desktop interface", () => {
     await user.click(screen.getByRole("button", { name: "Inspect 2 Videos" }));
     await waitFor(() => {
       expect(bridge.importVideo).toHaveBeenCalledTimes(2);
+      expect(bridge.extractVideoFrames).toHaveBeenCalledTimes(2);
     });
 
-    // Analysis Results displays saved notes, neutral checksum-only wording, and legal boundary
+    // Analysis Results renders video preview player, persisted keyframes, saved notes, and legal boundary
     await user.click(screen.getByRole("button", { name: /Analysis Results/i }));
     await waitFor(() => {
       expect(screen.getByText("Owned studio clip — cleared for reuse")).toBeInTheDocument();
     });
+    const videoSelector = screen.getByRole("combobox", { name: "Select inspected video" });
+    expect(videoSelector).toHaveAttribute("title", "Original Reference Footage (Reference)");
+    expect(videoSelector.className).toContain("overflow-hidden");
+    expect(screen.getByLabelText("Local preview for Original Reference Footage")).toBeInTheDocument();
+    expect(screen.getByText("Extracted Keyframes")).toBeInTheDocument();
+    expect(screen.getByText("00:02.5")).toBeInTheDocument();
     expect(screen.getByText(/not YouTube Content ID/i)).toBeInTheDocument();
     expect(screen.getByText(/Unique file — checksum check only/i)).toBeInTheDocument();
     expect(screen.queryByText(/Scheduled M4/i)).not.toBeInTheDocument();
 
-    // Keyboard shortcut Cmd+4 jumps to Reference Library
+    // Opening full-size frame lightbox and triggering Re-extract
+    await user.click(screen.getByRole("button", { name: "Inspect frame 1 full size" }));
+    await waitFor(() => {
+      expect(screen.getByText(/Keyframe #1 · 00:00\.0/)).toBeInTheDocument();
+    });
+    await user.keyboard("{Escape}");
+
+    await user.click(screen.getByRole("button", { name: /Re-extract/i }));
+    await waitFor(() => {
+      expect(bridge.extractVideoFrames).toHaveBeenCalledTimes(3);
+    });
+
+    // Keyboard shortcut Cmd+4 jumps to Reference Library with frame count visible
     fireEvent.keyDown(window, { key: "4", metaKey: true });
     await waitFor(() => {
       expect(screen.getByRole("heading", { level: 1, name: "Reference Library" })).toBeInTheDocument();
     });
+    expect(await screen.findByText("2 frames")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "List view" })).toHaveAttribute("aria-pressed", "true");
 
-    // Scan History renders keyboard-accessible job button and timeline
+    // Scan History renders keyboard-accessible job button, timeline, and Open Video link
     await user.click(screen.getByRole("button", { name: /Scan History/i }));
     await waitFor(() => {
       expect(screen.getByText(/Timeline \(2\)/i)).toBeInTheDocument();
     });
+    expect(screen.getByRole("button", { name: /Open Video/i })).toBeInTheDocument();
   });
 
-  it("associates Settings labels properly and surfaces inline Zod validation errors", async () => {
+  it("offers on-demand local preview generation for non-native containers like MKV/AVI", async () => {
+    const mkvVideo = {
+      id: "vid-mkv",
+      role: "query" as const,
+      display_name: "Archive Capture",
+      original_filename: "archive.mkv",
+      source_path: "/Users/demo/Movies/archive.mkv",
+      file_size_bytes: 5_000_000,
+      sha256_checksum: "d".repeat(64),
+      mime_type: "video/x-matroska",
+      container_format: "matroska,webm",
+      import_status: "imported",
+      indexing_status: "not_indexed",
+      notes: null,
+      created_at: "2026-12-28T06:00:00Z",
+      updated_at: "2026-12-28T06:00:00Z",
+      duplicate_count: 0,
+      has_thumbnail: true,
+      has_preview_proxy: false,
+      native_preview_supported: false,
+      extracted_frame_count: 0,
+      metadata: null,
+    };
+
+    const bridge = createTestBridge({
+      listVideos: vi.fn().mockResolvedValue({ items: [mkvVideo], total: 1 }),
+      getVideo: vi.fn().mockResolvedValue(mkvVideo),
+      listVideoFrames: vi.fn().mockResolvedValue({
+        video_id: "vid-mkv",
+        items: [],
+        total: 0,
+        extraction_mode: null,
+      }),
+    });
+    setBridgeForTesting(bridge);
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const user = userEvent.setup();
+
+    render(<App queryClient={qc} />);
+    await user.click(screen.getByRole("button", { name: /Analysis Results/i }));
+
+    const createBtn = await screen.findByRole("button", { name: /Create Local Preview/i });
+    await user.click(createBtn);
+    await waitFor(() => {
+      expect(bridge.generatePreviewProxy).toHaveBeenCalledWith("vid-mkv");
+    });
+  });
+
+  it("associates Settings labels properly, validates via Zod, and runs local storage cleanup", async () => {
     const bridge = createTestBridge();
     setBridgeForTesting(bridge);
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -324,6 +492,23 @@ describe("Kakapo VG Studio Monochrome desktop interface", () => {
       expect(screen.getByRole("alert")).toBeInTheDocument();
     });
     expect(bridge.updateSettings).not.toHaveBeenCalled();
+
+    // Storage & Privacy tab displays real storage breakdown and safe cleanup action
+    await user.click(screen.getByRole("tab", { name: /Storage & Privacy/i }));
+    await waitFor(() => {
+      expect(screen.getByText("Local Storage & Cache")).toBeInTheDocument();
+      expect(screen.getByText("Extracted Keyframes (2)")).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("button", { name: /Clean Temp Files/i }));
+    await waitFor(() => {
+      expect(bridge.cleanupStorage).toHaveBeenCalledWith({
+        clean_temp: true,
+        clean_previews: false,
+        clean_orphan_artifacts: true,
+      });
+      expect(screen.getByText(/Freed 8\.0 KB/i)).toBeInTheDocument();
+    });
 
     // Engine & Backup tab shows schema revision cleanly on demand
     await user.click(screen.getByRole("tab", { name: /Engine & Backup/i }));

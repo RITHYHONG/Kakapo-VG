@@ -15,7 +15,8 @@ This document tracks licenses and redistribution obligations for all approved ru
 | FastAPI, Starlette, Pydantic, Uvicorn | Python | MIT / BSD-3-Clause | Permitted | Include license notices |
 | SQLAlchemy, Alembic | Python | MIT | Permitted | Include license notices |
 | SQLite | C / Native | Public Domain | Permitted | No restrictions |
-| NumPy, Pillow | Python | BSD-3-Clause / HPND | Permitted | Include notices |
+| Pillow (`pillow==12.3.0`, active M2) | Python | HPND / MIT-CMU | Permitted | Installed in `engine/uv.lock`; include notices |
+| NumPy (M3/M4) | Python | BSD-3-Clause | Permitted | Include notices |
 | OpenCV (`opencv-python-headless`) | Python | Apache-2.0 | Permitted | Verify non-free contrib modules remain excluded |
 | PySceneDetect (M3) | Python | BSD-3-Clause | Permitted | Retain copyright notice & disclaimer |
 | ONNX Runtime / `onnxruntime-directml` (M4) | Python / C++ | MIT | Permitted | Include license notices |

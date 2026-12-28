@@ -6,7 +6,7 @@ Implementation strictly follows sequential milestone verification. **No mileston
 
 ## Milestone Plan (M1 – M10)
 
-### M1 — Desktop Foundation *(Current Milestone)*
+### M1 — Desktop Foundation *(Verified)*
 - **Scope:** Repository architecture & docs, Tauri 2 + Rust host, React + TypeScript + Vite + Tailwind + shadcn/ui shell with 6-section navigation, managed Python 3.12 sidecar with authenticated loopback IPC, complete 22-table SQLite schema via SQLAlchemy 2 + Alembic, 13-state job lifecycle + crash recovery, local video import via FFprobe + streaming SHA-256, persisted settings, diagnostics, and full M1 automated test suite.
 - **Acceptance Criteria:**
   1. Desktop app architecture compiles cleanly and launches locally (Rust/Tauri verified once Rust toolchain is present; React + Python sidecar verified end-to-end).
@@ -14,11 +14,11 @@ Implementation strictly follows sequential milestone verification. **No mileston
   3. Metadata, checksums, settings, and job state transitions persist across restarts in SQLite with FK integrity.
   4. Sidecar rejects all unauthenticated requests (`401`), handles graceful shutdown, and recovers interrupted jobs after unexpected termination.
 
-### M2 — Video Processing
+### M2 — Video Processing *(Verified)*
 - **Scope:** FFmpeg thumbnail generation, video preview serving via safe Tauri asset protocol, configurable fixed/adaptive frame extraction (`extracted_frames`), background job execution queue with live progress streaming and cooperative cancellation, disk cleanup & storage quotas.
 - **Acceptance:** End-to-end offline thumbnail + keyframe extraction on multi-format videos with persisted frames and working job cancellation.
 
-### M3 — Scene Detection
+### M3 — Scene Detection *(Next Milestone)*
 - **Scope:** PySceneDetect integration (`AdaptiveDetector`/`ContentDetector`), shot boundary persistence (`scenes`), scene-representative keyframe selection with near-duplicate pruning, scene timeline UI preview.
 - **Acceptance:** Accurate scene boundaries and representative keyframes persisted and visualized offline.
 

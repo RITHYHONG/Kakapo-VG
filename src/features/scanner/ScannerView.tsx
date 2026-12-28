@@ -9,22 +9,35 @@ import {
   Film,
   FolderOpen,
   Loader2,
+  StopCircle,
   X,
 } from "lucide-react";
+import { EXTRACTION_MODE_OPTIONS } from "@/components/media/FrameFilmstrip";
 import { ErrorBanner } from "@/components/ui/ErrorBanner";
 import { StatusDot } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input, SelectField, Textarea } from "@/components/ui/input";
+import { ProgressBar, Switch } from "@/components/ui/primitives";
 import { getBridge, IpcClientError } from "@/lib/ipc-client";
+import { buildThumbnailUrl } from "@/lib/media-url";
 import { cn, formatBitrate, formatBytes, formatDuration, shortHash } from "@/lib/utils";
 import { ImportFormSchema } from "@/lib/validation";
 import { useAppStore } from "@/stores/app-store";
-import type { ProcessingProfile, VideoImportResult, VideoRole } from "@/types/ipc";
+import type {
+  ExtractionMode,
+  JobRecord,
+  ProcessingProfile,
+  VideoImportResult,
+  VideoRole,
+} from "@/types/ipc";
+
+const TERMINAL_STATES = new Set(["COMPLETED", "FAILED", "CANCELLED"]);
 
 interface QueuedImportResult {
   path: string;
   status: "pending" | "running" | "done" | "error";
   result?: VideoImportResult;
+  extractionJob?: JobRecord | null;
   error?: string;
 }
 
@@ -38,9 +51,12 @@ export function ScannerView() {
   const queryClient = useQueryClient();
   const selectVideo = useAppStore((s) => s.selectVideo);
   const consumeDroppedPaths = useAppStore((s) => s.consumeDroppedPaths);
+  const desktopRuntime = getBridge().isDesktopRuntime();
 
   const [role, setRole] = useState<VideoRole>("query");
   const [profile, setProfile] = useState<ProcessingProfile>("balanced");
+  const [extractionMode, setExtractionMode] = useState<ExtractionMode>("adaptive");
+  const [autoExtractFrames, setAutoExtractFrames] = useState(true);
   const [queuedPaths, setQueuedPaths] = useState<string[]>([]);
   const [manualPath, setManualPath] = useState("");
   const [displayName, setDisplayName] = useState("");
@@ -95,6 +111,67 @@ export function ScannerView() {
     };
   }, [addPaths]);
 
+  // Poll any active background frame-extraction jobs started from this Scanner session
+  const hasActiveExtractions = results.some(
+    (item) => item.extractionJob && !TERMINAL_STATES.has(item.extractionJob.status),
+  );
+
+  useEffect(() => {
+    if (!hasActiveExtractions) return;
+    let cancelled = false;
+
+    const poll = async () => {
+      const activeIds = results
+        .map((item) => item.extractionJob)
+        .filter((job): job is JobRecord => Boolean(job && !TERMINAL_STATES.has(job.status)))
+        .map((job) => job.id);
+
+      if (activeIds.length === 0) return;
+
+      const fetched = await Promise.allSettled(activeIds.map((id) => getBridge().getJob(id)));
+      if (cancelled) return;
+
+      const byId = new Map<string, JobRecord>();
+      let anyFinished = false;
+      fetched.forEach((outcome) => {
+        if (outcome.status === "fulfilled") {
+          byId.set(outcome.value.id, outcome.value);
+          if (TERMINAL_STATES.has(outcome.value.status)) {
+            anyFinished = true;
+          }
+        }
+      });
+
+      if (byId.size > 0) {
+        setResults((prev) =>
+          prev.map((item) =>
+            item.extractionJob && byId.has(item.extractionJob.id)
+              ? { ...item, extractionJob: byId.get(item.extractionJob.id)! }
+              : item,
+          ),
+        );
+      }
+
+      if (anyFinished) {
+        void queryClient.invalidateQueries({ queryKey: ["videos"] });
+        void queryClient.invalidateQueries({ queryKey: ["video-detail"] });
+        void queryClient.invalidateQueries({ queryKey: ["video-frames"] });
+        void queryClient.invalidateQueries({ queryKey: ["jobs"] });
+        void queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] });
+        void queryClient.invalidateQueries({ queryKey: ["storage-summary"] });
+      }
+    };
+
+    const timer = window.setInterval(() => {
+      void poll();
+    }, 1000);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [hasActiveExtractions, results, queryClient]);
+
   const handleChooseFiles = async () => {
     const picked = await getBridge().pickVideoFiles();
     if (picked.length > 0) {
@@ -120,6 +197,21 @@ export function ScannerView() {
 
   const handleRemoveQueued = (targetPath: string) => {
     setQueuedPaths((prev) => prev.filter((p) => p !== targetPath));
+  };
+
+  const handleCancelExtraction = async (jobId: string) => {
+    try {
+      const updated = await getBridge().cancelJob(jobId);
+      setResults((prev) =>
+        prev.map((item) =>
+          item.extractionJob?.id === jobId ? { ...item, extractionJob: updated } : item,
+        ),
+      );
+      void queryClient.invalidateQueries({ queryKey: ["jobs"] });
+      void queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] });
+    } catch (err) {
+      setRunError(err instanceof IpcClientError ? err.message : String(err));
+    }
   };
 
   const handleRunImport = async () => {
@@ -170,10 +262,26 @@ export function ScannerView() {
           source_path: currentPath,
           role,
           profile,
-          display_name: pathsToRun.length === 1 && displayName.trim() ? displayName.trim() : undefined,
+          display_name:
+            pathsToRun.length === 1 && displayName.trim() ? displayName.trim() : undefined,
           notes: notes.trim() || undefined,
         });
-        updated[i] = { path: currentPath, status: "done", result: res };
+
+        let extractionJob: JobRecord | null = null;
+        if (autoExtractFrames) {
+          try {
+            extractionJob = await getBridge().extractVideoFrames({
+              video_id: res.video.id,
+              extraction_mode: extractionMode,
+              profile,
+            });
+          } catch {
+            // Keep metadata import successful even if background extraction could not enqueue
+            extractionJob = null;
+          }
+        }
+
+        updated[i] = { path: currentPath, status: "done", result: res, extractionJob };
       } catch (err) {
         const normalized = err instanceof IpcClientError ? err.message : String(err);
         updated[i] = { path: currentPath, status: "error", error: normalized };
@@ -192,6 +300,7 @@ export function ScannerView() {
     void queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] });
     void queryClient.invalidateQueries({ queryKey: ["videos"] });
     void queryClient.invalidateQueries({ queryKey: ["jobs"] });
+    void queryClient.invalidateQueries({ queryKey: ["storage-summary"] });
   };
 
   const handleCopyHash = async (videoId: string, checksum: string) => {
@@ -205,6 +314,14 @@ export function ScannerView() {
   };
 
   const latestCompleted = [...results].reverse().find((r) => r.status === "done" && r.result);
+  const latestThumbUrl =
+    latestCompleted?.result?.video.has_thumbnail
+      ? buildThumbnailUrl(
+          latestCompleted.result.video.id,
+          desktopRuntime,
+          latestCompleted.result.video.updated_at,
+        )
+      : null;
 
   return (
     <div className="mx-auto max-w-3xl space-y-6">
@@ -316,7 +433,10 @@ export function ScannerView() {
                 key={filePath}
                 className="flex items-center justify-between gap-3 px-4 py-2.5 text-xs"
               >
-                <span className="font-mono-data truncate text-[var(--text-primary)]" title={filePath}>
+                <span
+                  className="font-mono-data truncate text-[var(--text-primary)]"
+                  title={filePath}
+                >
                   {filePath}
                 </span>
                 <button
@@ -335,19 +455,26 @@ export function ScannerView() {
 
       {/* Progressive Disclosure: Options & Manual Path */}
       <div className="border-t border-[var(--border-subtle)] pt-4">
-        <button
-          type="button"
-          aria-expanded={optionsOpen}
-          onClick={() => setOptionsOpen((open) => !open)}
-          className="flex items-center gap-1.5 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer select-none"
-        >
-          {optionsOpen ? (
-            <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
-          ) : (
-            <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
-          )}
-          Options &amp; manual file path
-        </button>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <button
+            type="button"
+            aria-expanded={optionsOpen}
+            onClick={() => setOptionsOpen((open) => !open)}
+            className="flex items-center gap-1.5 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer select-none"
+          >
+            {optionsOpen ? (
+              <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+            ) : (
+              <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+            )}
+            Options &amp; manual file path
+          </button>
+
+          <span className="text-xs text-[var(--text-muted)]">
+            {profile.charAt(0).toUpperCase() + profile.slice(1)} profile ·{" "}
+            {autoExtractFrames ? `${extractionMode.replace("_", " ")} frame sampling` : "Metadata only"}
+          </span>
+        </div>
 
         {optionsOpen ? (
           <div className="mt-4 space-y-4 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
@@ -395,18 +522,51 @@ export function ScannerView() {
 
               <div>
                 <label
-                  htmlFor="scanner-display-name"
+                  id="scanner-extraction-mode-label"
+                  htmlFor="scanner-extraction-mode"
                   className="mb-1.5 block text-xs font-medium text-[var(--text-secondary)]"
                 >
-                  Custom Label (single file)
+                  Frame Extraction Mode
                 </label>
-                <Input
-                  id="scanner-display-name"
-                  placeholder="Defaults to original filename"
-                  value={displayName}
-                  onChange={(e) => setDisplayName(e.target.value)}
+                <SelectField
+                  id="scanner-extraction-mode"
+                  ariaLabelledBy="scanner-extraction-mode-label"
+                  value={extractionMode}
+                  onValueChange={(v) => setExtractionMode(v as ExtractionMode)}
+                  options={EXTRACTION_MODE_OPTIONS}
                 />
               </div>
+            </div>
+
+            <div className="flex items-center justify-between gap-4 border-y border-[var(--border-subtle)] py-3">
+              <div>
+                <div className="text-xs font-medium text-[var(--text-primary)]">
+                  Extract keyframes automatically
+                </div>
+                <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                  Runs offline in the background after metadata and thumbnail extraction.
+                </div>
+              </div>
+              <Switch
+                checked={autoExtractFrames}
+                onCheckedChange={setAutoExtractFrames}
+                aria-label="Extract keyframes automatically"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor="scanner-display-name"
+                className="mb-1.5 block text-xs font-medium text-[var(--text-secondary)]"
+              >
+                Custom Label (single file)
+              </label>
+              <Input
+                id="scanner-display-name"
+                placeholder="Defaults to original filename"
+                value={displayName}
+                onChange={(e) => setDisplayName(e.target.value)}
+              />
             </div>
 
             <div>
@@ -426,7 +586,12 @@ export function ScannerView() {
 
             {manualPath.trim() && queuedPaths.length === 0 ? (
               <div className="flex justify-end">
-                <Button type="button" size="sm" disabled={isProcessing} onClick={() => void handleRunImport()}>
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={isProcessing}
+                  onClick={() => void handleRunImport()}
+                >
                   {role === "query" ? "Inspect Video" : "Add to Library"}
                 </Button>
               </div>
@@ -451,46 +616,76 @@ export function ScannerView() {
               Batch Results ({results.filter((r) => r.status === "done").length}/{results.length})
             </div>
             <ul className="divide-y divide-[var(--border-subtle)]">
-              {results.map((item) => (
-                <li
-                  key={item.path}
-                  className="flex items-center justify-between gap-4 px-4 py-2.5 text-xs"
-                >
-                  <span className="truncate font-medium text-[var(--text-primary)]">
-                    {item.result?.video.display_name ?? item.path}
-                  </span>
-                  {item.status === "done" && item.result ? (
-                    <button
-                      type="button"
-                      onClick={() => selectVideo(item.result!.video.id, true)}
-                      className="text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:underline cursor-pointer"
-                    >
-                      Inspect
-                    </button>
-                  ) : item.status === "error" ? (
-                    <StatusDot tone="error" label={item.error ?? "Failed"} />
-                  ) : (
-                    <StatusDot
-                      tone={item.status === "running" ? "info" : "neutral"}
-                      label={item.status === "running" ? "Inspecting…" : "Queued"}
-                    />
-                  )}
-                </li>
-              ))}
+              {results.map((item) => {
+                const extJob = item.extractionJob;
+                const extActive = Boolean(extJob && !TERMINAL_STATES.has(extJob.status));
+                return (
+                  <li
+                    key={item.path}
+                    className="flex flex-wrap items-center justify-between gap-4 px-4 py-2.5 text-xs"
+                  >
+                    <span className="truncate font-medium text-[var(--text-primary)]">
+                      {item.result?.video.display_name ?? item.path}
+                    </span>
+                    <div className="flex items-center gap-3">
+                      {extActive && extJob ? (
+                        <>
+                          <span className="font-mono-data text-[var(--text-muted)]">
+                            Sampling {Math.round(extJob.progress_percent)}%
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => void handleCancelExtraction(extJob.id)}
+                            className="text-[var(--status-error)] hover:underline cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                        </>
+                      ) : null}
+
+                      {item.status === "done" && item.result ? (
+                        <button
+                          type="button"
+                          onClick={() => selectVideo(item.result!.video.id, true)}
+                          className="text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:underline cursor-pointer"
+                        >
+                          Inspect
+                        </button>
+                      ) : item.status === "error" ? (
+                        <StatusDot tone="error" label={item.error ?? "Failed"} />
+                      ) : (
+                        <StatusDot
+                          tone={item.status === "running" ? "info" : "neutral"}
+                          label={item.status === "running" ? "Inspecting…" : "Queued"}
+                        />
+                      )}
+                    </div>
+                  </li>
+                );
+              })}
             </ul>
           </section>
         ) : null}
 
         {latestCompleted?.result ? (
           <section className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5">
-            <div className="flex flex-wrap items-start justify-between gap-3">
-              <div>
-                <h3 className="text-sm font-semibold text-[var(--text-primary)]">
-                  {latestCompleted.result.video.display_name}
-                </h3>
-                <p className="font-mono-data mt-0.5 text-xs text-[var(--text-muted)] break-all">
-                  {latestCompleted.result.video.source_path}
-                </p>
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div className="flex min-w-0 flex-1 items-start gap-3.5">
+                {latestThumbUrl ? (
+                  <img
+                    src={latestThumbUrl}
+                    alt={`Poster for ${latestCompleted.result.video.display_name}`}
+                    className="h-14 w-24 shrink-0 rounded border border-[var(--border-subtle)] bg-black object-cover"
+                  />
+                ) : null}
+                <div className="min-w-0">
+                  <h3 className="truncate text-sm font-semibold text-[var(--text-primary)]">
+                    {latestCompleted.result.video.display_name}
+                  </h3>
+                  <p className="font-mono-data mt-0.5 text-xs text-[var(--text-muted)] break-all">
+                    {latestCompleted.result.video.source_path}
+                  </p>
+                </div>
               </div>
               <StatusDot
                 tone={
@@ -505,6 +700,39 @@ export function ScannerView() {
                 }
               />
             </div>
+
+            {/* Live Background Keyframe Extraction Progress */}
+            {latestCompleted.extractionJob ? (
+              <div className="mt-4 space-y-2 rounded-md bg-[var(--bg-elevated)] px-3.5 py-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[var(--text-primary)]">
+                    {latestCompleted.extractionJob.current_step_message ??
+                      "Sampling keyframes offline…"}
+                  </span>
+                  <div className="flex items-center gap-3">
+                    <span className="font-mono-data text-[var(--text-secondary)]">
+                      {Math.round(latestCompleted.extractionJob.progress_percent)}%
+                    </span>
+                    {!TERMINAL_STATES.has(latestCompleted.extractionJob.status) ? (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => void handleCancelExtraction(latestCompleted.extractionJob!.id)}
+                        className="h-6 px-2 text-xs text-[var(--status-error)]"
+                      >
+                        <StopCircle className="h-3.5 w-3.5" aria-hidden="true" />
+                        Cancel
+                      </Button>
+                    ) : null}
+                  </div>
+                </div>
+                <ProgressBar
+                  value={latestCompleted.extractionJob.progress_percent}
+                  label={`Keyframe extraction progress for ${latestCompleted.result.video.display_name}`}
+                />
+              </div>
+            ) : null}
 
             {latestCompleted.result.exact_duplicate_of_video_ids.length > 0 ? (
               <div className="mt-3 flex flex-wrap items-center gap-2 rounded-md bg-[var(--status-warn-bg)] px-3 py-2 text-xs text-[var(--status-warn)]">

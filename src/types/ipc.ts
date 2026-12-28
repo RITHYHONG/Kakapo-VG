@@ -24,6 +24,9 @@ export type VideoRole = z.infer<typeof VideoRoleSchema>;
 export const ProcessingProfileSchema = z.enum(["eco", "balanced", "performance"]);
 export type ProcessingProfile = z.infer<typeof ProcessingProfileSchema>;
 
+export const ExtractionModeSchema = z.enum(["fixed", "scene", "adaptive", "high_accuracy"]);
+export type ExtractionMode = z.infer<typeof ExtractionModeSchema>;
+
 export const ApiErrorSchema = z.object({
   code: z.string(),
   message: z.string(),
@@ -71,6 +74,10 @@ export const VideoRecordSchema = z.object({
   updated_at: z.string(),
   metadata: VideoMetadataSchema.nullable().optional(),
   duplicate_count: z.number().int().default(0),
+  has_thumbnail: z.boolean().default(false),
+  has_preview_proxy: z.boolean().default(false),
+  native_preview_supported: z.boolean().default(true),
+  extracted_frame_count: z.number().int().default(0),
 });
 export type VideoRecord = z.infer<typeof VideoRecordSchema>;
 
@@ -208,6 +215,58 @@ export const BackupDataSchema = z.object({
   created_at: z.string(),
 });
 export type BackupData = z.infer<typeof BackupDataSchema>;
+
+export const ExtractedFrameSchema = z.object({
+  id: z.string(),
+  video_id: z.string(),
+  scene_id: z.string().nullable().optional(),
+  frame_index: z.number().int(),
+  timestamp_sec: z.number(),
+  extraction_mode: z.string(),
+  width: z.number().int(),
+  height: z.number().int(),
+  sha256_checksum: z.string(),
+  is_representative: z.boolean().default(true),
+  created_at: z.string(),
+});
+export type ExtractedFrame = z.infer<typeof ExtractedFrameSchema>;
+
+export const ExtractedFrameListSchema = z.object({
+  video_id: z.string(),
+  items: z.array(ExtractedFrameSchema),
+  total: z.number().int(),
+  extraction_mode: z.string().nullable().optional(),
+});
+export type ExtractedFrameList = z.infer<typeof ExtractedFrameListSchema>;
+
+export const StorageSummarySchema = z.object({
+  data_dir: z.string(),
+  db_bytes: z.number().int(),
+  thumbnails_bytes: z.number().int(),
+  frames_bytes: z.number().int(),
+  previews_bytes: z.number().int(),
+  temp_bytes: z.number().int(),
+  total_bytes: z.number().int(),
+  thumbnail_count: z.number().int(),
+  extracted_frame_count: z.number().int(),
+  preview_proxy_count: z.number().int(),
+  temp_entry_count: z.number().int(),
+});
+export type StorageSummary = z.infer<typeof StorageSummarySchema>;
+
+export const StorageCleanupResultSchema = z.object({
+  freed_bytes: z.number().int(),
+  removed_files: z.number().int(),
+  summary: StorageSummarySchema,
+});
+export type StorageCleanupResult = z.infer<typeof StorageCleanupResultSchema>;
+
+export const RetryJobResultSchema = z.object({
+  job: JobRecordSchema,
+  video: VideoRecordSchema.nullable().optional(),
+  exact_duplicate_of_video_ids: z.array(z.string()).default([]),
+});
+export type RetryJobResult = z.infer<typeof RetryJobResultSchema>;
 
 export function envelopeSchema<T extends z.ZodTypeAny>(dataSchema: T) {
   return z.object({
