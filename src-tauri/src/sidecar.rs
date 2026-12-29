@@ -37,9 +37,77 @@ struct ReadyHandshake {
     recovered_jobs: u64,
 }
 
+#[cfg(windows)]
+mod windows_job {
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+
+    /// RAII wrapper around a Windows Job Object configured with KILL_ON_JOB_CLOSE
+    /// so unexpected desktop host termination never leaves an orphaned Python sidecar.
+    #[derive(Debug)]
+    pub struct WindowsJobGuard {
+        handle: HANDLE,
+    }
+
+    // Safety: Job object HANDLEs are kernel objects safe to move across threads.
+    unsafe impl Send for WindowsJobGuard {}
+
+    impl WindowsJobGuard {
+        pub fn create() -> Option<Self> {
+            let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if handle.is_null() {
+                return None;
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = unsafe {
+                SetInformationJobObject(
+                    handle,
+                    JobObjectExtendedLimitInformation,
+                    (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+            };
+            if ok == 0 {
+                unsafe {
+                    CloseHandle(handle);
+                }
+                return None;
+            }
+            Some(Self { handle })
+        }
+
+        pub fn assign_child(&self, child: &Child) -> bool {
+            let proc_handle = child.as_raw_handle() as HANDLE;
+            let ok = unsafe { AssignProcessToJobObject(self.handle, proc_handle) };
+            ok != 0
+        }
+    }
+
+    impl Drop for WindowsJobGuard {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                unsafe {
+                    CloseHandle(self.handle);
+                }
+                self.handle = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 struct RunningSidecar {
     child: Child,
+    #[cfg(windows)]
+    _job_guard: Option<windows_job::WindowsJobGuard>,
     port: u16,
     pid: u32,
     token: AuthToken,
@@ -59,14 +127,20 @@ struct SidecarInner {
 pub struct SidecarManager {
     data_dir: PathBuf,
     workspace_engine_dir: PathBuf,
+    resource_dir: Option<PathBuf>,
     inner: Arc<Mutex<SidecarInner>>,
 }
 
 impl SidecarManager {
-    pub fn new(data_dir: PathBuf, workspace_engine_dir: PathBuf) -> Self {
+    pub fn new(
+        data_dir: PathBuf,
+        workspace_engine_dir: PathBuf,
+        resource_dir: Option<PathBuf>,
+    ) -> Self {
         Self {
             data_dir,
             workspace_engine_dir,
+            resource_dir,
             inner: Arc::new(Mutex::new(SidecarInner {
                 running: None,
                 restart_count: 0,
@@ -178,50 +252,46 @@ impl SidecarManager {
         }
     }
 
-    fn resolve_sidecar_command(&self) -> (PathBuf, Vec<String>) {
-        // Production: prefer a PyInstaller sidecar bundled alongside the executable
-        if let Ok(exe_path) = std::env::current_exe() {
-            if let Some(exe_dir) = exe_path.parent() {
-                let bundled_name = if cfg!(windows) {
-                    "kakapo-vg-engine.exe"
-                } else {
-                    "kakapo-vg-engine"
-                };
-                let candidate = exe_dir.join(bundled_name);
-                if candidate.is_file() {
-                    return (candidate, vec![]);
-                }
-            }
-        }
+    fn resolve_sidecar_command(&self) -> (PathBuf, Vec<String>, bool) {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        resolve_sidecar_command_from(
+            self.resource_dir.as_deref(),
+            exe_dir.as_deref(),
+            &self.workspace_engine_dir,
+        )
+    }
 
-        // Development: prefer workspace engine/.venv Python 3.12
-        let venv_python = if cfg!(windows) {
-            self.workspace_engine_dir
-                .join(".venv")
-                .join("Scripts")
-                .join("python.exe")
-        } else {
-            self.workspace_engine_dir
-                .join(".venv")
-                .join("bin")
-                .join("python")
-        };
-
-        if venv_python.is_file() {
-            return (venv_python, vec!["-m".into(), "kakapo_vg_engine".into()]);
-        }
-
-        let fallback = if cfg!(windows) {
-            PathBuf::from("python")
-        } else {
-            PathBuf::from("python3.12")
-        };
-        (fallback, vec!["-m".into(), "kakapo_vg_engine".into()])
+    fn resolve_bundled_tools(&self) -> (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>) {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let ffmpeg = resolve_tool_binary_from(
+            "ffmpeg",
+            "KAKAPO_VG_FFMPEG_BIN",
+            self.resource_dir.as_deref(),
+            exe_dir.as_deref(),
+        );
+        let ffprobe = resolve_tool_binary_from(
+            "ffprobe",
+            "KAKAPO_VG_FFPROBE_BIN",
+            self.resource_dir.as_deref(),
+            exe_dir.as_deref(),
+        );
+        let fpcalc = resolve_tool_binary_from(
+            "fpcalc",
+            "KAKAPO_VG_FPCALC_BIN",
+            self.resource_dir.as_deref(),
+            exe_dir.as_deref(),
+        );
+        (ffmpeg, ffprobe, fpcalc)
     }
 
     fn spawn_locked(&self) -> Result<RunningSidecar, KakapoVgError> {
         let token = AuthToken::generate();
-        let (program, args) = self.resolve_sidecar_command();
+        let (program, args, is_bundled_sidecar) = self.resolve_sidecar_command();
+        let (ffmpeg_bin, ffprobe_bin, fpcalc_bin) = self.resolve_bundled_tools();
 
         let mut cmd = Command::new(&program);
         cmd.args(&args)
@@ -229,7 +299,11 @@ impl SidecarManager {
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
 
-        if self.workspace_engine_dir.is_dir() {
+        if is_bundled_sidecar {
+            if let Some(parent) = program.parent() {
+                cmd.current_dir(parent);
+            }
+        } else if self.workspace_engine_dir.is_dir() {
             cmd.current_dir(&self.workspace_engine_dir);
         }
 
@@ -240,12 +314,43 @@ impl SidecarManager {
             ))
         })?;
 
-        let bootstrap = serde_json::json!({
-            "auth_token": token.expose(),
-            "data_dir": self.data_dir.to_string_lossy(),
-            "parent_pid": std::process::id(),
-            "port": 0
+        #[cfg(windows)]
+        let job_guard = windows_job::WindowsJobGuard::create().and_then(|guard| {
+            if guard.assign_child(&child) {
+                Some(guard)
+            } else {
+                warn!("Unable to assign sidecar child process to Windows Job Object; falling back to parent watchdog.");
+                None
+            }
         });
+
+        let mut bootstrap_map = serde_json::Map::new();
+        bootstrap_map.insert("auth_token".into(), serde_json::json!(token.expose()));
+        bootstrap_map.insert(
+            "data_dir".into(),
+            serde_json::json!(self.data_dir.to_string_lossy()),
+        );
+        bootstrap_map.insert("parent_pid".into(), serde_json::json!(std::process::id()));
+        bootstrap_map.insert("port".into(), serde_json::json!(0));
+        if let Some(ref path) = ffmpeg_bin {
+            bootstrap_map.insert(
+                "ffmpeg_bin".into(),
+                serde_json::json!(path.to_string_lossy()),
+            );
+        }
+        if let Some(ref path) = ffprobe_bin {
+            bootstrap_map.insert(
+                "ffprobe_bin".into(),
+                serde_json::json!(path.to_string_lossy()),
+            );
+        }
+        if let Some(ref path) = fpcalc_bin {
+            bootstrap_map.insert(
+                "fpcalc_bin".into(),
+                serde_json::json!(path.to_string_lossy()),
+            );
+        }
+        let bootstrap = serde_json::Value::Object(bootstrap_map);
 
         if let Some(mut stdin) = child.stdin.take() {
             let serialized = serde_json::to_string(&bootstrap).map_err(|err| {
@@ -300,6 +405,8 @@ impl SidecarManager {
 
         Ok(RunningSidecar {
             child,
+            #[cfg(windows)]
+            _job_guard: job_guard,
             port: handshake.port,
             pid: handshake.pid,
             token,
@@ -308,6 +415,108 @@ impl SidecarManager {
             recovered_jobs: handshake.recovered_jobs,
         })
     }
+}
+
+fn bundled_executable_name(base: &str) -> String {
+    if cfg!(windows) {
+        format!("{base}.exe")
+    } else {
+        base.to_string()
+    }
+}
+
+pub fn resolve_sidecar_command_from(
+    resource_dir: Option<&Path>,
+    exe_dir: Option<&Path>,
+    workspace_engine_dir: &Path,
+) -> (PathBuf, Vec<String>, bool) {
+    let bundled_name = bundled_executable_name("kakapo-vg-engine");
+
+    // 1. Packaged Tauri 2 resource directory (--onedir PyInstaller layout)
+    if let Some(res) = resource_dir {
+        let onedir = res
+            .join("sidecar")
+            .join("kakapo-vg-engine")
+            .join(&bundled_name);
+        if onedir.is_file() {
+            return (onedir, vec![], true);
+        }
+        let flat = res.join("sidecar").join(&bundled_name);
+        if flat.is_file() {
+            return (flat, vec![], true);
+        }
+    }
+
+    // 2. Portable layout alongside the desktop executable
+    if let Some(dir) = exe_dir {
+        let onedir = dir
+            .join("sidecar")
+            .join("kakapo-vg-engine")
+            .join(&bundled_name);
+        if onedir.is_file() {
+            return (onedir, vec![], true);
+        }
+        let direct = dir.join(&bundled_name);
+        if direct.is_file() {
+            return (direct, vec![], true);
+        }
+    }
+
+    // 3. Development: prefer workspace engine/.venv Python 3.12
+    let venv_python = if cfg!(windows) {
+        workspace_engine_dir
+            .join(".venv")
+            .join("Scripts")
+            .join("python.exe")
+    } else {
+        workspace_engine_dir.join(".venv").join("bin").join("python")
+    };
+    if venv_python.is_file() {
+        return (
+            venv_python,
+            vec!["-m".into(), "kakapo_vg_engine".into()],
+            false,
+        );
+    }
+
+    let fallback = if cfg!(windows) {
+        PathBuf::from("python")
+    } else {
+        PathBuf::from("python3.12")
+    };
+    (fallback, vec!["-m".into(), "kakapo_vg_engine".into()], false)
+}
+
+pub fn resolve_tool_binary_from(
+    tool_name: &str,
+    env_var: &str,
+    resource_dir: Option<&Path>,
+    exe_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Ok(raw) = std::env::var(env_var) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let candidate = PathBuf::from(trimmed);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    let bin_name = bundled_executable_name(tool_name);
+    if let Some(res) = resource_dir {
+        let candidate = res.join("bin").join(&bin_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    if let Some(dir) = exe_dir {
+        let candidate = dir.join("bin").join(&bin_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 pub fn resolve_workspace_engine_dir() -> PathBuf {
@@ -351,7 +560,7 @@ mod tests {
                 "kakapo-vg-rust-sidecar-test-{}",
                 uuid::Uuid::new_v4()
             ));
-            let manager = SidecarManager::new(unique_dir.clone(), engine_dir);
+            let manager = SidecarManager::new(unique_dir.clone(), engine_dir, None);
             let client = EngineClient::new().expect("loopback EngineClient should initialize");
 
             let (port, token) = manager
@@ -395,5 +604,76 @@ mod tests {
 
             let _ = std::fs::remove_dir_all(&unique_dir);
         });
+    }
+
+    #[test]
+    fn resolves_bundled_onedir_sidecar_before_workspace_venv() {
+        let base = std::env::temp_dir().join(format!(
+            "kakapo-vg-resolve-sidecar-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let res_dir = base.join("resources");
+        let onedir = res_dir.join("sidecar").join("kakapo-vg-engine");
+        let fake_engine = base.join("engine");
+        let fake_venv = if cfg!(windows) {
+            fake_engine.join(".venv").join("Scripts")
+        } else {
+            fake_engine.join(".venv").join("bin")
+        };
+
+        std::fs::create_dir_all(&onedir).expect("create onedir");
+        std::fs::create_dir_all(&fake_venv).expect("create venv");
+
+        let bundled_exe = onedir.join(bundled_executable_name("kakapo-vg-engine"));
+        std::fs::write(&bundled_exe, b"stub").expect("write bundled exe");
+        let venv_exe = fake_venv.join(if cfg!(windows) { "python.exe" } else { "python" });
+        std::fs::write(&venv_exe, b"stub").expect("write venv exe");
+
+        let (cmd, args, is_bundled) =
+            resolve_sidecar_command_from(Some(&res_dir), None, &fake_engine);
+        assert!(is_bundled);
+        assert_eq!(cmd, bundled_exe);
+        assert!(args.is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolves_bundled_lgpl_tools_from_resource_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "kakapo-vg-resolve-tools-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let bin_dir = base.join("bin");
+        std::fs::create_dir_all(&bin_dir).expect("create bin dir");
+
+        let ffmpeg = bin_dir.join(bundled_executable_name("ffmpeg"));
+        let fpcalc = bin_dir.join(bundled_executable_name("fpcalc"));
+        std::fs::write(&ffmpeg, b"stub").expect("write ffmpeg");
+        std::fs::write(&fpcalc, b"stub").expect("write fpcalc");
+
+        let found_ffmpeg = resolve_tool_binary_from(
+            "ffmpeg",
+            "KAKAPO_VG_NONEXISTENT_TEST_FFMPEG_OVERRIDE",
+            Some(&base),
+            None,
+        );
+        let found_fpcalc = resolve_tool_binary_from(
+            "fpcalc",
+            "KAKAPO_VG_NONEXISTENT_TEST_FPCALC_OVERRIDE",
+            Some(&base),
+            None,
+        );
+        assert_eq!(found_ffmpeg.as_deref(), Some(ffmpeg.as_path()));
+        assert_eq!(found_fpcalc.as_deref(), Some(fpcalc.as_path()));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_job_object_initializes_cleanly() {
+        let guard = windows_job::WindowsJobGuard::create();
+        assert!(guard.is_some());
     }
 }

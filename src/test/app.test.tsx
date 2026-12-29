@@ -478,7 +478,7 @@ function createTestBridge(overrides?: Partial<KakapoVgBridge>): KakapoVgBridge {
       host: "127.0.0.1",
       port: 54321,
       pid: 4242,
-      version: "0.1.0",
+      version: "1.0.0",
       schema_revision: "0002_collection_audio_assets",
       recovered_jobs: 0,
       restart_count: 0,
@@ -489,14 +489,14 @@ function createTestBridge(overrides?: Partial<KakapoVgBridge>): KakapoVgBridge {
       host: "127.0.0.1",
       port: 54322,
       pid: 4243,
-      version: "0.1.0",
+      version: "1.0.0",
       schema_revision: "0002_collection_audio_assets",
       recovered_jobs: 0,
       restart_count: 1,
       last_error: null,
     }),
     getDiagnostics: vi.fn().mockResolvedValue({
-      engine_version: "0.1.0",
+      engine_version: "1.0.0",
       schema_revision: "0002_collection_audio_assets",
       pid: 4242,
       data_dir: "/tmp/kakapo-vg",
@@ -518,9 +518,34 @@ function createTestBridge(overrides?: Partial<KakapoVgBridge>): KakapoVgBridge {
         recommended_profile: "balanced",
         onnxruntime_installed: false,
         available_execution_providers: ["CPUExecutionProvider"],
-        ffmpeg: { available: true, path: "/opt/homebrew/bin/ffmpeg", version: "9.0.1", gpl_enabled: true },
-        ffprobe: { available: true, path: "/opt/homebrew/bin/ffprobe", version: "9.0.1", gpl_enabled: true },
-        fpcalc: { available: true, path: "/opt/homebrew/bin/fpcalc", version: "fpcalc version 1.6.2", gpl_enabled: null },
+        bundled_mode: true,
+        ffmpeg: {
+          available: true,
+          path: "/Applications/Kakapo VG.app/Contents/Resources/bin/ffmpeg",
+          version: "ffmpeg version 7.1.1",
+          gpl_enabled: false,
+          nonfree_enabled: false,
+          lgpl_compliant: true,
+          source: "bundled",
+        },
+        ffprobe: {
+          available: true,
+          path: "/Applications/Kakapo VG.app/Contents/Resources/bin/ffprobe",
+          version: "ffprobe version 7.1.1",
+          gpl_enabled: false,
+          nonfree_enabled: false,
+          lgpl_compliant: true,
+          source: "bundled",
+        },
+        fpcalc: {
+          available: true,
+          path: "/Applications/Kakapo VG.app/Contents/Resources/bin/fpcalc",
+          version: "fpcalc version 1.6.2",
+          gpl_enabled: null,
+          nonfree_enabled: null,
+          lgpl_compliant: true,
+          source: "bundled",
+        },
       },
     }),
     getDashboardStats: vi.fn().mockResolvedValue({
@@ -1027,6 +1052,14 @@ function createTestBridge(overrides?: Partial<KakapoVgBridge>): KakapoVgBridge {
       revealed: true,
       frame_id: frameId,
     })),
+    getReleaseNotices: vi.fn().mockResolvedValue({
+      app_version: "1.0.0",
+      license: "Apache-2.0",
+      notices_text:
+        "KAKAPO VG v1.0.0 — THIRD-PARTY SOFTWARE NOTICES\nFFmpeg & Chromaprint (LGPLv2.1+ subprocesses)\nSigLIP Base (Apache-2.0), OpenCLIP ViT-B/32 (MIT)",
+      notices_source: "bundled",
+      sbom_available: true,
+    }),
     ...overrides,
   };
 }
@@ -1293,7 +1326,7 @@ describe("Kakapo VG Studio Monochrome desktop interface (M1–M2)", () => {
     await user.click(screen.getByRole("tab", { name: /Engine & Backup/i }));
     await waitFor(() => {
       expect(screen.getByText("0002_collection_audio_assets")).toBeInTheDocument();
-      expect(screen.getByText("Chromaprint (fpcalc)")).toBeInTheDocument();
+      expect(screen.getByText(/Chromaprint \(fpcalc/i)).toBeInTheDocument();
     });
   });
 
@@ -1860,6 +1893,32 @@ describe("Kakapo VG Studio Monochrome desktop interface (M1–M2)", () => {
     await user.click(screen.getByRole("button", { name: /Open Google Lens/i }));
     await waitFor(() => {
       expect(bridge.openExternalUrl).toHaveBeenCalledWith("https://lens.google.com/");
+    });
+  });
+
+  it("displays LGPL binary diagnostics and embedded Third-Party Notices in Settings → Engine & Backup (M10)", async () => {
+    const bridge = createTestBridge();
+    setBridgeForTesting(bridge);
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const user = userEvent.setup();
+
+    render(<App queryClient={qc} />);
+
+    await user.click(screen.getByRole("button", { name: /Settings/i }));
+    await user.click(screen.getByRole("tab", { name: /Engine & Backup/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/v1\.0\.0 \(Bundled\)/i)).toBeInTheDocument();
+      expect(screen.getByText(/Ready · LGPLv2\.1\+ verified · Bundled/i)).toBeInTheDocument();
+      expect(screen.getByText(/About & Third-Party Notices/i)).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("button", { name: /View Third-Party Notices/i }));
+    await waitFor(() => {
+      expect(
+        screen.getByText(/KAKAPO VG v1\.0\.0 — THIRD-PARTY SOFTWARE NOTICES/i),
+      ).toBeInTheDocument();
+      expect(screen.getByText(/CycloneDX SBOM bundled/i)).toBeInTheDocument();
     });
   });
 });

@@ -192,6 +192,9 @@ export const BinaryProbeSchema = z.object({
   path: z.string().nullable().optional(),
   version: z.string().nullable().optional(),
   gpl_enabled: z.boolean().nullable().optional(),
+  nonfree_enabled: z.boolean().nullable().optional(),
+  lgpl_compliant: z.boolean().nullable().optional(),
+  source: z.string().nullable().optional(),
 });
 
 export const DiagnosticsSchema = z.object({
@@ -217,12 +220,22 @@ export const DiagnosticsSchema = z.object({
     recommended_profile: z.string(),
     onnxruntime_installed: z.boolean(),
     available_execution_providers: z.array(z.string()),
+    bundled_mode: z.boolean().optional().default(false),
     ffmpeg: BinaryProbeSchema,
     ffprobe: BinaryProbeSchema,
     fpcalc: BinaryProbeSchema,
   }),
 });
 export type DiagnosticsData = z.infer<typeof DiagnosticsSchema>;
+
+export const ReleaseNoticesSchema = z.object({
+  app_version: z.string(),
+  license: z.string(),
+  notices_text: z.string(),
+  notices_source: z.string(),
+  sbom_available: z.boolean().default(false),
+});
+export type ReleaseNotices = z.infer<typeof ReleaseNoticesSchema>;
 
 export const SidecarStatusSchema = z.object({
   running: z.boolean(),

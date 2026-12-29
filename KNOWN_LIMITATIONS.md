@@ -1,6 +1,6 @@
 # Kakapo VG — Known Limitations
 
-This document transparently lists both **structural product limitations** (inherent to any local copyright investigation tool) and **current milestone limitations** (capabilities not yet implemented or bounded as of M9).
+This document transparently lists both **structural product limitations** (inherent to any local copyright investigation tool) and **release boundaries** as of **v1.0.0 (M10)**.
 
 ---
 
@@ -12,7 +12,7 @@ This document transparently lists both **structural product limitations** (inher
 
 ---
 
-## 2. Current Milestone Limitations (M9 — Online Discovery)
+## 2. Release Scope & Technical Boundaries (`v1.0.0` / M10)
 
 1. **Deterministic Risk Policy & Self-Reported Licensing Attestation:**
    - M8 uses fixed, transparent, conservative risk thresholds (`risk-policy-v1`); user-customizable threshold sliders in Settings are intentionally not exposed to avoid misconfigured classifications.
@@ -39,7 +39,8 @@ This document transparently lists both **structural product limitations** (inher
    - AcoustID public API v2 is free strictly for non-commercial use (commercial use requires a license from AcoustID OÜ), enforces a `3 req/s` limit, and transmits only a compact Chromaprint fingerprint + duration (never raw audio).
    - Manual reverse-image search helpers reveal local keyframe files and open verified search engines in the user's browser without ever uploading frames automatically.
    - External source candidates are documented separately in M8/M9 reports (`scan_scope = local_and_online`) and never automatically alter the deterministic local similarity risk category or prove legal ownership/licensing.
-7. **Cross-Platform Installers & LGPL Binary Bundling (M10):**
-   - Local development relies on system-installed `ffmpeg`/`ffprobe`/`fpcalc` (Homebrew FFmpeg on this host uses `--enable-gpl`, which is unsuitable for commercial redistribution and will be replaced by an LGPLv2.1+ build at M10).
-   - GitHub Actions CI validates Frontend (Ubuntu) and Python + Rust/Tauri (`windows-latest` + `macos-latest`), though free-tier `macos-latest` runners may occasionally queue/cancel under external GitHub capacity pressure.
-   - PyInstaller sidecar freezing, macOS Notarization, and Windows Authenticode signing are scheduled for M10.
+7. **Cross-Platform Installers, Architectures & Code-Signing (M10 / `v1.0.0`):**
+   - Official M10 installers target **macOS Apple Silicon (`arm64` `.dmg`)** and **Windows (`x64` `.msi` / NSIS `.exe`)**. Intel macOS (`x86_64`) and Linux desktop installers are out of scope for `v1.0.0`.
+   - Production macOS notarization and Windows Authenticode signing activate automatically in `.github/workflows/release.yml` when repository signing secrets are configured (see [PACKAGING.md](PACKAGING.md)); builds produced without signing secrets are ad-hoc / unsigned and will trigger standard OS Gatekeeper / SmartScreen prompts until signed with production certificates.
+   - Local development checkouts continue to use system-installed `ffmpeg`/`ffprobe`/`fpcalc` (e.g., Homebrew GPL FFmpeg is surfaced transparently in Diagnostics as `Dev GPL build` and is strictly blocked from release packaging by `scripts/verify_lgpl_binaries.py`).
+   - Built-in automatic self-updating (`tauri-plugin-updater`) is not enabled in `v1.0.0` to maintain zero background network calls on startup.

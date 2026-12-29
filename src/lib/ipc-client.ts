@@ -35,6 +35,7 @@ import {
   ModelVersionSchema,
   OpenExternalUrlResultSchema,
   PersistedMatchSchema,
+  ReleaseNoticesSchema,
   ReportListSchema,
   ReportRecordSchema,
   RetryJobResultSchema,
@@ -87,6 +88,7 @@ import {
   type OpenExternalUrlResult,
   type PersistedMatch,
   type ProcessingProfile,
+  type ReleaseNotices,
   type ReportList,
   type ReportRecord,
   type RetryJobResult,
@@ -404,6 +406,7 @@ export interface KakapoVgBridge {
   lookupAcoustIdDiscovery(input: AcoustIdLookupInput): Promise<AcoustIdLookupResult>;
   openExternalUrl(url: string): Promise<OpenExternalUrlResult>;
   revealFrameInFolder(frameId: string): Promise<RevealFrameResult>;
+  getReleaseNotices(): Promise<ReleaseNotices>;
 }
 
 function hasTauriRuntime(): boolean {
@@ -824,6 +827,24 @@ const defaultTauriBridge: KakapoVgBridge = {
     try {
       const raw = await invoke<unknown>("reveal_frame_in_folder", { frameId });
       return RevealFrameResultSchema.parse(raw);
+    } catch (err) {
+      throw normalizeError(err);
+    }
+  },
+  async getReleaseNotices(): Promise<ReleaseNotices> {
+    if (!hasTauriRuntime()) {
+      return {
+        app_version: "1.0.0",
+        license: "Apache-2.0",
+        notices_text:
+          "Kakapo VG v1.0.0 — Apache License 2.0.\nBundled third-party notices and LGPLv2.1+ source links are available inside the desktop application package.",
+        notices_source: "browser_preview",
+        sbom_available: false,
+      };
+    }
+    try {
+      const raw = await invoke<unknown>("get_release_notices");
+      return ReleaseNoticesSchema.parse(raw);
     } catch (err) {
       throw normalizeError(err);
     }

@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import json
 import mimetypes
-import shutil
 import subprocess
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
+
+from kakapo_vg_engine.config import resolve_tool_binary
 
 # Formats accepted as decodable video containers (never rely on file extension alone).
 _IMAGE_ONLY_CODECS: frozenset[str] = frozenset({"png", "mjpeg", "bmp", "gif", "webp", "tiff"})
@@ -83,11 +84,11 @@ def _parse_int(raw: Any) -> int | None:
 
 
 def _resolve_ffprobe_binary(ffprobe_bin: str | None = None) -> str:
-    resolved = ffprobe_bin or shutil.which("ffprobe")
+    resolved, _ = resolve_tool_binary("ffprobe", ffprobe_bin)
     if not resolved:
         raise MediaValidationError(
             "FFPROBE_NOT_FOUND",
-            "FFprobe executable was not found. Install FFmpeg/FFprobe to import videos.",
+            "FFprobe executable was not found. Install FFprobe/FFmpeg to import videos.",
         )
     return resolved
 

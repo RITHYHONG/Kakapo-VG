@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -14,6 +15,28 @@ from alembic import command
 
 _ENGINE_ROOT = Path(__file__).resolve().parents[2]
 _ALEMBIC_DIR = _ENGINE_ROOT / "alembic"
+
+
+def resolve_alembic_dir() -> Path:
+    """Resolve the Alembic migrations directory in both dev and PyInstaller frozen bundles."""
+    candidates: list[Path] = []
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            candidates.append(Path(str(meipass)) / "alembic")
+        exe_parent = Path(sys.executable).resolve().parent
+        candidates.append(exe_parent / "alembic")
+        candidates.append(exe_parent / "_internal" / "alembic")
+    candidates.append(_ALEMBIC_DIR)
+
+    for candidate in candidates:
+        if (candidate / "env.py").is_file():
+            return candidate
+    raise FileNotFoundError(
+        "Unable to locate Alembic migration directory (checked: "
+        + ", ".join(str(c) for c in candidates)
+        + ")."
+    )
 
 
 def _set_sqlite_pragmas(dbapi_connection: object, _connection_record: object) -> None:
@@ -43,8 +66,9 @@ def build_session_factory(engine: Engine) -> sessionmaker[Session]:
 def run_migrations(db_path: Path) -> str:
     """Apply Alembic migrations up to head and return the current revision ID."""
     db_path.parent.mkdir(parents=True, exist_ok=True)
+    alembic_dir = resolve_alembic_dir()
     alembic_cfg = AlembicConfig()
-    alembic_cfg.set_main_option("script_location", str(_ALEMBIC_DIR))
+    alembic_cfg.set_main_option("script_location", str(alembic_dir))
     alembic_cfg.set_main_option("sqlalchemy.url", f"sqlite:///{db_path.as_posix()}")
 
     command.upgrade(alembic_cfg, "head")

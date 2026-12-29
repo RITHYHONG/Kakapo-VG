@@ -5,7 +5,7 @@ Bootstrap protocol:
    {"auth_token": "<64-char-hex>", "data_dir": "/abs/path", "parent_pid": 1234, "port": 0}
 2. Sidecar binds strictly to 127.0.0.1:<port>, runs Alembic migrations & crash recovery,
    and emits one JSON handshake line to stdout:
-   {"event": "ready", "host": "127.0.0.1", "port": 54321, "pid": 5678, "version": "0.1.0"}
+   {"event": "ready", "host": "127.0.0.1", "port": 54321, "pid": 5678, "version": "1.0.0"}
 3. Sidecar serves authenticated requests until POST /v1/system/shutdown, SIGTERM, or parent exit.
 """
 
@@ -26,7 +26,7 @@ import uvicorn
 
 from kakapo_vg_engine import __version__
 from kakapo_vg_engine.api.app import create_engine_app
-from kakapo_vg_engine.config import EngineConfig
+from kakapo_vg_engine.config import EngineConfig, resolve_tool_binary
 
 
 def _read_bootstrap_payload() -> dict[str, Any]:
@@ -82,14 +82,19 @@ def main() -> int:
     sock.listen(128)
     bound_port = int(sock.getsockname()[1])
 
+    ffmpeg_resolved, _ = resolve_tool_binary("ffmpeg", payload.get("ffmpeg_bin"))
+    ffprobe_resolved, _ = resolve_tool_binary("ffprobe", payload.get("ffprobe_bin"))
+    fpcalc_resolved, _ = resolve_tool_binary("fpcalc", payload.get("fpcalc_bin"))
+
     config = EngineConfig(
         data_dir=Path(str(data_dir_raw)).expanduser().resolve(),
         auth_token=auth_token,
         host="127.0.0.1",
         port=bound_port,
         parent_pid=parent_pid,
-        ffmpeg_bin=payload.get("ffmpeg_bin"),
-        ffprobe_bin=payload.get("ffprobe_bin"),
+        ffmpeg_bin=ffmpeg_resolved,
+        ffprobe_bin=ffprobe_resolved,
+        fpcalc_bin=fpcalc_resolved,
     )
 
     server_holder: dict[str, uvicorn.Server] = {}

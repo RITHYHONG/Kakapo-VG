@@ -1,0 +1,31 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "active": true,
+    "resources": {
+      "resources/sidecar/kakapo-vg-engine/": "sidecar/kakapo-vg-engine/",
+      "resources/bin/": "bin/",
+      "resources/licenses/": "licenses/"
+    },
+    "licenseFile": "../LICENSE",
+    "copyright": "Copyright (c) 2026 Kakapo VG Contributors",
+    "category": "Utility",
+    "shortDescription": "Local-first video copyright & similarity investigator",
+    "longDescription": "Kakapo VG is a local-first, offline-first desktop application for inspecting local video and audio files for exact duplicates, visually similar scenes, and matching audio against a local reference library.",
+    "macOS": {
+      "hardenedRuntime": true,
+      "entitlements": "entitlements.plist",
+      "minimumSystemVersion": "12.0"
+    },
+    "windows": {
+      "digestAlgorithm": "sha256",
+      "wix": {
+        "language": "en-US"
+      },
+      "nsis": {
+        "installMode": "currentUser",
+        "displayLanguageSelector": false
+      }
+    }
+  }
+}

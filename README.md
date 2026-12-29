@@ -15,7 +15,8 @@
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache 2.0" />
   </a>
-  <img src="https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows-111114.svg" alt="Platforms: macOS | Windows" />
+  <img src="https://img.shields.io/badge/Release-v1.0.0-111114.svg" alt="Release: v1.0.0" />
+  <img src="https://img.shields.io/badge/Platforms-macOS%20arm64%20%7C%20Windows%20x64-111114.svg" alt="Platforms: macOS arm64 | Windows x64" />
   <img src="https://img.shields.io/badge/Privacy-100%25%20Local%20%26%20Offline-166534.svg" alt="100% Local and Offline" />
 </p>
 
@@ -68,12 +69,20 @@ npm install
 # 3. Set up the Python 3.12 engine environment
 cd engine && uv sync --python 3.12 --extra dev && cd ..
 
-# 4. Run the full 3-stack verification suite (Python, Frontend, Rust)
-./scripts/verify_m1.sh
+# 4. Run the full 3-stack verification suite (Python, Frontend, Rust, SBOM)
+./scripts/verify_all.sh
 
 # 5. Launch the native desktop application
 npm run tauri dev
 ```
+
+---
+
+## Packaging & Releases (`v1.0.0`)
+
+- **macOS Apple Silicon (`arm64`):** `.dmg` / `.app` bundling the frozen PyInstaller `--onedir` Python 3.12 sidecar, source-compiled strictly **LGPLv2.1+** FFmpeg/FFprobe (`VideoToolbox`/`AudioToolbox`), Chromaprint `fpcalc 1.6.2`, CycloneDX 1.5 SBOM, and `THIRD_PARTY_NOTICES.txt`.
+- **Windows (`x64`):** `.msi` & NSIS `.exe` installers bundling the frozen sidecar, BtbN strictly **LGPLv2.1+** shared FFmpeg/FFprobe, Chromaprint `fpcalc 1.6.2`, Win32 Job Object orphan-process protection, CycloneDX 1.5 SBOM, and `THIRD_PARTY_NOTICES.txt`.
+- See [PACKAGING.md](PACKAGING.md) for local packaging, LGPL compliance verification, and signing secrets, and [RELEASE.md](RELEASE.md) for the release & clean-machine QA checklist.
 
 ---
 
@@ -93,6 +102,8 @@ npm run tauri dev
 | [TEST_REPORT.md](TEST_REPORT.md) | Recorded verification results per milestone |
 | [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md) | Transparent list of structural and current-milestone limitations |
 | [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) | Open-source, model weight, and binary redistribution compliance matrix |
+| [PACKAGING.md](PACKAGING.md) | PyInstaller `--onedir` sidecar, LGPLv2.1+ FFmpeg/Chromaprint bundling, signing & notarization guide |
+| [RELEASE.md](RELEASE.md) | Repeatable GitHub Actions release process, checksums, and clean-machine QA checklist |
 
 ---
 

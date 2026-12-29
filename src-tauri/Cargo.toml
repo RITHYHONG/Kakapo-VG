@@ -1,6 +1,6 @@
 [package]
 name = "kakapo-vg"
-version = "0.1.0"
+version = "1.0.0"
 description = "Kakapo VG — Local-First Video Copyright & Similarity Detection Desktop Application"
 authors = ["Kakapo VG Contributors"]
 license = "Apache-2.0"
@@ -33,3 +33,10 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }

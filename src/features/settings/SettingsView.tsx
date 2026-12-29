@@ -1,7 +1,17 @@
 import { useEffect, useState } from "react";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, Copy, DatabaseBackup, KeyRound, RefreshCw, Save, ShieldAlert, Trash2 } from "lucide-react";
+import {
+  Check,
+  Copy,
+  DatabaseBackup,
+  FileText,
+  KeyRound,
+  RefreshCw,
+  Save,
+  ShieldAlert,
+  Trash2,
+} from "lucide-react";
 import { Controller, useForm } from "react-hook-form";
 import { EXTRACTION_MODE_OPTIONS } from "@/components/media/FrameFilmstrip";
 import {
@@ -14,6 +24,8 @@ import { StatusDot } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input, SelectField } from "@/components/ui/input";
 import {
+  Dialog,
+  DialogContent,
   Switch,
   Tabs,
   TabsContent,
@@ -62,6 +74,13 @@ export function SettingsView() {
     ok: boolean;
   } | null>(null);
   const [copiedBackup, setCopiedBackup] = useState(false);
+  const [noticesOpen, setNoticesOpen] = useState(false);
+
+  const noticesQuery = useQuery({
+    queryKey: ["release-notices"],
+    queryFn: () => getBridge().getReleaseNotices(),
+    retry: false,
+  });
 
   const settingsQuery = useQuery({
     queryKey: ["settings"],
@@ -947,14 +966,18 @@ export function SettingsView() {
                   value={`${diag.hardware.available_ram_mb} / ${diag.hardware.total_ram_mb} MB`}
                 />
                 <InfoRow
-                  label="Media Inspector"
-                  value={diag.hardware.ffprobe.available ? "Ready" : "Unavailable"}
+                  label="Engine Version"
+                  value={`v${diag.engine_version}${diag.hardware.bundled_mode ? " (Bundled)" : " (Dev)"}`}
+                />
+                <InfoRow
+                  label="Media Toolchain (FFmpeg / FFprobe)"
+                  value={formatMediaToolchainSummary(diag.hardware.ffmpeg, diag.hardware.ffprobe)}
                 />
                 <InfoRow
                   label="Audio Fingerprinter"
                   value={
                     diag.hardware.fpcalc.available
-                      ? "Chromaprint (fpcalc)"
+                      ? `Chromaprint (fpcalc${formatBinarySourceSuffix(diag.hardware.fpcalc.source)})`
                       : "PCM Chromagram fallback"
                   }
                 />
@@ -1039,10 +1062,93 @@ export function SettingsView() {
               </div>
             ) : null}
           </section>
+
+          <section className="space-y-3 border-t border-[var(--border-subtle)] pt-6">
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div>
+                <h2 className="text-sm font-semibold text-[var(--text-primary)]">
+                  About &amp; Third-Party Notices
+                </h2>
+                <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+                  Kakapo VG v{noticesQuery.data?.app_version ?? "1.0.0"} ·{" "}
+                  {noticesQuery.data?.license ?? "Apache-2.0"} · Local-first, offline-first video
+                  investigation.
+                </p>
+              </div>
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                onClick={() => setNoticesOpen(true)}
+              >
+                <FileText className="h-3.5 w-3.5" aria-hidden="true" />
+                View Third-Party Notices
+              </Button>
+            </div>
+            <p className="text-xs leading-relaxed text-[var(--text-muted)]">
+              FFmpeg, FFprobe, and Chromaprint (<span className="font-mono-data">fpcalc</span>) are
+              invoked strictly as isolated LGPLv2.1+ external CLI processes. Override any bundled
+              tool via{" "}
+              <span className="font-mono-data text-[var(--text-secondary)]">
+                KAKAPO_VG_FFMPEG_BIN
+              </span>
+              ,{" "}
+              <span className="font-mono-data text-[var(--text-secondary)]">
+                KAKAPO_VG_FFPROBE_BIN
+              </span>
+              , or{" "}
+              <span className="font-mono-data text-[var(--text-secondary)]">
+                KAKAPO_VG_FPCALC_BIN
+              </span>
+              .
+            </p>
+          </section>
         </TabsContent>
       </Tabs>
+
+      <Dialog open={noticesOpen} onOpenChange={setNoticesOpen}>
+        <DialogContent
+          className="max-w-2xl"
+          title={`Kakapo VG v${noticesQuery.data?.app_version ?? "1.0.0"} — Third-Party Notices`}
+          description={`License: ${noticesQuery.data?.license ?? "Apache-2.0"}${
+            noticesQuery.data?.sbom_available ? " · CycloneDX SBOM bundled" : ""
+          }`}
+        >
+          <div className="max-h-[60vh] overflow-y-auto rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5">
+            <pre className="font-mono-data whitespace-pre-wrap break-words text-[11px] leading-relaxed text-[var(--text-primary)]">
+              {noticesQuery.data?.notices_text ??
+                "Loading third-party software notices and LGPLv2.1+ source links…"}
+            </pre>
+          </div>
+        </DialogContent>
+      </Dialog>
     </div>
   );
+}
+
+function formatBinarySourceSuffix(source?: string | null): string {
+  if (!source) return "";
+  if (source === "bundled") return " · Bundled";
+  if (source === "user_override") return " · User override";
+  if (source === "system_path") return " · System PATH";
+  return "";
+}
+
+function formatMediaToolchainSummary(
+  ffmpeg: { available: boolean; gpl_enabled?: boolean | null; lgpl_compliant?: boolean | null; source?: string | null },
+  ffprobe: { available: boolean; gpl_enabled?: boolean | null; lgpl_compliant?: boolean | null; source?: string | null },
+): string {
+  if (!ffmpeg.available || !ffprobe.available) {
+    return "Unavailable";
+  }
+  const sourceSuffix = formatBinarySourceSuffix(ffmpeg.source ?? ffprobe.source);
+  if (ffmpeg.lgpl_compliant && ffprobe.lgpl_compliant) {
+    return `Ready · LGPLv2.1+ verified${sourceSuffix}`;
+  }
+  if (ffmpeg.gpl_enabled || ffprobe.gpl_enabled) {
+    return `Ready · Dev GPL build${sourceSuffix}`;
+  }
+  return `Ready${sourceSuffix}`;
 }
 
 function SaveBar({
