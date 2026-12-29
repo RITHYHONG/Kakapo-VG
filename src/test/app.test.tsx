@@ -44,6 +44,7 @@ function createTestBridge(overrides?: Partial<KakapoVgBridge>): KakapoVgBridge {
     audio_asset_id: "aud-vid-001",
     audio_fingerprint_count: 142,
     audio_algorithm: "chromaprint_fpcalc_v2",
+    matched_segment_count: 1,
     collections: [{ id: "col-001", name: "Studio Masters" }],
     metadata: {
       duration_seconds: 94.5,
@@ -746,6 +747,94 @@ function createTestBridge(overrides?: Partial<KakapoVgBridge>): KakapoVgBridge {
       current_step_message: "Generated local audio fingerprint (chromaprint_fpcalc_v2).",
     }),
     searchVideoAudio: vi.fn().mockResolvedValue(sampleAudioSearch),
+    startSegmentMatching: vi.fn().mockResolvedValue({
+      ...sampleJob,
+      id: "job-match-001",
+      job_type: "analyze_video",
+      status: "COMPLETED" as const,
+      current_step_message: "Matched 1 reference (1 aligned segment).",
+    }),
+    listVideoMatches: vi.fn().mockResolvedValue({
+      query_video_id: "vid-001",
+      latest_scan_job_id: "job-match-001",
+      latest_scan_at: "2026-12-29T07:00:00Z",
+      total_matches: 1,
+      total_segments: 1,
+      matches: [
+        {
+          id: "match-001",
+          scan_job_id: "job-match-001",
+          query_video_id: "vid-001",
+          reference_video_id: "vid-002",
+          reference_video_name: "Edited Draft Cut",
+          reference_audio_id: "aud-vid-002",
+          reference_audio_name: null,
+          risk_category: "HIGH" as const,
+          visual_similarity_score: 0.912,
+          audio_similarity_score: 0.946,
+          matched_duration_sec: 14.0,
+          coverage_ratio: 0.58,
+          summary:
+            "Detected 1 aligned multimodal segment (14.0s) against 'Edited Draft Cut'. Preliminary local evidence only — manual review required.",
+          review_notes: null,
+          created_at: "2026-12-29T07:00:00Z",
+          segments: [
+            {
+              id: "seg-001",
+              modality: "multimodal",
+              query_start_sec: 2.0,
+              query_end_sec: 16.0,
+              ref_start_sec: 10.0,
+              ref_end_sec: 24.0,
+              matched_duration_sec: 14.0,
+              supporting_frame_count: 6,
+              confidence_score: 0.95,
+              transformation_indicators: ["mirrored", "border_trimmed", "audio_match"],
+              evidence: [
+                {
+                  id: "ev-001",
+                  evidence_category: "temporal_sequence",
+                  detection_method: "ransac_monotonic_alignment",
+                  query_frame_id: "frame-001",
+                  query_timestamp_sec: 2.0,
+                  reference_frame_id: "frame-002",
+                  reference_timestamp_sec: 10.0,
+                  metric_name: "aligned_duration_sec",
+                  metric_value: 14.0,
+                  algorithm_version: "temporal-ransac-v1",
+                  explanation: "6 keyframes aligned monotonically over 14.0s (mean timing residual 0.12s).",
+                  limitations_note: "Preliminary local similarity evidence only.",
+                  created_at: "2026-12-29T07:00:00Z",
+                },
+                {
+                  id: "ev-002",
+                  evidence_category: "audio_fingerprint",
+                  detection_method: "audio_subfingerprint_alignment",
+                  query_frame_id: null,
+                  query_timestamp_sec: null,
+                  reference_frame_id: null,
+                  reference_timestamp_sec: null,
+                  metric_name: "mean_bit_similarity",
+                  metric_value: 0.946,
+                  algorithm_version: "chromaprint_fpcalc_v2",
+                  explanation: "Audio fingerprint aligned 14.0s (112 sub-fingerprints, 94.6% bit similarity).",
+                  limitations_note: "Audio fingerprint alignment detects acoustic overlap locally.",
+                  created_at: "2026-12-29T07:00:00Z",
+                },
+              ],
+              created_at: "2026-12-29T07:00:00Z",
+            },
+          ],
+        },
+      ],
+      limitations: [
+        "Local offline matching only — Kakapo VG is not YouTube Content ID, Meta Rights Manager, or legal clearance.",
+      ],
+    }),
+    clearVideoMatches: vi.fn().mockResolvedValue({
+      query_video_id: "vid-001",
+      deleted_match_count: 1,
+    }),
     ...overrides,
   };
 }
@@ -850,7 +939,7 @@ describe("Kakapo VG Studio Monochrome desktop interface (M1–M2)", () => {
     expect(screen.getByText("Scene Timeline")).toBeInTheDocument();
     expect(screen.getByText("Extracted Keyframes")).toBeInTheDocument();
     expect(screen.getByText("00:47.5")).toBeInTheDocument();
-    expect(screen.getByText(/not YouTube Content ID/i)).toBeInTheDocument();
+    expect(screen.getAllByText(/not YouTube Content ID/i).length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText(/Unique file — checksum check only/i)).toBeInTheDocument();
     expect(screen.queryByText(/Scheduled M4/i)).not.toBeInTheDocument();
 
@@ -1229,6 +1318,60 @@ describe("Kakapo VG Studio Monochrome desktop interface (M1–M2)", () => {
       expect(screen.getByText("Licensed Synth Theme")).toBeInTheDocument();
       expect(screen.getAllByText("Exact recording match").length).toBeGreaterThanOrEqual(1);
       expect(screen.getByText(/94\.6% sim \(BER 0\.054\)/)).toBeInTheDocument();
+    });
+  });
+
+  it("runs temporal segment matching, inspects persisted multimodal evidence, toggles transforms, and clears matches (M7)", async () => {
+    const bridge = createTestBridge();
+    setBridgeForTesting(bridge);
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const user = userEvent.setup();
+
+    render(<App queryClient={qc} />);
+
+    // Open Analysis Results -> verify Temporal Matches & Evidence panel + persisted multimodal match
+    await user.click(screen.getByRole("button", { name: /Analysis Results/i }));
+    await waitFor(() => {
+      expect(screen.getByText("Temporal Matches & Evidence")).toBeInTheDocument();
+      expect(screen.getByText("1 aligned segment · 1 reference")).toBeInTheDocument();
+      expect(screen.getByText("Preliminary: High")).toBeInTheDocument();
+      expect(screen.getByText("Mirrored")).toBeInTheDocument();
+      expect(screen.getByText("Border-Trimmed")).toBeInTheDocument();
+      expect(screen.getByText("Audio Match")).toBeInTheDocument();
+      expect(screen.getByText("1 segment")).toBeInTheDocument();
+    });
+
+    // Expand segment evidence rows and confirm explainable metrics render
+    await user.click(screen.getByRole("button", { name: /Evidence \(2\)/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/ransac_monotonic_alignment/)).toBeInTheDocument();
+      expect(
+        screen.getByText(/6 keyframes aligned monotonically over 14\.0s/),
+      ).toBeInTheDocument();
+      expect(screen.getByText(/audio_subfingerprint_alignment/)).toBeInTheDocument();
+    });
+
+    // Toggle Crop off and start Match Segments scan
+    const cropToggle = screen.getByRole("button", { name: /^Crop$/i });
+    await user.click(cropToggle);
+    expect(cropToggle).toHaveAttribute("aria-pressed", "false");
+
+    await user.click(screen.getByRole("button", { name: /Match Segments/i }));
+    await waitFor(() => {
+      expect(bridge.startSegmentMatching).toHaveBeenCalledWith({
+        video_id: "vid-001",
+        collection_id: undefined,
+        enable_mirror: true,
+        enable_crop: false,
+        enable_border_trim: true,
+        include_audio: true,
+      });
+    });
+
+    // Clear persisted matches
+    await user.click(screen.getByRole("button", { name: /^Clear$/i }));
+    await waitFor(() => {
+      expect(bridge.clearVideoMatches).toHaveBeenCalledWith("vid-001");
     });
   });
 });

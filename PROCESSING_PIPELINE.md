@@ -14,8 +14,8 @@ QUEUED
                     └─▶ DETECTING_SCENES        [M3 — Active]
                           └─▶ GENERATING_EMBEDDINGS   [M4 — Active]
                                 └─▶ ANALYZING_AUDIO         [M6 — Active]
-                                      └─▶ SEARCHING_REFERENCES    [M5 — Active]
-                                            └─▶ MATCHING_SEGMENTS       [M7]
+                                      └─▶ SEARCHING_REFERENCES    [M5/M7 — Active]
+                                            └─▶ MATCHING_SEGMENTS       [M7 — Active]
                                                   └─▶ GENERATING_REPORT       [M8]
                                                         └─▶ COMPLETED
 Any active state ──▶ CANCELLED (cooperative user cancel)
@@ -61,13 +61,13 @@ Any active state ──▶ FAILED    (persisted error_code, error_message, recov
    - **Multi-Reference & Collection-Scoped Search (`POST /v1/library/search`):** Executes sub-linear batch vector search (`top-K` per query frame), filters to optional `reference_collections` membership, verifies each candidate reference across separated exact, perceptual, HSV, and AI cosine metrics, and falls back transparently to perceptual frame hashing when no ONNX model or vector index is installed yet.
    - **Integrity, Backups & Recovery:** Supports on-demand SHA-256 + key-parity verification (`POST /v1/index/verify`), verified backups + manifests (`db/backups/indexes/`), startup corruption reconciliation, and one-click full index rebuilds (`POST /v1/index/rebuild`).
 
-### Stage 4 — Transformation Robustness Strategy (M7)
-To detect transformed reused footage without blowing up false positives:
-- **Mirroring:** Optional horizontal-flip query embedding pass (or dual-orientation query in Balanced/Performance profiles).
-- **Cropping / Aspect Ratio / Borders:** Automatic letterbox/pillarbox border trimming prior to embedding + optional multi-crop (center + 4-quadrant) query in Performance/High-Accuracy mode.
-- **Color Grading / Brightness / Contrast / Subtitles / Watermarks:** Handled natively by CLIP/SigLIP semantic invariance combined with temporal sequence verification.
-- **Speed Changes (0.75×–1.5×):** Handled during temporal alignment via diagonal slope tolerance / dynamic time warping (DTW).
-- No transformation will be claimed as supported until it passes ground-truth benchmark tests in `TEST_REPORT.md`.
+### Stage 4 — Transformation Robustness Strategy (M7 — Active)
+Profile-aware **query-time augmentation** keeps the local USearch reference index strictly at `1×` storage size (`engine/kakapo_vg_engine/matching/transforms.py`):
+- **Symmetric Matte Border Trimming (`detect_and_trim_borders`):** Detects opposing dark/bright matte letterbox or pillarbox bars (`std <= 5.0` with a sharp content-edge step `>= 8.0` and balanced opposing bar thickness) without falsely clipping natural skies or studio gradients, re-computing `pHash`/`dHash` and spatial patches on the active content rectangle.
+- **Mirroring (`hflip`):** Computes horizontally flipped perceptual hashes, flipped `64×36` spatial patches, and (when an active ONNX vision model is installed) an in-memory horizontally flipped query embedding pass via `OnnxVisualEmbedder.embed_in_memory_images(...)` (reusing the single resident session) queried against the existing `1×` USearch index.
+- **Cropping, Subtitles, Watermarks & Color Grading:** Evaluates `64×36` grayscale structural zero-mean normalized cross-correlation (`ZNCC`) across full-frame, subtitle-resilient middle band (`[10%..78%]` height), horizontal mirror, and bidirectional multi-scale `cv2.matchTemplate(..., TM_CCOEFF_NORMED)` (`0.70–0.86` scales in both query-in-ref and ref-in-query directions). `ZNCC` is naturally invariant to linear brightness/contrast shifts and rejects unrelated same-palette scenes and low-texture frames (`std < 6.0`). In `Performance` mode, an additional in-memory 75% center-crop ONNX query pass boosts cropped candidate recall.
+- **Speed Changes (`0.65×–1.55×`) & Frame Rate Changes:** Handled natively during Stage 6 temporal alignment via RANSAC slope estimation and least-squares speed refitting.
+- All 14 ground-truth transformation and negative-control benchmarks are verified in `TEST_REPORT.md`.
 
 ### Stage 5 — Independent Audio Fingerprinting (M6 — Active)
 - Extract ephemeral mono `11,025 Hz` 16-bit PCM WAV via FFmpeg (`-vn -sn -dn -ac 1 -ar 11025 -c:a pcm_s16le`) into the isolated job temp directory and delete it immediately after fingerprinting (`normalized_relative_path = NULL`).
@@ -79,14 +79,11 @@ To detect transformed reused footage without blowing up false positives:
   - Performs offset-delta histogram voting (`±1` step tolerance, up to 6 peaks per reference for repeated cues), followed by vectorized sliding-window Hamming BER verification (`np.bitwise_count`) with acoustic entropy guard (`>= 3` distinct non-zero hashes).
   - Separates matches transparently into `exact_recording_match` (`>= 88%` bit sim / `BER <= 0.12`), `probable_audio_reuse` (`78–88%`), and `partial_acoustic_overlap` (`72–78%`), surfacing aligned `query_start..end ↔ ref_start..end` timestamps with click-to-seek preview and non-legal disclosures.
 
-### Stage 6 — Temporal Sequence Alignment & Segment Grouping (M7)
-Single matching frames are **never** sufficient to classify reused footage.
-- Build a sparse `(query_time, ref_time, similarity)` match graph for each candidate reference video.
-- Detect consistent diagonal chains (`Δt_ref ≈ speed_factor × Δt_query`) via RANSAC / Hough offset voting + bounded Dynamic Time Warping (DTW) to tolerate speed changes and dropped frames.
-- Merge contiguous supporting matches within a configurable gap tolerance into `match_segments` recording:
-  - `query_start_sec`–`query_end_sec`
-  - `ref_start_sec`–`ref_end_sec`
-  - `matched_duration_sec`, `supporting_frame_count`, `confidence_score`, and `transformation_indicators`.
+### Stage 6 — Temporal Sequence Alignment & Multimodal Aggregation (M7 — Active)
+Single matching frames are **never** sufficient to classify reused footage (`engine/kakapo_vg_engine/matching/temporal.py` & `aggregator.py`).
+- **Sparse Multi-Signal Correspondence Graph:** Combines exact SHA-256 frame matches, ONNX CLIP/SigLIP cosine similarity (original + mirrored), perceptual `pHash`/`dHash` similarity (original + border-trimmed + mirrored), HSV color histograms, and `64×36` spatial `ZNCC` (full, middle-band, mirrored, and multi-scale cropped), bounded to top-K matches per query frame with a low-ZNCC rejection guard against coincidental hash collisions.
+- **Iterative RANSAC + Monotonic DP Alignment:** Evaluates constant-offset (`1.0×` prior) and pairwise-slope (`0.65×–1.55×`) diagonal hypotheses, extracts optimal strictly monotonic chains via dynamic programming with gap splitting, enforces `>= 2` supporting keyframes per visual segment, refits least-squares speed factor and alignment residual, and emits separated `transformation_indicators` (`exact_file`, `exact_frame`, `mirrored`, `cropped`, `border_trimmed`, `resized`, `color_modified`, `speed_change`).
+- **Multimodal Fusion & Persistence:** Runs as a cancellable background `Match Segments` job (`QUEUED → INITIALIZING → SEARCHING_REFERENCES → MATCHING_SEGMENTS → COMPLETED`), fuses overlapping visual temporal segments with M6 aligned audio segments into `visual`, `audio`, or `multimodal` `match_segments`, attaches per-signal `match_evidence` rows (`exact_file`, `exact_frame`, `perceptual_frame`, `ai_visual`, `temporal_sequence`, `audio_fingerprint`) with linked frame IDs and algorithm versions, and commits atomically into SQLite (`matches`, `match_segments`, `match_evidence`).
 
 ### Stage 7 — Explainable Risk & Evidence Aggregation (M8)
 Separate detection signals cleanly — never output an arbitrary ungrounded percentage:
@@ -107,5 +104,5 @@ Every report explicitly lists: searched reference count, online discovery status
 | Max Concurrent Jobs | 1 | 1 | 2 (if system RAM ≥ 16 GB; clamped to 1 on 8 GB) |
 | Frame Sampling | Fixed 5.0 s + scenes | Adaptive 2.5 s + scenes | Dense 1.0 s + scenes |
 | Embedding Batch Size | 4 | 8 | 16 |
-| Mirror / Multi-Crop Pass | Disabled | Mirror check only | Mirror + border trim + multi-crop |
+| Mirror / Border Trim / Crop Pass | Disabled (single-pass) | Border trim + mirror + ZNCC crop | Border trim + mirror + ZNCC crop + center-crop ONNX pass |
 | Execution Provider | CPU (predictable RAM) | CoreML / DirectML → CPU fallback | CoreML / DirectML → CPU fallback |

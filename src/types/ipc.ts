@@ -98,6 +98,7 @@ export const VideoRecordSchema = z.object({
   audio_asset_id: z.string().nullable().optional(),
   audio_fingerprint_count: z.number().int().default(0),
   audio_algorithm: z.string().nullable().optional(),
+  matched_segment_count: z.number().int().default(0),
   collections: z.array(CollectionRefSchema).default([]),
 });
 export type VideoRecord = z.infer<typeof VideoRecordSchema>;
@@ -646,6 +647,79 @@ export const AudioSearchSchema = z.object({
   limitations: z.array(z.string()).default([]),
 });
 export type AudioSearchResult = z.infer<typeof AudioSearchSchema>;
+
+export const RiskCategorySchema = z.enum(["LOW", "MEDIUM", "HIGH", "REVIEW_REQUIRED"]);
+export type RiskCategory = z.infer<typeof RiskCategorySchema>;
+
+export const MatchEvidenceSchema = z.object({
+  id: z.string(),
+  evidence_category: z.string(),
+  detection_method: z.string(),
+  query_frame_id: z.string().nullable().optional(),
+  query_timestamp_sec: z.number().nullable().optional(),
+  reference_frame_id: z.string().nullable().optional(),
+  reference_timestamp_sec: z.number().nullable().optional(),
+  metric_name: z.string(),
+  metric_value: z.number(),
+  algorithm_version: z.string(),
+  explanation: z.string(),
+  limitations_note: z.string(),
+  created_at: z.string(),
+});
+export type MatchEvidence = z.infer<typeof MatchEvidenceSchema>;
+
+export const MatchSegmentSchema = z.object({
+  id: z.string(),
+  modality: z.string(),
+  query_start_sec: z.number(),
+  query_end_sec: z.number(),
+  ref_start_sec: z.number(),
+  ref_end_sec: z.number(),
+  matched_duration_sec: z.number(),
+  supporting_frame_count: z.number().int(),
+  confidence_score: z.number(),
+  transformation_indicators: z.array(z.string()).default([]),
+  evidence: z.array(MatchEvidenceSchema).default([]),
+  created_at: z.string(),
+});
+export type MatchSegment = z.infer<typeof MatchSegmentSchema>;
+
+export const PersistedMatchSchema = z.object({
+  id: z.string(),
+  scan_job_id: z.string(),
+  query_video_id: z.string(),
+  reference_video_id: z.string().nullable().optional(),
+  reference_video_name: z.string().nullable().optional(),
+  reference_audio_id: z.string().nullable().optional(),
+  reference_audio_name: z.string().nullable().optional(),
+  risk_category: RiskCategorySchema,
+  visual_similarity_score: z.number().nullable().optional(),
+  audio_similarity_score: z.number().nullable().optional(),
+  matched_duration_sec: z.number(),
+  coverage_ratio: z.number(),
+  summary: z.string(),
+  review_notes: z.string().nullable().optional(),
+  created_at: z.string(),
+  segments: z.array(MatchSegmentSchema).default([]),
+});
+export type PersistedMatch = z.infer<typeof PersistedMatchSchema>;
+
+export const VideoMatchesDataSchema = z.object({
+  query_video_id: z.string(),
+  latest_scan_job_id: z.string().nullable().optional(),
+  latest_scan_at: z.string().nullable().optional(),
+  total_matches: z.number().int().default(0),
+  total_segments: z.number().int().default(0),
+  matches: z.array(PersistedMatchSchema).default([]),
+  limitations: z.array(z.string()).default([]),
+});
+export type VideoMatchesData = z.infer<typeof VideoMatchesDataSchema>;
+
+export const ClearMatchesDataSchema = z.object({
+  query_video_id: z.string(),
+  deleted_match_count: z.number().int().default(0),
+});
+export type ClearMatchesData = z.infer<typeof ClearMatchesDataSchema>;
 
 export function envelopeSchema<T extends z.ZodTypeAny>(dataSchema: T) {
   return z.object({

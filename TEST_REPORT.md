@@ -259,5 +259,70 @@ This document records **actual observed test executions only**.
 
 ## M6 Acceptance Gate Summary
 
-- **Status:** **VERIFIED** (52 / 52 automated tests passing across Python, TypeScript, and Rust; 0 ruff/mypy/tsc/clippy warnings; verified locally with both `fpcalc 1.6.2` and `chroma_subfp_v1`).
-- **Next Gate:** Cross-platform GitHub Actions CI verification on PR #5 (`feat/m6-audio-intelligence`), then plan **M7 — Advanced Matching**.
+- **Status:** **VERIFIED & MERGED** (`8dab29f`, PR #5; 52 / 52 local tests + 5 / 5 cross-platform GitHub Actions CI checks green with `fpcalc 1.6.2` on macOS & Windows).
+
+---
+
+## Milestone M7 — Advanced Matching Test Results (2026-12-29)
+
+### Unified Gate (`./scripts/verify_m1.sh`)
+- **Result:** **PASS (exit code `0`, total duration `1m 49s`, 59 / 59 automated tests)**
+
+### 1. Python 3.12 Local Engine (`engine/`)
+
+| Check | Command | Result | Details |
+|---|---|---|---|
+| Linter | `uv run ruff check kakapo_vg_engine tests` | **PASS** | 0 errors across 40 engine modules and test suites |
+| Static Typing | `uv run mypy kakapo_vg_engine` | **PASS** | `mypy --strict`: 0 issues across 40 source files |
+| Full M1–M7 Suite | `uv run pytest -v` | **PASS (41/41)** | All 35 M1–M6 tests + 6 new offline deterministic M7 tests (`test_matching_benchmarks.py` 2/2, `test_advanced_matching.py` 4/4) (`67.23s` total) |
+| M7 Ground-Truth 14-Case Transformation Benchmark | `test_ground_truth_transformation_benchmarks` | **PASS** | Verified **Precision = `1.000`**, **Recall = `1.000`**, **FPR = `0.000`**, **FNR = `0.000`** across 11 visual transformations, 1 audio-only reuse case, and 2 negative controls (details below) |
+| M7 Resource Profile Augmentation Matrix | `test_eco_profile_disables_heavy_query_augmentations_by_default` | **PASS** | Verified `Eco` disables mirror/border-trim/crop by default, `Balanced` enables border-trim + mirror + ZNCC crop, and `Performance` adds center-crop ONNX pass |
+| M7 Multimodal Persistence, Dashboard & Clear Cascade | `test_match_segments_multimodal_persistence_dashboard_and_clear` | **PASS** | Verified mirrored + letterboxed query with shared soundtrack traverses `QUEUED → INITIALIZING → SEARCHING_REFERENCES → MATCHING_SEGMENTS → COMPLETED`, fuses visual + audio into a persisted `multimodal` segment with `mirrored`, `border_trimmed`, and `audio_match` tags + `temporal_sequence`/`perceptual_frame`/`audio_fingerprint` evidence, updates live Dashboard `potential_matches`/`videos_requiring_review` and `matched_segment_count`, and clears cleanly via `DELETE /v1/videos/{id}/matches` |
+| M7 Collection Scoping & Standalone Audio | `test_match_segments_collection_scoping_and_standalone_audio` | **PASS** | Verified `collection_id` scoping isolates reference videos and standalone audio tracks (`reference_video_id=None`, `reference_audio_id` populated, `modality="audio"`), and returns clean `404` on unknown IDs |
+| M7 Mirrored ONNX Query Pass on 1× USearch Index | `test_mirrored_onnx_query_retrieval_keeps_1x_vector_index` | **PASS** | Verified `Performance`-profile `Match Segments` executes in-memory mirrored + center-crop ONNX passes via `embed_in_memory_images`, retrieves reference via `retrieve_candidate_video_ids`, records `ai_visual` + `temporal_sequence` evidence + `mirrored` indicator, and keeps USearch `total_indexed_vectors` strictly unchanged (`1×`) |
+| M7 Cancelled Job Retry | `test_match_segments_retry_after_cancelled` | **PASS** | Verified `POST /v1/jobs/{id}/retry` on a `CANCELLED` `match_segments` job enqueues and completes a new scan job cleanly |
+
+#### Ground-Truth Per-Transformation Benchmark Results (`tests/test_matching_benchmarks.py`)
+Reference clip: 18.0 s synthetic asymmetric multi-scene 640×360 @ 24 fps video + harmonic soundtrack; transformed excerpts embedded at offset `query[2.0..14.0] ↔ ref[3.0..15.0]` (`0.8×` speed: `query[2.0..14.5] ↔ ref[3.0..13.0]`; `1.25×` speed: `query[2.0..11.6] ↔ ref[3.0..15.0]`; audio-only: `query[2.0..12.0] ↔ ref[3.0..13.0]`).
+
+| Transformation Case | Expected Match | Detected | Query IoU | Ref IoU | Est. Speed | Emitted Indicators |
+|---|---|---|---|---|---|---|
+| `identical` (exact copy) | Positive (Visual) | Yes | `0.979` | `0.979` | `1.000×` | `exact_file`, `exact_frame` |
+| `resized` (`640×360 → 320×180`) | Positive (Visual) | Yes | `0.980` | `0.939` | `1.000×` | `resized` |
+| `crop_center` (20% center crop) | Positive (Visual) | Yes | `0.980` | `0.939` | `1.000×` | `cropped` |
+| `crop_offcenter` (20% off-center crop) | Positive (Visual) | Yes | `0.917` | `0.939` | `1.054×` | `cropped` |
+| `mirrored` (`hflip`) | Positive (Visual) | Yes | `0.980` | `0.939` | `1.000×` | `mirrored` |
+| `letterbox` (black letterbox + pillarbox) | Positive (Visual) | Yes | `0.980` | `0.939` | `1.000×` | `border_trimmed` |
+| `color_graded` (brightness/contrast/hue/sat) | Positive (Visual) | Yes | `0.980` | `0.939` | `1.000×` | `color_modified` |
+| `subtitles_watermark` (caption bar + corner box) | Positive (Visual) | Yes | `0.980` | `0.939` | `1.000×` | *(clean match)* |
+| `speed_08x` (`0.8×` slower) | Positive (Visual) | Yes | `0.941` | `0.904` | `0.792×` | `speed_change` |
+| `speed_125x` (`1.25×` faster) | Positive (Visual) | Yes | `0.986` | `0.937` | `1.195×` | `speed_change` |
+| `fps_12` (`24 fps → 12 fps`) | Positive (Visual) | Yes | `0.980` | `0.939` | `1.000×` | *(clean match)* |
+| `audio_only` (unrelated visuals + reused audio) | Negative (Visual) / Positive (Audio) | Visual: No / Audio: Yes | Audio `0.873` | Audio `0.871` | `—` | `audio_match` |
+| `neg_same_palette` (same colors, diff footage) | Negative | No (0 visual, 0 audio) | `—` | `—` | `—` | *(none — TN)* |
+| `neg_unrelated` (unrelated video & audio) | Negative | No (0 visual, 0 audio) | `—` | `—` | `—` | *(none — TN)* |
+
+- **Aggregate Visual Confusion Matrix:** `TP = 11`, `FP = 0`, `TN = 3`, `FN = 0` → **Precision = `1.000`**, **Recall = `1.000`**, **FPR = `0.000`**, **FNR = `0.000`**.
+- **Aggregate Audio Benchmark:** `audio_only` detected (`q_iou = 0.873`, `r_iou = 0.871`); both negative controls produced `0` audio false positives.
+
+### 2. Frontend React / TypeScript Desktop UI (`src/`)
+
+| Check | Command | Result | Details |
+|---|---|---|---|
+| TypeScript Check | `npm run typecheck` (`tsc --noEmit`) | **PASS** | 0 errors under `strict: true` |
+| Unit & Component Tests | `npm test` (`CI=true vitest run`) | **PASS (11/11)** | Added M7 verification for `TemporalMatchesPanel` (persisted multimodal match summary, preliminary status dot, transformation chips `Mirrored`/`Border-Trimmed`/`Audio Match`, expandable `match_evidence` metrics, augmentation toggles, `Match Segments` trigger, `Clear` action, and live `Matched segments` signal in `ResultsView`) (`3.49s`) |
+| Production Bundle | `npm run build` (`vite build`) | **PASS** | Clean production bundle into `dist/` (`3.23s`) |
+
+### 3. Tauri 2 Rust Host (`src-tauri/`)
+
+| Check | Command | Result | Details |
+|---|---|---|---|
+| Rust Linter | `cd src-tauri && cargo clippy --all-targets -- -D warnings` | **PASS** | 0 warnings across 3 new M7 IPC commands (`start_segment_matching`, `list_video_matches`, `clear_video_matches`) and existing targets |
+| Rust Unit & Sidecar Tests | `cd src-tauri && cargo test` | **PASS (7/7)** | All security, media protocol, and live Rust↔Python sidecar handshake tests passing (`3.37s`) |
+
+---
+
+## M7 Acceptance Gate Summary
+
+- **Status:** **VERIFIED** (59 / 59 automated tests passing across Python, TypeScript, and Rust; 0 ruff/mypy/tsc/clippy warnings; 14/14 ground-truth transformation benchmarks verified with `0.000` FPR and `0.871–0.986` temporal IoU).
+- **Next Gate:** Cross-platform GitHub Actions CI verification on PR #6 (`feat/m7-advanced-matching`), then plan **M8 — Reporting**.

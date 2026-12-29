@@ -150,6 +150,18 @@ pub struct SearchVideoAudioArgs {
     pub max_results: Option<u32>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct MatchSegmentsArgs {
+    pub video_id: String,
+    pub collection_id: Option<String>,
+    pub profile: Option<String>,
+    pub enable_mirror: Option<bool>,
+    pub enable_crop: Option<bool>,
+    pub enable_border_trim: Option<bool>,
+    pub include_audio: Option<bool>,
+    pub max_references: Option<u32>,
+}
+
 fn validate_identifier(id: &str, label: &str) -> Result<(), CommandErrorPayload> {
     if id.is_empty()
         || id.len() > 64
@@ -1117,6 +1129,80 @@ pub async fn search_video_audio(
         &format!("/v1/videos/{}/search-audio", args.video_id),
         Some(Value::Object(body)),
         Duration::from_secs(60),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn start_segment_matching(
+    state: State<'_, AppState>,
+    args: MatchSegmentsArgs,
+) -> Result<Value, CommandErrorPayload> {
+    validate_identifier(&args.video_id, "video")?;
+    let mut body = serde_json::Map::new();
+    if let Some(cid) = args.collection_id.filter(|v| !v.trim().is_empty()) {
+        validate_identifier(&cid, "collection")?;
+        body.insert("collection_id".to_string(), json!(cid));
+    }
+    if let Some(profile) = args
+        .profile
+        .filter(|v| v == "eco" || v == "balanced" || v == "performance")
+    {
+        body.insert("profile".to_string(), json!(profile));
+    }
+    if let Some(mirror) = args.enable_mirror {
+        body.insert("enable_mirror".to_string(), json!(mirror));
+    }
+    if let Some(crop) = args.enable_crop {
+        body.insert("enable_crop".to_string(), json!(crop));
+    }
+    if let Some(trim) = args.enable_border_trim {
+        body.insert("enable_border_trim".to_string(), json!(trim));
+    }
+    if let Some(include_audio) = args.include_audio {
+        body.insert("include_audio".to_string(), json!(include_audio));
+    }
+    if let Some(max_refs) = args.max_references {
+        body.insert("max_references".to_string(), json!(max_refs.clamp(1, 50)));
+    }
+    forward_to_engine(
+        &state,
+        Method::POST,
+        &format!("/v1/videos/{}/match-segments", args.video_id),
+        Some(Value::Object(body)),
+        Duration::from_secs(15),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn list_video_matches(
+    state: State<'_, AppState>,
+    video_id: String,
+) -> Result<Value, CommandErrorPayload> {
+    validate_identifier(&video_id, "video")?;
+    forward_to_engine(
+        &state,
+        Method::GET,
+        &format!("/v1/videos/{video_id}/matches"),
+        None,
+        Duration::from_secs(15),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn clear_video_matches(
+    state: State<'_, AppState>,
+    video_id: String,
+) -> Result<Value, CommandErrorPayload> {
+    validate_identifier(&video_id, "video")?;
+    forward_to_engine(
+        &state,
+        Method::DELETE,
+        &format!("/v1/videos/{video_id}/matches"),
+        None,
+        Duration::from_secs(15),
     )
     .await
 }

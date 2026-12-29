@@ -1316,8 +1316,11 @@ class VisualIndexManager:
                     "Visual similarity against local references does not establish copyright "
                     "ownership, licensing, or legal clearance."
                 ),
-                "Temporal sequence alignment across continuous segments arrives in Milestone M7.",
-                "Audio fingerprinting is not included in visual library search (Milestone M6).",
+                (
+                    "Quick visual library search compares representative keyframes directly; run "
+                    "Match Segments for temporal alignment, transformation checks, and audio "
+                    "fusion."
+                ),
             ]
             if not use_vector_index:
                 limitations.append(
@@ -1349,3 +1352,67 @@ class VisualIndexManager:
                 matches=matches[:max_results],
                 limitations=limitations,
             )
+
+    def retrieve_candidate_video_ids(
+        self,
+        session: Session,
+        *,
+        index_version: IndexVersion,
+        query_matrices: list[np.ndarray[Any, np.dtype[np.float32]]],
+        scoped_video_ids: set[str],
+        top_k_per_frame: int = 12,
+        min_cosine: float = 0.68,
+    ) -> list[str]:
+        """Retrieve ranked candidate reference video IDs from the active USearch index.
+
+        Accepts one or more query matrices (e.g., original frames + horizontally mirrored frames)
+        so query-time augmentation reuses the single 1x reference index without duplicating vectors.
+        """
+        if not scoped_video_ids or not query_matrices:
+            return []
+
+        with self._lock:
+            backend = self._load_backend(index_version)
+            if backend.size() == 0:
+                return []
+
+            oversample = max(top_k_per_frame * 2, 24)
+            key_best_sim: dict[int, float] = {}
+            for mat in query_matrices:
+                if mat.size == 0:
+                    continue
+                batch_hits = backend.search_batch(mat, top_k=oversample)
+                for row_hits in batch_hits:
+                    for hit in row_hits:
+                        if hit.cosine_similarity < min_cosine:
+                            continue
+                        prev = key_best_sim.get(hit.vector_key)
+                        if prev is None or hit.cosine_similarity > prev:
+                            key_best_sim[hit.vector_key] = float(hit.cosine_similarity)
+
+            if not key_best_sim:
+                return []
+
+            rows = session.execute(
+                select(FrameEmbedding.vector_key, ExtractedFrame.video_id)
+                .join(ExtractedFrame, ExtractedFrame.id == FrameEmbedding.frame_id)
+                .where(
+                    FrameEmbedding.index_version_id == index_version.id,
+                    FrameEmbedding.vector_key.in_(list(key_best_sim.keys())),
+                    ExtractedFrame.video_id.in_(list(scoped_video_ids)),
+                )
+            ).all()
+
+            video_scores: dict[str, tuple[int, float]] = {}
+            for vector_key, vid_id in rows:
+                vid_str = str(vid_id)
+                sim = key_best_sim.get(int(vector_key), 0.0)
+                cnt, best = video_scores.get(vid_str, (0, 0.0))
+                video_scores[vid_str] = (cnt + 1, max(best, sim))
+
+            ranked = sorted(
+                video_scores.items(),
+                key=lambda kv: (kv[1][1], kv[1][0]),
+                reverse=True,
+            )
+            return [vid_id for vid_id, _ in ranked]

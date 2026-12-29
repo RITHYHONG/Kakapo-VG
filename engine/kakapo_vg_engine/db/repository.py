@@ -29,10 +29,15 @@ from kakapo_vg_engine.contracts.schemas import (
     JobEventDTO,
     JobRecordDTO,
     JobStatus,
+    MatchEvidenceDTO,
+    MatchSegmentDTO,
     ModelDownloadProgressDTO,
     ModelVersionDTO,
+    PersistedMatchDTO,
     ProcessingProfile,
+    RiskCategory,
     SceneDTO,
+    VideoMatchesData,
     VideoMetadataDTO,
     VideoRecordDTO,
     VideoRole,
@@ -49,6 +54,8 @@ from kakapo_vg_engine.db.models import (
     FrameFingerprint,
     IndexVersion,
     Match,
+    MatchEvidence,
+    MatchSegment,
     ModelRegistry,
     ModelVersion,
     ReferenceCollection,
@@ -169,6 +176,7 @@ def _to_video_dto(
     audio_asset_id: str | None = None,
     audio_fingerprint_count: int = 0,
     audio_algorithm: str | None = None,
+    matched_segment_count: int = 0,
     collections: list[CollectionRefDTO] | None = None,
 ) -> VideoRecordDTO:
     meta = video.video_metadata
@@ -213,6 +221,7 @@ def _to_video_dto(
         audio_asset_id=audio_asset_id,
         audio_fingerprint_count=audio_fingerprint_count,
         audio_algorithm=audio_algorithm,
+        matched_segment_count=matched_segment_count,
         collections=collections or [],
     )
 
@@ -246,12 +255,13 @@ class _VideoEnrichment:
     audio_asset_ids: dict[str, str]
     audio_fp_counts: dict[str, int]
     audio_algorithms: dict[str, str]
+    matched_segment_counts: dict[str, int]
     collections_map: dict[str, list[CollectionRefDTO]]
 
 
 def _video_enrichment_maps(session: Session, video_ids: list[str]) -> _VideoEnrichment:
     if not video_ids:
-        return _VideoEnrichment(set(), set(), {}, {}, {}, {}, {}, {}, {}, {}, {}, {})
+        return _VideoEnrichment(set(), set(), {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {})
     asset_rows = session.execute(
         select(VideoAsset.video_id, VideoAsset.asset_type).where(
             VideoAsset.video_id.in_(video_ids),
@@ -392,6 +402,16 @@ def _video_enrichment_maps(session: Session, video_ids: list[str]) -> _VideoEnri
                 audio_algorithms[vid_s] = algo_s
                 audio_fp_counts[vid_s] = int(sub_cnt)
 
+    matched_seg_counts = {
+        str(vid): int(cnt)
+        for vid, cnt in session.execute(
+            select(Match.query_video_id, func.count(MatchSegment.id))
+            .join(MatchSegment, MatchSegment.match_id == Match.id)
+            .where(Match.query_video_id.in_(video_ids))
+            .group_by(Match.query_video_id)
+        ).all()
+    }
+
     return _VideoEnrichment(
         thumb_ids=thumb_ids,
         proxy_ids=proxy_ids,
@@ -404,6 +424,7 @@ def _video_enrichment_maps(session: Session, video_ids: list[str]) -> _VideoEnri
         audio_asset_ids=audio_asset_ids,
         audio_fp_counts=audio_fp_counts,
         audio_algorithms=audio_algorithms,
+        matched_segment_counts=matched_seg_counts,
         collections_map=collections_map,
     )
 
@@ -595,6 +616,7 @@ def list_videos(
             audio_asset_id=enr.audio_asset_ids.get(v.id),
             audio_fingerprint_count=enr.audio_fp_counts.get(v.id, 0),
             audio_algorithm=enr.audio_algorithms.get(v.id),
+            matched_segment_count=enr.matched_segment_counts.get(v.id, 0),
             collections=enr.collections_map.get(v.id, []),
         )
         for v in rows
@@ -632,6 +654,7 @@ def get_video(session: Session, video_id: str) -> VideoRecordDTO | None:
         audio_asset_id=enr.audio_asset_ids.get(video.id),
         audio_fingerprint_count=enr.audio_fp_counts.get(video.id, 0),
         audio_algorithm=enr.audio_algorithms.get(video.id),
+        matched_segment_count=enr.matched_segment_counts.get(video.id, 0),
         collections=enr.collections_map.get(video.id, []),
     )
 
@@ -1960,3 +1983,283 @@ def sync_audio_index_version(session: Session, *, active_algorithm: str) -> Inde
 
     session.commit()
     return idx_row
+
+
+# ---------------------------------------------------------------------------
+# Persisted Multimodal Matches, Aligned Segments & Explainable Evidence (M7)
+# ---------------------------------------------------------------------------
+
+
+def replace_video_matches(
+    session: Session,
+    *,
+    scan_job_id: str,
+    query_video_id: str,
+    matches: list[Any],
+) -> int:
+    """Atomically replace persisted matches, segments & evidence for a query video."""
+    now = utc_now_iso()
+    # CASCADE deletes child match_segments and match_evidence rows cleanly
+    session.execute(delete(Match).where(Match.query_video_id == query_video_id))
+
+    total_segments = 0
+    for m in matches:
+        match_id = str(uuid.uuid4())
+        session.add(
+            Match(
+                id=match_id,
+                scan_job_id=scan_job_id,
+                query_video_id=query_video_id,
+                reference_video_id=m.reference_video_id,
+                reference_audio_id=m.reference_audio_id,
+                risk_category=m.risk_category.value
+                if isinstance(m.risk_category, RiskCategory)
+                else str(m.risk_category),
+                visual_similarity_score=m.visual_similarity_score,
+                audio_similarity_score=m.audio_similarity_score,
+                matched_duration_sec=m.matched_duration_sec,
+                coverage_ratio=m.coverage_ratio,
+                summary=m.summary,
+                review_notes=None,
+                created_at=now,
+            )
+        )
+        session.flush()
+
+        for seg in m.segments:
+            seg_id = str(uuid.uuid4())
+            total_segments += 1
+            session.add(
+                MatchSegment(
+                    id=seg_id,
+                    match_id=match_id,
+                    modality=seg.modality,
+                    query_start_sec=seg.query_start_sec,
+                    query_end_sec=seg.query_end_sec,
+                    ref_start_sec=seg.ref_start_sec,
+                    ref_end_sec=seg.ref_end_sec,
+                    matched_duration_sec=seg.matched_duration_sec,
+                    supporting_frame_count=seg.supporting_frame_count,
+                    confidence_score=seg.confidence_score,
+                    transformation_indicators_json=json.dumps(seg.transformation_indicators),
+                    created_at=now,
+                )
+            )
+            session.flush()
+
+            for ev in seg.evidence:
+                session.add(
+                    MatchEvidence(
+                        id=str(uuid.uuid4()),
+                        segment_id=seg_id,
+                        evidence_category=ev.evidence_category,
+                        detection_method=ev.detection_method,
+                        query_frame_id=ev.query_frame_id,
+                        reference_frame_id=ev.reference_frame_id,
+                        metric_name=ev.metric_name,
+                        metric_value=ev.metric_value,
+                        algorithm_version=ev.algorithm_version,
+                        explanation=ev.explanation,
+                        limitations_note=ev.limitations_note,
+                        created_at=now,
+                    )
+                )
+
+    session.commit()
+    return total_segments
+
+
+def clear_video_matches(session: Session, query_video_id: str) -> int:
+    """Delete persisted matches, segments & evidence for a query video without touching media."""
+    count = int(
+        session.scalar(select(func.count(Match.id)).where(Match.query_video_id == query_video_id))
+        or 0
+    )
+    if count > 0:
+        session.execute(delete(Match).where(Match.query_video_id == query_video_id))
+        session.commit()
+    return count
+
+
+def list_video_matches(session: Session, query_video_id: str) -> VideoMatchesData:
+    """Load persisted matches, aligned segments, and explainable evidence for a query video."""
+    match_rows = list(
+        session.scalars(
+            select(Match)
+            .where(Match.query_video_id == query_video_id)
+            .order_by(Match.matched_duration_sec.desc(), Match.created_at.desc())
+        ).all()
+    )
+
+    latest_job = session.scalar(
+        select(ScanJob)
+        .where(
+            ScanJob.video_id == query_video_id,
+            ScanJob.status == JobStatus.COMPLETED.value,
+            ScanJob.config_json.like('%"task": "match_segments"%'),
+        )
+        .order_by(ScanJob.completed_at.desc())
+        .limit(1)
+    )
+
+    if not match_rows:
+        return VideoMatchesData(
+            query_video_id=query_video_id,
+            latest_scan_job_id=latest_job.id if latest_job else None,
+            latest_scan_at=latest_job.completed_at if latest_job else None,
+            total_matches=0,
+            total_segments=0,
+            matches=[],
+            limitations=[
+                "Local offline matching only — Kakapo VG is not YouTube Content ID, Meta Rights "
+                "Manager, or legal clearance. Zero matches never confirm a video is copyright-free."
+            ],
+        )
+
+    match_ids = [m.id for m in match_rows]
+    ref_video_ids = [m.reference_video_id for m in match_rows if m.reference_video_id is not None]
+    ref_audio_ids = [m.reference_audio_id for m in match_rows if m.reference_audio_id is not None]
+
+    ref_video_names: dict[str, str] = {}
+    if ref_video_ids:
+        ref_video_names = {
+            str(vid): str(name)
+            for vid, name in session.execute(
+                select(Video.id, Video.display_name).where(Video.id.in_(ref_video_ids))
+            ).all()
+        }
+
+    ref_audio_names: dict[str, str] = {}
+    if ref_audio_ids:
+        ref_audio_names = {
+            str(aid): str(name)
+            for aid, name in session.execute(
+                select(AudioAsset.id, AudioAsset.display_name).where(
+                    AudioAsset.id.in_(ref_audio_ids)
+                )
+            ).all()
+        }
+
+    seg_rows = list(
+        session.scalars(
+            select(MatchSegment)
+            .where(MatchSegment.match_id.in_(match_ids))
+            .order_by(MatchSegment.query_start_sec.asc(), MatchSegment.confidence_score.desc())
+        ).all()
+    )
+    seg_ids = [s.id for s in seg_rows]
+
+    ev_rows: list[MatchEvidence] = []
+    if seg_ids:
+        ev_rows = list(
+            session.scalars(
+                select(MatchEvidence)
+                .where(MatchEvidence.segment_id.in_(seg_ids))
+                .order_by(MatchEvidence.created_at.asc(), MatchEvidence.id.asc())
+            ).all()
+        )
+
+    frame_ids: set[str] = set()
+    for ev in ev_rows:
+        if ev.query_frame_id:
+            frame_ids.add(ev.query_frame_id)
+        if ev.reference_frame_id:
+            frame_ids.add(ev.reference_frame_id)
+
+    frame_ts: dict[str, float] = {}
+    if frame_ids:
+        frame_ts = {
+            str(fid): float(ts)
+            for fid, ts in session.execute(
+                select(ExtractedFrame.id, ExtractedFrame.timestamp_sec).where(
+                    ExtractedFrame.id.in_(frame_ids)
+                )
+            ).all()
+        }
+
+    ev_by_seg: dict[str, list[MatchEvidenceDTO]] = {}
+    for ev in ev_rows:
+        ev_by_seg.setdefault(ev.segment_id, []).append(
+            MatchEvidenceDTO(
+                id=ev.id,
+                evidence_category=ev.evidence_category,
+                detection_method=ev.detection_method,
+                query_frame_id=ev.query_frame_id,
+                query_timestamp_sec=(
+                    frame_ts.get(ev.query_frame_id) if ev.query_frame_id else None
+                ),
+                reference_frame_id=ev.reference_frame_id,
+                reference_timestamp_sec=(
+                    frame_ts.get(ev.reference_frame_id) if ev.reference_frame_id else None
+                ),
+                metric_name=ev.metric_name,
+                metric_value=ev.metric_value,
+                algorithm_version=ev.algorithm_version,
+                explanation=ev.explanation,
+                limitations_note=ev.limitations_note,
+                created_at=ev.created_at,
+            )
+        )
+
+    segs_by_match: dict[str, list[MatchSegmentDTO]] = {}
+    for s in seg_rows:
+        try:
+            indicators = list(json.loads(s.transformation_indicators_json or "[]"))
+        except json.JSONDecodeError:
+            indicators = []
+        segs_by_match.setdefault(s.match_id, []).append(
+            MatchSegmentDTO(
+                id=s.id,
+                modality=s.modality,
+                query_start_sec=s.query_start_sec,
+                query_end_sec=s.query_end_sec,
+                ref_start_sec=s.ref_start_sec,
+                ref_end_sec=s.ref_end_sec,
+                matched_duration_sec=s.matched_duration_sec,
+                supporting_frame_count=s.supporting_frame_count,
+                confidence_score=s.confidence_score,
+                transformation_indicators=[str(x) for x in indicators],
+                evidence=ev_by_seg.get(s.id, []),
+                created_at=s.created_at,
+            )
+        )
+
+    dtos = [
+        PersistedMatchDTO(
+            id=m.id,
+            scan_job_id=m.scan_job_id,
+            query_video_id=m.query_video_id,
+            reference_video_id=m.reference_video_id,
+            reference_video_name=(
+                ref_video_names.get(m.reference_video_id) if m.reference_video_id else None
+            ),
+            reference_audio_id=m.reference_audio_id,
+            reference_audio_name=(
+                ref_audio_names.get(m.reference_audio_id) if m.reference_audio_id else None
+            ),
+            risk_category=RiskCategory(m.risk_category),
+            visual_similarity_score=m.visual_similarity_score,
+            audio_similarity_score=m.audio_similarity_score,
+            matched_duration_sec=m.matched_duration_sec,
+            coverage_ratio=m.coverage_ratio,
+            summary=m.summary,
+            review_notes=m.review_notes,
+            created_at=m.created_at,
+            segments=segs_by_match.get(m.id, []),
+        )
+        for m in match_rows
+    ]
+
+    return VideoMatchesData(
+        query_video_id=query_video_id,
+        latest_scan_job_id=match_rows[0].scan_job_id,
+        latest_scan_at=match_rows[0].created_at,
+        total_matches=len(dtos),
+        total_segments=len(seg_rows),
+        matches=dtos,
+        limitations=[
+            "Matches reflect comparison strictly against your local reference library.",
+            "Preliminary similarity evidence does not establish copyright ownership, licensing, "
+            "or legal clearance — manual review is required.",
+        ],
+    )
