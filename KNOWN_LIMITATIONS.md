@@ -1,6 +1,6 @@
 # Kakapo VG — Known Limitations
 
-This document transparently lists both **structural product limitations** (inherent to any local copyright investigation tool) and **current milestone limitations** (capabilities not yet implemented or bounded as of M7).
+This document transparently lists both **structural product limitations** (inherent to any local copyright investigation tool) and **current milestone limitations** (capabilities not yet implemented or bounded as of M8).
 
 ---
 
@@ -12,10 +12,12 @@ This document transparently lists both **structural product limitations** (inher
 
 ---
 
-## 2. Current Milestone Limitations (M7 — Advanced Matching)
+## 2. Current Milestone Limitations (M8 — Reporting)
 
-1. **Analysis Pipeline Stage M8 Not Yet Implemented:**
-   - **Preliminary Risk Tiers Only:** M7 populates `matches.risk_category` with conservative preliminary local match tiers (`HIGH` / `MEDIUM` / `REVIEW_REQUIRED`) alongside structured `match_evidence`. Formal configurable risk classification policy, manual review notes editing, interactive dual-track report timeline, batch scanning queue, and PDF/Markdown report export arrive in **M8 — Reporting**.
+1. **Deterministic Risk Policy & Self-Reported Licensing Attestation:**
+   - M8 uses fixed, transparent, conservative risk thresholds (`risk-policy-v1`); user-customizable threshold sliders in Settings are intentionally not exposed to avoid misconfigured classifications.
+   - The optional `licensing_verified` attestation checkbox and note are strictly self-reported user annotations embedded into reports for record-keeping—Kakapo VG never independently validates legal ownership, licensing agreements, or fair-use claims, and marking licensing verified never suppresses a `HIGH` similarity match category.
+   - Embedded PDF frame previews are capped at the top 6 matched keyframe pairs per report to keep PDF file size and RAM bounded on 8 GB systems (all aligned segments and evidence rows remain documented in full in the tables and Markdown export).
 2. **Transformation Robustness Bounds (Benchmarked vs. Unclaimed):**
    - Verified offline benchmarks cover exact copies, resizing (`640×360 → 320×180`), up to 20% center and off-center crops, horizontal mirroring (`hflip`), symmetric dark/bright matte letterbox/pillarbox borders, brightness/contrast/hue/saturation grading, bottom subtitle bars + corner watermarks, speed changes (`0.8×–1.25×`, engine bounds `0.65×–1.55×`), frame-rate conversion (`24 → 12 fps`), and audio-only reuse.
    - **Not claimed as supported:** Extreme crops (`> 30%` area removed), arbitrary `90°`/`180°` rotations, heavily nested Picture-in-Picture (PiP) layouts, extreme speed changes outside `0.65×–1.55×`, or heavily blurred/abstracted edits are not yet benchmarked and may miss recall.

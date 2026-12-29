@@ -8,7 +8,8 @@ use tauri::State;
 use crate::error::{CommandErrorPayload, KakapoVgError};
 use crate::ipc::EngineClient;
 use crate::security::{
-    validate_local_audio_path, validate_local_model_path, validate_local_video_path,
+    validate_local_audio_path, validate_local_export_path, validate_local_model_path,
+    validate_local_video_path,
 };
 use crate::sidecar::{SidecarManager, SidecarStatus};
 
@@ -160,6 +161,43 @@ pub struct MatchSegmentsArgs {
     pub enable_border_trim: Option<bool>,
     pub include_audio: Option<bool>,
     pub max_references: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateReviewNotesArgs {
+    pub match_id: String,
+    pub review_notes: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GenerateReportArgs {
+    pub video_id: String,
+    pub include_pdf: Option<bool>,
+    pub licensing_verified: Option<bool>,
+    pub licensing_note: Option<String>,
+    pub collection_id: Option<String>,
+    pub profile: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ExportReportArgs {
+    pub report_id: String,
+    pub format: String,
+    pub destination_path: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BatchScanArgs {
+    pub video_ids: Vec<String>,
+    pub extraction_mode: Option<String>,
+    pub profile: Option<String>,
+    pub collection_id: Option<String>,
+    pub enable_mirror: Option<bool>,
+    pub enable_crop: Option<bool>,
+    pub enable_border_trim: Option<bool>,
+    pub include_audio: Option<bool>,
+    pub generate_report: Option<bool>,
+    pub include_pdf: Option<bool>,
 }
 
 fn validate_identifier(id: &str, label: &str) -> Result<(), CommandErrorPayload> {
@@ -1202,6 +1240,295 @@ pub async fn clear_video_matches(
         Method::DELETE,
         &format!("/v1/videos/{video_id}/matches"),
         None,
+        Duration::from_secs(15),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn update_match_review_notes(
+    state: State<'_, AppState>,
+    args: UpdateReviewNotesArgs,
+) -> Result<Value, CommandErrorPayload> {
+    validate_identifier(&args.match_id, "match")?;
+    let body = json!({
+        "review_notes": args.review_notes,
+    });
+    forward_to_engine(
+        &state,
+        Method::PATCH,
+        &format!("/v1/matches/{}/review-notes", args.match_id),
+        Some(body),
+        Duration::from_secs(15),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn generate_video_report(
+    state: State<'_, AppState>,
+    args: GenerateReportArgs,
+) -> Result<Value, CommandErrorPayload> {
+    validate_identifier(&args.video_id, "video")?;
+    let mut body = serde_json::Map::new();
+    if let Some(include_pdf) = args.include_pdf {
+        body.insert("include_pdf".to_string(), json!(include_pdf));
+    }
+    if let Some(lic) = args.licensing_verified {
+        body.insert("licensing_verified".to_string(), json!(lic));
+    }
+    if let Some(note) = args.licensing_note {
+        body.insert("licensing_note".to_string(), json!(note));
+    }
+    if let Some(cid) = args.collection_id.filter(|v| !v.trim().is_empty()) {
+        validate_identifier(&cid, "collection")?;
+        body.insert("collection_id".to_string(), json!(cid));
+    }
+    if let Some(profile) = args
+        .profile
+        .filter(|v| v == "eco" || v == "balanced" || v == "performance")
+    {
+        body.insert("profile".to_string(), json!(profile));
+    }
+    forward_to_engine(
+        &state,
+        Method::POST,
+        &format!("/v1/videos/{}/reports", args.video_id),
+        Some(Value::Object(body)),
+        Duration::from_secs(15),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn list_reports(
+    state: State<'_, AppState>,
+    video_id: Option<String>,
+    risk: Option<String>,
+) -> Result<Value, CommandErrorPayload> {
+    let mut query: Vec<String> = Vec::new();
+    if let Some(vid) = video_id.filter(|v| !v.trim().is_empty()) {
+        validate_identifier(&vid, "video")?;
+        query.push(format!("video_id={vid}"));
+    }
+    if let Some(r) =
+        risk.filter(|v| v == "LOW" || v == "MEDIUM" || v == "HIGH" || v == "REVIEW_REQUIRED")
+    {
+        query.push(format!("risk={r}"));
+    }
+    let path = if query.is_empty() {
+        "/v1/reports".to_string()
+    } else {
+        format!("/v1/reports?{}", query.join("&"))
+    };
+    forward_to_engine(&state, Method::GET, &path, None, Duration::from_secs(15)).await
+}
+
+#[tauri::command]
+pub async fn get_report(
+    state: State<'_, AppState>,
+    report_id: String,
+) -> Result<Value, CommandErrorPayload> {
+    validate_identifier(&report_id, "report")?;
+    forward_to_engine(
+        &state,
+        Method::GET,
+        &format!("/v1/reports/{report_id}"),
+        None,
+        Duration::from_secs(15),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn delete_report(
+    state: State<'_, AppState>,
+    report_id: String,
+) -> Result<Value, CommandErrorPayload> {
+    validate_identifier(&report_id, "report")?;
+    forward_to_engine(
+        &state,
+        Method::DELETE,
+        &format!("/v1/reports/{report_id}"),
+        None,
+        Duration::from_secs(15),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn export_report_file(
+    state: State<'_, AppState>,
+    args: ExportReportArgs,
+) -> Result<Value, CommandErrorPayload> {
+    validate_identifier(&args.report_id, "report")?;
+    let fmt = args.format.as_str();
+    let expected_ext = match fmt {
+        "pdf" => "pdf",
+        "markdown" => "md",
+        _ => {
+            return Err(CommandErrorPayload::from(KakapoVgError::InvalidPath(
+                "Report export format must be 'pdf' or 'markdown'.".to_string(),
+            )))
+        }
+    };
+
+    let dest_path = validate_local_export_path(&args.destination_path, expected_ext)
+        .map_err(CommandErrorPayload::from)?;
+
+    let mut tmp_name = dest_path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    tmp_name.push(".kakapo_tmp");
+    let tmp_path = dest_path.with_file_name(tmp_name);
+
+    let size_bytes: u64 = if fmt == "pdf" {
+        let env = forward_to_engine(
+            &state,
+            Method::GET,
+            &format!("/v1/reports/{}/resolve-pdf", args.report_id),
+            None,
+            Duration::from_secs(15),
+        )
+        .await?;
+        let ok = env.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        if !ok {
+            let msg = env
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .unwrap_or("Unable to resolve local report PDF.");
+            return Err(CommandErrorPayload::from(KakapoVgError::InvalidPath(
+                msg.to_string(),
+            )));
+        }
+        let src_str = env
+            .pointer("/data/file_path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                CommandErrorPayload::from(KakapoVgError::InvalidPath(
+                    "Report PDF path was not returned by engine.".to_string(),
+                ))
+            })?;
+        let src_canonical = std::fs::canonicalize(src_str).map_err(|_| {
+            CommandErrorPayload::from(KakapoVgError::InvalidPath(
+                "Generated report PDF file could not be read.".to_string(),
+            ))
+        })?;
+        let copied = std::fs::copy(&src_canonical, &tmp_path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            CommandErrorPayload::from(KakapoVgError::InvalidPath(format!(
+                "Failed to write exported PDF: {e}"
+            )))
+        })?;
+        std::fs::rename(&tmp_path, &dest_path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            CommandErrorPayload::from(KakapoVgError::InvalidPath(format!(
+                "Failed to finalize exported PDF: {e}"
+            )))
+        })?;
+        copied
+    } else {
+        let env = forward_to_engine(
+            &state,
+            Method::GET,
+            &format!("/v1/reports/{}", args.report_id),
+            None,
+            Duration::from_secs(15),
+        )
+        .await?;
+        let ok = env.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        if !ok {
+            let msg = env
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .unwrap_or("Unable to load report Markdown.");
+            return Err(CommandErrorPayload::from(KakapoVgError::InvalidPath(
+                msg.to_string(),
+            )));
+        }
+        let md_text = env
+            .pointer("/data/summary_markdown")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                CommandErrorPayload::from(KakapoVgError::InvalidPath(
+                    "Report Markdown summary was missing.".to_string(),
+                ))
+            })?;
+        let bytes = md_text.as_bytes();
+        std::fs::write(&tmp_path, bytes).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            CommandErrorPayload::from(KakapoVgError::InvalidPath(format!(
+                "Failed to write exported Markdown: {e}"
+            )))
+        })?;
+        std::fs::rename(&tmp_path, &dest_path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            CommandErrorPayload::from(KakapoVgError::InvalidPath(format!(
+                "Failed to finalize exported Markdown: {e}"
+            )))
+        })?;
+        bytes.len() as u64
+    };
+
+    Ok(json!({
+        "exported_path": dest_path.to_string_lossy().to_string(),
+        "format": fmt,
+        "size_bytes": size_bytes,
+    }))
+}
+
+#[tauri::command]
+pub async fn start_batch_scan(
+    state: State<'_, AppState>,
+    args: BatchScanArgs,
+) -> Result<Value, CommandErrorPayload> {
+    if args.video_ids.is_empty() || args.video_ids.len() > 50 {
+        return Err(CommandErrorPayload::from(KakapoVgError::InvalidPath(
+            "Batch scan requires between 1 and 50 video IDs.".to_string(),
+        )));
+    }
+    for vid in &args.video_ids {
+        validate_identifier(vid, "video")?;
+    }
+    let mut body = serde_json::Map::new();
+    body.insert("video_ids".to_string(), json!(args.video_ids));
+    if let Some(mode) = args.extraction_mode {
+        body.insert("extraction_mode".to_string(), json!(mode));
+    }
+    if let Some(profile) = args
+        .profile
+        .filter(|v| v == "eco" || v == "balanced" || v == "performance")
+    {
+        body.insert("profile".to_string(), json!(profile));
+    }
+    if let Some(cid) = args.collection_id.filter(|v| !v.trim().is_empty()) {
+        validate_identifier(&cid, "collection")?;
+        body.insert("collection_id".to_string(), json!(cid));
+    }
+    if let Some(m) = args.enable_mirror {
+        body.insert("enable_mirror".to_string(), json!(m));
+    }
+    if let Some(c) = args.enable_crop {
+        body.insert("enable_crop".to_string(), json!(c));
+    }
+    if let Some(t) = args.enable_border_trim {
+        body.insert("enable_border_trim".to_string(), json!(t));
+    }
+    if let Some(a) = args.include_audio {
+        body.insert("include_audio".to_string(), json!(a));
+    }
+    if let Some(r) = args.generate_report {
+        body.insert("generate_report".to_string(), json!(r));
+    }
+    if let Some(p) = args.include_pdf {
+        body.insert("include_pdf".to_string(), json!(p));
+    }
+    forward_to_engine(
+        &state,
+        Method::POST,
+        "/v1/scans/batch",
+        Some(Value::Object(body)),
         Duration::from_secs(15),
     )
     .await

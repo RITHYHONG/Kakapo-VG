@@ -38,11 +38,11 @@ Implementation strictly follows sequential milestone verification. **No mileston
 - **Scope:** Profile-aware query-time transformation robustness (`Eco` single-pass; `Balanced` symmetric matte border trim + horizontal mirror + multi-scale `64×36` ZNCC crop verification; `Performance` + center-crop ONNX pass) keeping the reference vector index at 1× size, iterative RANSAC + monotonic DP temporal sequence alignment (`0.65×–1.55×` speed), multimodal visual + M6 audio segment fusion persisted into existing `matches`/`match_segments`/`match_evidence` tables, cancellable `SEARCHING_REFERENCES → MATCHING_SEGMENTS → COMPLETED` background job + retry, `TemporalMatchesPanel` with click-to-seek & explainable evidence inspector, and 14-case offline ground-truth transformation benchmark suite.
 - **Acceptance:** Measurable precision (`1.000`), recall (`1.000`), FPR (`0.000`), and temporal IoU (`0.871–0.986`) documented per transformation type in `TEST_REPORT.md` across Python, React, and Rust.
 
-### M8 — Reporting *(Next Milestone)*
-- **Scope:** Transparent risk classification engine (`LOW`/`MEDIUM`/`HIGH`/`REVIEW_REQUIRED`), interactive comparison timeline & side-by-side frame inspection UI, manual review notes, batch scanning queue, structured Markdown + PDF report generation (`reports`) with mandatory limitation disclosures.
-- **Acceptance:** User completes a full local investigation from import to exported PDF report with zero fabricated scores.
+### M8 — Reporting *(Verified)*
+- **Scope:** Transparent deterministic risk classification engine (`LOW`/`MEDIUM`/`HIGH`/`REVIEW_REQUIRED`, `0`-reference guard), interactive dual-track `ComparisonTimeline` wired to video seek & evidence focus, persisted per-match `review_notes`, user licensing attestation (default `false`), backend sequential `batch_analyze` pipeline (`POST /v1/scans/batch`), structured Markdown + offline **ReportLab (BSD-3-Clause)** PDF export with embedded matched keyframe previews (`reports`), atomic Rust Save-As export (`dialog:allow-save`), and `Scan Jobs | Generated Reports` tabs in Scan History.
+- **Acceptance:** User completes a full local investigation (single or batch) from import to archived and exported PDF/Markdown report with zero fabricated scores and 65/65 cross-stack tests verified.
 
-### M9 — Online Discovery *(Strictly Optional, Disabled by Default)*
+### M9 — Online Discovery *(Next Milestone — Strictly Optional, Disabled by Default)*
 - **Scope:** Explicit user-triggered external discovery: YouTube Data API v3 metadata search (user API key in OS Keychain), user-provided reference URL metadata checks, manual reverse-image search helper links from keyframes, optional AcoustID lookup with license disclosure, graceful offline/quota failure handling.
 - **Acceptance:** Online discovery assists manual investigation when explicitly triggered while zero network calls occur by default.
 

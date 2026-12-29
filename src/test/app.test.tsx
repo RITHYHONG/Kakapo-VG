@@ -1,5 +1,5 @@
 import { QueryClient } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "@/App";
@@ -45,6 +45,8 @@ function createTestBridge(overrides?: Partial<KakapoVgBridge>): KakapoVgBridge {
     audio_fingerprint_count: 142,
     audio_algorithm: "chromaprint_fpcalc_v2",
     matched_segment_count: 1,
+    report_count: 1,
+    latest_report_risk: "HIGH" as const,
     collections: [{ id: "col-001", name: "Studio Masters" }],
     metadata: {
       duration_seconds: 94.5,
@@ -422,15 +424,41 @@ function createTestBridge(overrides?: Partial<KakapoVgBridge>): KakapoVgBridge {
     previews_bytes: 1_048_576,
     embeddings_bytes: 16_384,
     indexes_bytes: 32_768,
+    reports_bytes: 48_128,
     models_bytes: 94_098_316,
     temp_bytes: 8_192,
-    total_bytes: 95_904_652,
+    total_bytes: 95_952_780,
     thumbnail_count: 1,
     extracted_frame_count: 2,
     preview_proxy_count: 1,
     embedding_count: 4,
     indexed_vector_count: 6,
+    report_count: 1,
     temp_entry_count: 1,
+  };
+
+  const sampleReport = {
+    id: "rep-001",
+    scan_job_id: "job-rep-001",
+    video_id: "vid-001",
+    video_name: "Original Reference Footage",
+    overall_risk: "HIGH" as const,
+    scan_scope: "local_only",
+    references_searched_count: 2,
+    audio_checked: true,
+    licensing_verified: false,
+    summary_markdown:
+      "# Kakapo VG Investigation Report — Original Reference Footage\n\n- **Overall Risk Category:** **HIGH**\n- Local comparison only.",
+    limitations: [
+      "Searched strictly offline against 1 local reference video and 1 local audio reference.",
+      "Scan scope: local_only. Kakapo VG did NOT query YouTube Content ID or Meta Rights Manager.",
+    ],
+    has_pdf: true,
+    pdf_relative_path: "reports/rep-001/report.pdf",
+    pdf_size_bytes: 48_128,
+    matched_reference_count: 1,
+    matched_segment_count: 1,
+    created_at: "2026-12-29T07:30:00Z",
   };
 
   return {
@@ -441,6 +469,9 @@ function createTestBridge(overrides?: Partial<KakapoVgBridge>): KakapoVgBridge {
     ]),
     pickAudioFiles: vi.fn().mockResolvedValue(["/Users/demo/Music/new_cue.wav"]),
     pickModelFile: vi.fn().mockResolvedValue("/Users/demo/Models/vision_model_int8.onnx"),
+    pickSaveReportPath: vi
+      .fn()
+      .mockImplementation(async (defaultName: string) => `/Users/demo/Documents/${defaultName}`),
     subscribeFileDrop: vi.fn().mockResolvedValue(() => {}),
     getSidecarStatus: vi.fn().mockResolvedValue({
       running: true,
@@ -835,6 +866,52 @@ function createTestBridge(overrides?: Partial<KakapoVgBridge>): KakapoVgBridge {
       query_video_id: "vid-001",
       deleted_match_count: 1,
     }),
+    updateMatchReviewNotes: vi.fn().mockImplementation(async (_matchId: string, notes: string | null) => ({
+      id: "match-001",
+      scan_job_id: "job-match-001",
+      query_video_id: "vid-001",
+      reference_video_id: "vid-002",
+      reference_video_name: "Edited Draft Cut",
+      reference_audio_id: "aud-vid-002",
+      reference_audio_name: null,
+      risk_category: "HIGH" as const,
+      visual_similarity_score: 0.912,
+      audio_similarity_score: 0.946,
+      matched_duration_sec: 14.0,
+      coverage_ratio: 0.58,
+      summary: "Detected 1 aligned multimodal segment.",
+      review_notes: notes,
+      created_at: "2026-12-29T07:00:00Z",
+      segments: [],
+    })),
+    generateVideoReport: vi.fn().mockResolvedValue({
+      ...sampleJob,
+      id: "job-rep-001",
+      job_type: "analyze_video",
+      status: "COMPLETED" as const,
+      current_step_message: "Generated investigation report (HIGH, PDF ready).",
+    }),
+    listReports: vi.fn().mockResolvedValue({
+      items: [sampleReport],
+      total: 1,
+    }),
+    getReport: vi.fn().mockResolvedValue(sampleReport),
+    deleteReport: vi.fn().mockResolvedValue({
+      deleted_report_id: "rep-001",
+      pdf_deleted: true,
+    }),
+    exportReportFile: vi.fn().mockImplementation(async (input: { format: "pdf" | "markdown"; destination_path: string }) => ({
+      exported_path: input.destination_path,
+      format: input.format,
+      size_bytes: input.format === "pdf" ? 48_128 : 2_048,
+    })),
+    startBatchScan: vi.fn().mockResolvedValue({
+      ...sampleJob,
+      id: "job-batch-001",
+      job_type: "batch_analyze",
+      status: "COMPLETED" as const,
+      current_step_message: "Batch scan finished: 2/2 videos completed.",
+    }),
     ...overrides,
   };
 }
@@ -847,6 +924,7 @@ afterEach(() => {
     selectedVideoId: null,
     selectedJobId: null,
     libraryTab: "videos",
+    historyTab: "jobs",
     libraryViewMode: "table",
     librarySearch: "",
     libraryRoleFilter: "all",
@@ -944,16 +1022,17 @@ describe("Kakapo VG Studio Monochrome desktop interface (M1–M2)", () => {
     expect(screen.queryByText(/Scheduled M4/i)).not.toBeInTheDocument();
 
     // Clicking Scene #2 in SceneTimeline filters FrameFilmstrip to Scene #2, and All Scenes resets it
+    const filmstripSection = screen.getByText("Extracted Keyframes").closest("section")!;
     await user.click(screen.getByRole("button", { name: /Scene #2 · 00:45\.0/i }));
     await waitFor(() => {
       expect(screen.getByText(/Showing Scene #2/i)).toBeInTheDocument();
     });
-    expect(screen.queryByText("00:00.0")).not.toBeInTheDocument();
-    expect(screen.getByText("00:47.5")).toBeInTheDocument();
+    expect(within(filmstripSection).queryByText("00:00.0")).not.toBeInTheDocument();
+    expect(within(filmstripSection).getByText("00:47.5")).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: /All Scenes/i }));
     await waitFor(() => {
-      expect(screen.getByText("00:00.0")).toBeInTheDocument();
+      expect(within(filmstripSection).getByText("00:00.0")).toBeInTheDocument();
     });
 
     // Expanding collapsible Scene List and triggering Re-detect
@@ -1372,6 +1451,126 @@ describe("Kakapo VG Studio Monochrome desktop interface (M1–M2)", () => {
     await user.click(screen.getByRole("button", { name: /^Clear$/i }));
     await waitFor(() => {
       expect(bridge.clearVideoMatches).toHaveBeenCalledWith("vid-001");
+    });
+  });
+
+  it("renders Comparison Timeline, saves manual review notes, generates and exports PDF/Markdown reports (M8)", async () => {
+    const bridge = createTestBridge();
+    setBridgeForTesting(bridge);
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const user = userEvent.setup();
+
+    render(<App queryClient={qc} />);
+
+    // Open Analysis Results -> verify Comparison Timeline & Investigation Report panel
+    await user.click(screen.getByRole("button", { name: /Analysis Results/i }));
+    await waitFor(() => {
+      expect(screen.getByText("Comparison Timeline")).toBeInTheDocument();
+      expect(screen.getByText("Investigation Report & Export")).toBeInTheDocument();
+      expect(screen.getAllByText("High Risk").length).toBeGreaterThanOrEqual(1);
+    });
+
+    // Click segment bar on Comparison Timeline -> opens & focuses evidence
+    const segBar = screen.getByRole("button", { name: /Edited Draft Cut: Draft 00:02\.0/i });
+    await user.click(segBar);
+    await waitFor(() => {
+      expect(screen.getByText(/ransac_monotonic_alignment/)).toBeInTheDocument();
+    });
+
+    // Save manual review notes on the matched reference
+    const noteBox = screen.getByLabelText("Manual Review Notes");
+    await user.type(noteBox, "Licensed studio B-roll #42");
+    await user.click(screen.getByRole("button", { name: /Save Note/i }));
+    await waitFor(() => {
+      expect(bridge.updateMatchReviewNotes).toHaveBeenCalledWith(
+        "match-001",
+        "Licensed studio B-roll #42",
+      );
+    });
+
+    // Toggle licensing attestation checkbox, add note, and regenerate report
+    const licCheckbox = screen.getByRole("checkbox", {
+      name: /I have verified ownership or licensing/i,
+    });
+    await user.click(licCheckbox);
+    const licNoteInput = screen.getByLabelText("Licensing or ownership reference note");
+    await user.type(licNoteInput, "Receipt #99");
+    await user.click(screen.getByRole("button", { name: /Regenerate Report/i }));
+    await waitFor(() => {
+      expect(bridge.generateVideoReport).toHaveBeenCalledWith({
+        video_id: "vid-001",
+        include_pdf: true,
+        licensing_verified: true,
+        licensing_note: "Receipt #99",
+      });
+    });
+
+    // Export PDF and Markdown via native Save-As dialog
+    await user.click(screen.getByRole("button", { name: /Export PDF/i }));
+    await waitFor(() => {
+      expect(bridge.pickSaveReportPath).toHaveBeenCalledWith(
+        "kakapo-vg-report-Original_Reference_Footage.pdf",
+        "pdf",
+      );
+      expect(bridge.exportReportFile).toHaveBeenCalledWith({
+        report_id: "rep-001",
+        format: "pdf",
+        destination_path: "/Users/demo/Documents/kakapo-vg-report-Original_Reference_Footage.pdf",
+      });
+    });
+
+    await user.click(screen.getByRole("button", { name: /Export Markdown/i }));
+    await waitFor(() => {
+      expect(bridge.exportReportFile).toHaveBeenCalledWith({
+        report_id: "rep-001",
+        format: "markdown",
+        destination_path: "/Users/demo/Documents/kakapo-vg-report-Original_Reference_Footage.md",
+      });
+    });
+  });
+
+  it("launches Full Investigation Batch Scan from Video Scanner and manages Generated Reports in Scan History (M8)", async () => {
+    const bridge = createTestBridge();
+    setBridgeForTesting(bridge);
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const user = userEvent.setup();
+
+    render(<App queryClient={qc} />);
+
+    // Open Video Scanner -> enable Full Investigation Batch Scan in options and queue 2 files
+    await user.click(screen.getByRole("button", { name: /Video Scanner/i }));
+    await user.click(screen.getByRole("button", { name: /Options & manual file path/i }));
+    await user.click(screen.getByRole("switch", { name: /Full investigation batch scan/i }));
+    await user.click(screen.getByRole("button", { name: /Choose Files/i }));
+    await user.click(screen.getByRole("button", { name: /Inspect 2 Videos/i }));
+
+    await waitFor(() => {
+      expect(bridge.startBatchScan).toHaveBeenCalledWith({
+        video_ids: ["vid-001", "vid-001"],
+        extraction_mode: "scene",
+        profile: "balanced",
+        collection_id: undefined,
+        include_audio: true,
+        generate_report: true,
+        include_pdf: true,
+      });
+      expect(screen.getByText(/Full Investigation Batch Scan — Completed/i)).toBeInTheDocument();
+    });
+
+    // Open Scan History -> switch to Generated Reports tab, export, and delete archived report
+    await user.click(screen.getByRole("button", { name: /Scan History/i }));
+    await user.click(screen.getByRole("tab", { name: /Generated Reports/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Kakapo VG Investigation Report/i)).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("button", { name: /^Delete$/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Delete generated report\?/i)).toBeInTheDocument();
+    });
+    await user.click(screen.getByRole("button", { name: /^Delete Report$/i }));
+    await waitFor(() => {
+      expect(bridge.deleteReport).toHaveBeenCalledWith("rep-001");
     });
   });
 });

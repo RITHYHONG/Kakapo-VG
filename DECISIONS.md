@@ -90,3 +90,13 @@ All major architectural, model, runtime, licensing, and storage decisions are re
   2. **Require symmetric opposing matte bars with a sharp content-edge step** for border trimming (`detect_and_trim_borders`) so natural skies and smooth backdrops are never mistakenly clipped.
   3. **Align sparse multi-signal frame correspondences via iterative RANSAC diagonal line fitting (`0.65×–1.55×` speed) + monotonic DP chaining**, requiring `>= 2` supporting keyframes per segment and rejecting low-ZNCC hash collisions.
   4. **Persist visual, audio, and fused multimodal segments + separated `match_evidence` directly into existing SQLite tables** (`matches`, `match_segments`, `match_evidence`) with zero Alembic migration needed, exposing preliminary local match tiers while deferring formal configurable risk reports and PDF export to M8.
+
+---
+
+## ADR-011: Pure-Python ReportLab Offline PDF Export, Deterministic Risk Policy & Backend `batch_analyze`
+- **Status:** Accepted (M8, 2026-12-29)
+- **Context:** M8 requires deterministic, archivable offline PDF + Markdown investigation reports (embedding matched keyframe previews) across macOS `arm64` and Windows `x64`, transparent non-legal risk classification, and multi-video batch scanning within the 8 GB RAM baseline without adding heavy native rendering runtimes (Chromium/WeasyPrint/Cairo/Pango).
+- **Decision:**
+  1. **Use `reportlab` (`4.5.1`, BSD-3-Clause)** with PDF Base-14 typography (`Helvetica`/`Courier`) and Pillow JPEG thumbnails (capped at 6 evidence pairs), strictly XML-escaping all dynamic text, persisting PDFs inside `<data_dir>/artifacts/reports/{report_id}/report.pdf`, and exporting to user-selected paths via Rust's validated atomic Save-As command (`export_report_file` + `dialog:allow-save`) so Python never writes outside `<data_dir>`.
+  2. **Implement deterministic `risk-policy-v1`** explicitly mapping `0` searched references or unextracted media to `REVIEW_REQUIRED` (never false `LOW`), recording manual `matches.review_notes` and self-reported `licensing_verified` flags transparently without overriding similarity signals.
+  3. **Orchestrate multi-video batch scans in the backend (`POST /v1/scans/batch`, `job_type='batch_analyze'`)** running strictly sequentially (`1` clip at a time) through scenes/frames, visual embeddings, audio fingerprinting, temporal matching, and report generation with per-video error isolation, cooperative cancellation, and retry—requiring zero SQLite schema migrations.
