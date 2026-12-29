@@ -14,7 +14,7 @@ QUEUED
                     └─▶ DETECTING_SCENES        [M3 — Active]
                           └─▶ GENERATING_EMBEDDINGS   [M4 — Active]
                                 └─▶ ANALYZING_AUDIO         [M6]
-                                      └─▶ SEARCHING_REFERENCES    [M5]
+                                      └─▶ SEARCHING_REFERENCES    [M5 — Active]
                                             └─▶ MATCHING_SEGMENTS       [M7]
                                                   └─▶ GENERATING_REPORT       [M8]
                                                         └─▶ COMPLETED
@@ -44,7 +44,7 @@ Any active state ──▶ FAILED    (persisted error_code, error_message, recov
   - **High Accuracy (`high_accuracy`):** Dense `<= 1.0 s` sampling up to `1280px` long edge for detailed inspection.
 - Store frame dimensions, exact timestamp, `scene_id`, SHA-256, and disk pointer (`extracted_frames`).
 
-### Stage 3 — Multi-Layer Visual Similarity (M4 — Active; Vector Library Indexing in M5)
+### Stage 3 — Multi-Layer Visual Similarity & Reference Library Indexing (M4–M5 Active)
 1. **Exact File & Frame Match (M1/M4):** File SHA-256 and per-frame SHA-256 equality checks against `videos` and `extracted_frames`.
 2. **Perceptual Filtering (`perceptual-v1`, M4):** Computed automatically after keyframe extraction (and lazily backfilled for pre-M4 frames during comparison): 64-bit 2D-DCT `pHash`, 64-bit horizontal `dHash` (vectorized Hamming distance), and L2-normalized 128-bin (`8×4×4`) 3D HSV color histogram stored as compact `<f4` bytes (`512` bytes/frame) in `frame_fingerprints`.
 3. **AI Visual Embeddings (ONNX Runtime, M4):**
@@ -55,8 +55,11 @@ Any active state ──▶ FAILED    (persisted error_code, error_message, recov
    - **Single-Model Residency & Hardware Providers:** Loads at most one `InferenceSession` at a time (evicting + `gc.collect()` on switch or uninstall); selects `CoreMLExecutionProvider` (macOS Apple Silicon, `.mlmodelc` cache in `<data_dir>/models/cache/`) or `DmlExecutionProvider` (Windows DX12) with automatic `CPUExecutionProvider` fallback and `ort.disable_telemetry_events()`.
    - **Batching & External Binary Storage:** Profile-bounded micro-batches (`Eco: 4`, `Balanced: 8`, `Performance: 16`); unit-normalized `<f4` vectors written atomically to `artifacts/embeddings/{video_id}/{model_version_id}.bin` and indexed via offsets + deterministic 63-bit `vector_key` in `frame_embeddings`.
    - **Pairwise Multi-Layer Comparison (M4):** `POST /v1/videos/compare` evaluates separated exact, perceptual, HSV, and ONNX cosine signals across two local videos and surfaces side-by-side frame previews with timestamps and explicit non-legal limitation notices.
-4. **Vector Candidate Retrieval (M5):**
-   - Query local versioned **USearch** (`usearch`, Apache 2.0) cosine HNSW index (`top-K` per query frame) so runtime scales sub-linearly with library size (never `O(N×M)` brute force).
+4. **Vector Candidate Retrieval & Reference Library Indexing (M5 — Active):**
+   - **USearch Cosine HNSW Index (`usearch==2.26.6`, Apache-2.0):** Managed behind `VectorIndexBackend` in `engine/kakapo_vg_engine/indexing/`, persisted atomically to `artifacts/indexes/visual_{index_version_id}.usearch` with SHA-256 verification and `view=False` memory-safe loading (avoiding Windows file-lock hazards on atomic swaps).
+   - **Incremental Auto-Indexing:** Reference videos automatically index into the active `index_versions` snapshot after embedding generation (`videos.indexing_status = 'indexed'`); subsequent index requests skip unchanged embeddings/vectors unless `force=true`, and index rebuilds reuse persisted `.bin` embeddings without re-running ONNX inference.
+   - **Multi-Reference & Collection-Scoped Search (`POST /v1/library/search`):** Executes sub-linear batch vector search (`top-K` per query frame), filters to optional `reference_collections` membership, verifies each candidate reference across separated exact, perceptual, HSV, and AI cosine metrics, and falls back transparently to perceptual frame hashing when no ONNX model or vector index is installed yet.
+   - **Integrity, Backups & Recovery:** Supports on-demand SHA-256 + key-parity verification (`POST /v1/index/verify`), verified backups + manifests (`db/backups/indexes/`), startup corruption reconciliation, and one-click full index rebuilds (`POST /v1/index/rebuild`).
 
 ### Stage 4 — Transformation Robustness Strategy (M7)
 To detect transformed reused footage without blowing up false positives:

@@ -27,7 +27,7 @@ function createTestBridge(overrides?: Partial<KakapoVgBridge>): KakapoVgBridge {
     mime_type: "video/mp4",
     container_format: "mov,mp4,m4a,3gp,3g2,mj2",
     import_status: "imported",
-    indexing_status: "not_indexed",
+    indexing_status: "indexed",
     notes: "Owned studio clip — cleared for reuse",
     created_at: "2026-12-28T06:00:00Z",
     updated_at: "2026-12-28T06:00:00Z",
@@ -40,6 +40,8 @@ function createTestBridge(overrides?: Partial<KakapoVgBridge>): KakapoVgBridge {
     fingerprint_count: 2,
     embedding_count: 2,
     embedded_model_key: "siglip-base-patch16-224 (onnx_int8)",
+    indexed_model_version_id: "mv-siglip-int8",
+    collections: [{ id: "col-001", name: "Studio Masters" }],
     metadata: {
       duration_seconds: 94.5,
       width: 1920,
@@ -172,11 +174,104 @@ function createTestBridge(overrides?: Partial<KakapoVgBridge>): KakapoVgBridge {
     ...sampleVideo,
     id: "vid-002",
     role: "query" as const,
+    indexing_status: "not_indexed",
+    indexed_model_version_id: null,
+    collections: [],
     display_name: "Edited Draft Cut",
     original_filename: "edited_draft.mp4",
     source_path: "/Users/demo/Movies/edited_draft.mp4",
     sha256_checksum: "e".repeat(64),
     notes: "Edited cut for comparison",
+  };
+
+  const sampleCollection = {
+    id: "col-001",
+    name: "Studio Masters",
+    description: "Owned original studio clips",
+    video_count: 1,
+    created_at: "2026-12-28T06:00:00Z",
+    updated_at: "2026-12-28T06:00:00Z",
+  };
+
+  const sampleIndexStatus = {
+    health: "healthy",
+    active_index: {
+      id: "idx-001",
+      index_type: "visual_vector",
+      model_version_id: "mv-siglip-int8",
+      model_key: "siglip-base-patch16-224",
+      model_format: "onnx_int8",
+      schema_version: 1,
+      backend_engine: "usearch",
+      relative_path: "indexes/visual_idx-001.usearch",
+      entry_count: 6,
+      checksum_sha256: "f".repeat(64),
+      status: "active",
+      file_size_bytes: 32_768,
+      created_at: "2026-12-28T06:00:00Z",
+      updated_at: "2026-12-28T06:01:00Z",
+    },
+    all_indexes: [],
+    active_model_version_id: "mv-siglip-int8",
+    active_model_key: "siglip-base-patch16-224",
+    active_model_format: "onnx_int8",
+    total_reference_videos: 1,
+    indexed_reference_videos: 1,
+    stale_reference_videos: 0,
+    unindexed_reference_videos: 0,
+    total_indexed_vectors: 6,
+  };
+
+  const sampleLibrarySearch = {
+    query_video_id: "vid-002",
+    query_video_name: "Edited Draft Cut",
+    collection_id: null,
+    collection_name: null,
+    searched_reference_count: 1,
+    indexed_reference_count: 1,
+    index_version_id: "idx-001",
+    search_mode: "vector_index",
+    perceptual_algorithm_version: "perceptual-v1",
+    embedding_model_key: "siglip-base-patch16-224",
+    embedding_model_version_tag: "v1",
+    embedding_model_format: "onnx_int8",
+    matches: [
+      {
+        reference_video_id: "vid-001",
+        reference_video_name: "Original Reference Footage",
+        collections: [{ id: "col-001", name: "Studio Masters" }],
+        exact_file_match: false,
+        exact_frame_match_count: 0,
+        notable_pair_count: 1,
+        strong_visual_pair_count: 1,
+        max_phash_similarity: 0.9375,
+        max_dhash_similarity: 0.9219,
+        max_color_hist_similarity: 0.962,
+        max_clip_cosine: 0.953,
+        top_pairs: [
+          {
+            query_frame_id: "frame-001",
+            query_frame_index: 0,
+            query_timestamp_sec: 0,
+            target_frame_id: "frame-901",
+            target_frame_index: 1,
+            target_timestamp_sec: 18.5,
+            exact_frame_match: false,
+            phash_hamming: 4,
+            phash_similarity: 0.9375,
+            dhash_hamming: 5,
+            dhash_similarity: 0.9219,
+            color_hist_similarity: 0.962,
+            clip_cosine: 0.953,
+            signals: ["ai_visual", "perceptual_hash"],
+          },
+        ],
+      },
+    ],
+    limitations: [
+      "Searched strictly against 1 local reference video.",
+      "Visual similarity against local references does not establish copyright ownership, licensing, or legal clearance.",
+    ],
   };
 
   const sampleModel = {
@@ -254,13 +349,15 @@ function createTestBridge(overrides?: Partial<KakapoVgBridge>): KakapoVgBridge {
     frames_bytes: 512_000,
     previews_bytes: 1_048_576,
     embeddings_bytes: 16_384,
+    indexes_bytes: 32_768,
     models_bytes: 94_098_316,
     temp_bytes: 8_192,
-    total_bytes: 95_871_884,
+    total_bytes: 95_904_652,
     thumbnail_count: 1,
     extracted_frame_count: 2,
     preview_proxy_count: 1,
     embedding_count: 4,
+    indexed_vector_count: 6,
     temp_entry_count: 1,
   };
 
@@ -332,8 +429,10 @@ function createTestBridge(overrides?: Partial<KakapoVgBridge>): KakapoVgBridge {
       active_jobs: 0,
       potential_matches: 0,
       videos_requiring_review: 0,
-      index_health: "uninitialized",
-      active_index_count: 0,
+      index_health: "healthy",
+      active_index_count: 1,
+      indexed_reference_count: 1,
+      indexed_vector_count: 6,
       recent_jobs: [sampleJob],
       recent_videos: [sampleVideo],
     }),
@@ -343,7 +442,9 @@ function createTestBridge(overrides?: Partial<KakapoVgBridge>): KakapoVgBridge {
       exact_duplicate_of_video_ids: [],
     }),
     listVideos: vi.fn().mockResolvedValue({ items: [sampleVideo, secondVideo], total: 2 }),
-    getVideo: vi.fn().mockResolvedValue(sampleVideo),
+    getVideo: vi.fn().mockImplementation(async (videoId: string) =>
+      videoId === "vid-002" ? secondVideo : sampleVideo,
+    ),
     deleteVideo: vi.fn().mockResolvedValue({
       deleted_video_id: "vid-001",
       source_file_preserved: true,
@@ -476,6 +577,66 @@ function createTestBridge(overrides?: Partial<KakapoVgBridge>): KakapoVgBridge {
       current_step_message: "Generated 2 local visual embeddings.",
     }),
     compareVideos: vi.fn().mockResolvedValue(sampleComparison),
+    listCollections: vi.fn().mockResolvedValue({ items: [sampleCollection], total: 1 }),
+    createCollection: vi.fn().mockResolvedValue({
+      ...sampleCollection,
+      id: "col-002",
+      name: "Client B-Roll",
+      video_count: 0,
+    }),
+    updateCollection: vi.fn().mockResolvedValue(sampleCollection),
+    deleteCollection: vi.fn().mockResolvedValue({
+      deleted_collection_id: "col-001",
+      videos_preserved: true,
+    }),
+    addVideoToCollection: vi.fn().mockResolvedValue({
+      collection_id: "col-001",
+      video_id: "vid-001",
+      member: true,
+    }),
+    removeVideoFromCollection: vi.fn().mockResolvedValue({
+      collection_id: "col-001",
+      video_id: "vid-001",
+      member: false,
+    }),
+    getIndexStatus: vi.fn().mockResolvedValue(sampleIndexStatus),
+    verifyIndex: vi.fn().mockResolvedValue({
+      healthy: true,
+      status: "active",
+      index_version_id: "idx-001",
+      checksum_valid: true,
+      loadable: true,
+      expected_vector_count: 6,
+      actual_vector_count: 6,
+      missing_key_count: 0,
+      orphan_key_count: 0,
+      issues: [],
+    }),
+    backupIndex: vi.fn().mockResolvedValue({
+      index_version_id: "idx-001",
+      backup_path: "/tmp/kakapo-vg/db/backups/indexes/visual_2026.usearch",
+      manifest_path: "/tmp/kakapo-vg/db/backups/indexes/visual_2026.manifest.json",
+      size_bytes: 32_768,
+      checksum_sha256: "f".repeat(64),
+      entry_count: 6,
+      created_at: "2026-12-28T06:10:00Z",
+    }),
+    rebuildIndex: vi.fn().mockResolvedValue({
+      ...sampleJob,
+      id: "job-rebuild-001",
+      video_id: null,
+      job_type: "reindex_library",
+      status: "COMPLETED" as const,
+      current_step_message: "Rebuilt local vector index (1 references, 6 vectors).",
+    }),
+    indexReferenceVideo: vi.fn().mockResolvedValue({
+      ...sampleJob,
+      id: "job-index-001",
+      job_type: "index_reference",
+      status: "COMPLETED" as const,
+      current_step_message: "Indexed 2 visual vectors for reference clip.",
+    }),
+    searchReferenceLibrary: vi.fn().mockResolvedValue(sampleLibrarySearch),
     ...overrides,
   };
 }
@@ -490,6 +651,8 @@ afterEach(() => {
     libraryViewMode: "table",
     librarySearch: "",
     libraryRoleFilter: "all",
+    libraryCollectionFilter: "all",
+    libraryDuplicatesOnly: false,
     historyStatusFilter: "all",
     diagnosticsOpen: false,
     pendingDroppedPaths: [],
@@ -660,6 +823,8 @@ describe("Kakapo VG Studio Monochrome desktop interface (M1–M2)", () => {
       fingerprint_count: 0,
       embedding_count: 0,
       embedded_model_key: null,
+      indexed_model_version_id: null,
+      collections: [],
       metadata: null,
     };
 
@@ -790,7 +955,7 @@ describe("Kakapo VG Studio Monochrome desktop interface (M1–M2)", () => {
     // Analysis Results displays Visual AI signals, triggers on-demand embedding, and runs pairwise comparison
     await user.click(screen.getByRole("button", { name: /Analysis Results/i }));
     await waitFor(() => {
-      expect(screen.getByText("Compare Against Local Video")).toBeInTheDocument();
+      expect(screen.getByText("Visual Similarity Search")).toBeInTheDocument();
       expect(screen.getByText("siglip-base-patch16-224 (onnx_int8)")).toBeInTheDocument();
     });
 
@@ -799,6 +964,7 @@ describe("Kakapo VG Studio Monochrome desktop interface (M1–M2)", () => {
       expect(bridge.embedVideoFrames).toHaveBeenCalledWith({ video_id: "vid-001" });
     });
 
+    await user.click(screen.getByRole("button", { name: /Compare Single Video/i }));
     await user.click(screen.getByRole("button", { name: /Compare Visually/i }));
     await waitFor(() => {
       expect(bridge.compareVideos).toHaveBeenCalledWith({
@@ -809,6 +975,81 @@ describe("Kakapo VG Studio Monochrome desktop interface (M1–M2)", () => {
       expect(screen.getByText(/AI Cosine 0\.941/)).toBeInTheDocument();
       expect(screen.getByText(/pHash 0\.938 \(H=4\/64\)/)).toBeInTheDocument();
       expect(screen.getByText(/00:12\.5/)).toBeInTheDocument();
+    });
+  });
+
+  it("manages Reference Collections, Vector Index Health, and multi-reference Library Search (M5)", async () => {
+    const bridge = createTestBridge();
+    setBridgeForTesting(bridge);
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const user = userEvent.setup();
+
+    render(<App queryClient={qc} />);
+
+    // Dashboard shows live indexed reference & vector count
+    await waitFor(() => {
+      expect(screen.getByText("1 indexed · 6 vectors")).toBeInTheDocument();
+    });
+
+    // Reference Library displays Vector Index Health bar, collections, Verify, Backup & Rebuild
+    await user.click(screen.getByRole("button", { name: /Reference Library/i }));
+    await waitFor(() => {
+      expect(screen.getByText("Local Vector Index")).toBeInTheDocument();
+      expect(screen.getByText("Index healthy")).toBeInTheDocument();
+      expect(screen.getByText("1/1 references indexed")).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("button", { name: /^Verify$/i }));
+    await waitFor(() => {
+      expect(bridge.verifyIndex).toHaveBeenCalledTimes(1);
+      expect(screen.getByText(/Integrity verified \(6 vectors/i)).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("button", { name: /^Backup$/i }));
+    await waitFor(() => {
+      expect(bridge.backupIndex).toHaveBeenCalledTimes(1);
+    });
+
+    await user.click(screen.getByRole("button", { name: /Rebuild Index/i }));
+    await waitFor(() => {
+      expect(bridge.rebuildIndex).toHaveBeenCalledWith({ embed_missing: true });
+    });
+
+    // Per-clip Reindex button triggers incremental/forced reference indexing
+    await user.click(screen.getByRole("button", { name: /Reindex Original Reference Footage/i }));
+    await waitFor(() => {
+      expect(bridge.indexReferenceVideo).toHaveBeenCalledWith({
+        video_id: "vid-001",
+        force: true,
+      });
+    });
+
+    // Manage Collections dialog creates a new collection
+    await user.click(screen.getByRole("button", { name: /Manage Collections/i }));
+    const colInput = await screen.findByLabelText("New collection name");
+    await user.type(colInput, "Client B-Roll");
+    await user.click(screen.getByRole("button", { name: /^Create$/i }));
+    await waitFor(() => {
+      expect(bridge.createCollection).toHaveBeenCalledWith({
+        name: "Client B-Roll",
+        description: undefined,
+      });
+    });
+    await user.keyboard("{Escape}");
+
+    // Clicking Edited Draft Cut in Library opens Analysis Results in Search Reference Library mode
+    await user.click(screen.getByRole("button", { name: "Edited Draft Cut" }));
+    const searchBtn = await screen.findByRole("button", { name: /Search Library/i });
+    await user.click(searchBtn);
+    await waitFor(() => {
+      expect(bridge.searchReferenceLibrary).toHaveBeenCalledWith({
+        query_video_id: "vid-002",
+        collection_id: undefined,
+        max_results: 15,
+        max_pairs_per_video: 6,
+      });
+      expect(screen.getByText(/AI Cosine 0\.953/)).toBeInTheDocument();
+      expect(screen.getByText(/00:18\.5/)).toBeInTheDocument();
     });
   });
 });

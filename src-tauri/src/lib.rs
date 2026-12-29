@@ -82,6 +82,18 @@ pub fn run() {
             commands::delete_model,
             commands::embed_video_frames,
             commands::compare_videos,
+            commands::list_collections,
+            commands::create_collection,
+            commands::update_collection,
+            commands::delete_collection,
+            commands::add_video_to_collection,
+            commands::remove_video_from_collection,
+            commands::get_index_status,
+            commands::verify_index,
+            commands::backup_index,
+            commands::rebuild_index,
+            commands::index_reference_video,
+            commands::search_reference_library,
         ])
         .build(tauri::generate_context!())
         .expect("Failed to build Kakapo VG desktop application");

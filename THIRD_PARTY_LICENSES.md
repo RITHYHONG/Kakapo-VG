@@ -21,7 +21,7 @@ This document tracks licenses and redistribution obligations for all approved ru
 | PySceneDetect (`scenedetect==0.7.4`, active M3) | Python | BSD-3-Clause | Permitted | Installed in `engine/uv.lock`; retain copyright notice & disclaimer |
 | ONNX Runtime (`onnxruntime==1.32.0` / `onnxruntime-directml==1.24.4`, active M4) | Python / C++ | MIT | Permitted | Installed in `engine/uv.lock` with platform markers; telemetry disabled via `disable_telemetry_events()` |
 | HTTPX (`httpx`, active M4) | Python | BSD-3-Clause | Permitted | Runtime streaming HTTPS model downloads only (explicit user action, host allowlisted) |
-| USearch (`usearch`, M5) | Python / C++ | Apache-2.0 | Permitted | Retain Apache 2.0 notice |
+| USearch (`usearch==2.26.6`, `numkong==7.8.7`, active M5) | Python / C++ | Apache-2.0 | Permitted | Installed in `engine/uv.lock`; retain Apache 2.0 notice |
 
 ---
 

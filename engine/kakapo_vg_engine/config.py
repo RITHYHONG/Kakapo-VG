@@ -129,6 +129,7 @@ class EngineConfig:
             self.data_dir,
             self.db_dir,
             self.backup_dir,
+            self.backup_dir / "indexes",
             self.artifacts_dir,
             self.artifacts_dir / "thumbnails",
             self.artifacts_dir / "frames",

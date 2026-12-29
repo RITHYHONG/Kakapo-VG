@@ -612,6 +612,10 @@ export function SettingsView() {
                     value={formatBytes(storage.embeddings_bytes)}
                   />
                   <InfoRow
+                    label={`Vector Indexes (${storage.indexed_vector_count} vectors)`}
+                    value={formatBytes(storage.indexes_bytes)}
+                  />
+                  <InfoRow
                     label="Visual AI Models"
                     value={formatBytes(storage.models_bytes)}
                   />

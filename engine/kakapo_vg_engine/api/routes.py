@@ -21,8 +21,14 @@ from kakapo_vg_engine.contracts.schemas import (
     ApiEnvelope,
     ApiError,
     BackupData,
+    CollectionDeleteData,
+    CollectionListData,
+    CollectionMembershipData,
+    CollectionRefDTO,
+    CollectionVideoRequest,
     CompareVideosRequest,
     ComparisonSummaryDTO,
+    CreateCollectionRequest,
     DashboardStatsData,
     DeleteVideoData,
     DetectScenesRequest,
@@ -33,16 +39,25 @@ from kakapo_vg_engine.contracts.schemas import (
     ExtractFramesRequest,
     FrameMatchPairDTO,
     HealthData,
+    IndexBackupData,
+    IndexStatusData,
+    IndexVerifyData,
+    IndexVersionDTO,
+    IndexVideoRequest,
     JobListData,
     JobRecordDTO,
     JobStatus,
     JobType,
+    LibrarySearchData,
+    LibrarySearchRequest,
+    LibraryVideoMatchDTO,
     ModelCancelData,
     ModelDeleteData,
     ModelImportRequest,
     ModelListData,
     ModelVersionDTO,
     ProcessingProfile,
+    RebuildIndexRequest,
     ResolvedMediaData,
     RetryJobData,
     SceneListData,
@@ -52,6 +67,7 @@ from kakapo_vg_engine.contracts.schemas import (
     StorageCleanupData,
     StorageCleanupRequest,
     StorageSummaryData,
+    UpdateCollectionRequest,
     VideoComparisonData,
     VideoImportData,
     VideoImportRequest,
@@ -63,6 +79,7 @@ from kakapo_vg_engine.contracts.schemas import (
 from kakapo_vg_engine.db import repository
 from kakapo_vg_engine.db.engine import backup_sqlite_database
 from kakapo_vg_engine.db.models import ModelVersion, ScanJob, Video
+from kakapo_vg_engine.indexing.manager import IndexManagerError, VisualIndexManager
 from kakapo_vg_engine.jobs.lifecycle import JobManager
 from kakapo_vg_engine.jobs.worker import BackgroundJobWorker
 from kakapo_vg_engine.media.ffmpeg import MediaProcessingError, generate_video_thumbnail
@@ -377,6 +394,7 @@ def create_router(
     job_worker: BackgroundJobWorker,
     model_manager: ModelManager,
     embedder: OnnxVisualEmbedder,
+    index_manager: VisualIndexManager,
     recovered_job_count: int,
     shutdown_callback: Any | None = None,
 ) -> APIRouter:
@@ -488,13 +506,21 @@ def create_router(
     def list_videos(
         request: Request,
         role: Annotated[VideoRole | None, Query()] = None,
+        collection_id: Annotated[str | None, Query(max_length=64)] = None,
+        duplicates_only: Annotated[bool, Query()] = False,
         search: Annotated[str | None, Query(max_length=256)] = None,
         limit: Annotated[int, Query(ge=1, le=500)] = 100,
         offset: Annotated[int, Query(ge=0)] = 0,
     ) -> dict[str, Any]:
         with session_factory() as session:
             items, total = repository.list_videos(
-                session, role=role, search=search, limit=limit, offset=offset
+                session,
+                role=role,
+                collection_id=collection_id,
+                duplicates_only=duplicates_only,
+                search=search,
+                limit=limit,
+                offset=offset,
             )
         return _ok(request, "video.list", VideoListData(items=items, total=total))
 
@@ -515,6 +541,7 @@ def create_router(
     @router.delete("/videos/{video_id}")
     def delete_video(request: Request, video_id: str) -> Any:
         with session_factory() as session:
+            index_manager.remove_video_vectors(session, video_id)
             deleted = repository.delete_video(session, video_id)
         if not deleted:
             return _fail(
@@ -1052,6 +1079,7 @@ def create_router(
                 retryable=exc.retryable,
             )
         with session_factory() as session:
+            repository.reconcile_reference_staleness_for_model(session, model_version_id)
             listing = _build_model_list(session)
         return _ok(request, "models.activate", listing)
 
@@ -1074,6 +1102,408 @@ def create_router(
             "models.delete",
             ModelDeleteData(deleted_model_version_id=model_version_id, freed_bytes=freed),
         )
+
+    @router.get("/collections")
+    def list_collections(request: Request) -> dict[str, Any]:
+        with session_factory() as session:
+            items = repository.list_collections(session)
+        return _ok(
+            request,
+            "collections.list",
+            CollectionListData(items=items, total=len(items)),
+        )
+
+    @router.post("/collections")
+    def create_collection(request: Request, payload: CreateCollectionRequest) -> Any:
+        with session_factory() as session:
+            try:
+                created = repository.create_collection(
+                    session, name=payload.name, description=payload.description
+                )
+            except ValueError as exc:
+                return _fail(
+                    request,
+                    "collections.create",
+                    status_code=409,
+                    code="COLLECTION_CONFLICT",
+                    message=str(exc),
+                )
+        return _ok(request, "collections.create", created)
+
+    @router.patch("/collections/{collection_id}")
+    def update_collection(
+        request: Request, collection_id: str, payload: UpdateCollectionRequest
+    ) -> Any:
+        with session_factory() as session:
+            try:
+                updated = repository.update_collection(
+                    session,
+                    collection_id,
+                    name=payload.name,
+                    description=payload.description,
+                )
+            except ValueError as exc:
+                return _fail(
+                    request,
+                    "collections.update",
+                    status_code=409,
+                    code="COLLECTION_CONFLICT",
+                    message=str(exc),
+                )
+        if updated is None:
+            return _fail(
+                request,
+                "collections.update",
+                status_code=404,
+                code="COLLECTION_NOT_FOUND",
+                message="Requested reference collection does not exist.",
+            )
+        return _ok(request, "collections.update", updated)
+
+    @router.delete("/collections/{collection_id}")
+    def delete_collection(request: Request, collection_id: str) -> Any:
+        with session_factory() as session:
+            deleted = repository.delete_collection(session, collection_id)
+        if not deleted:
+            return _fail(
+                request,
+                "collections.delete",
+                status_code=404,
+                code="COLLECTION_NOT_FOUND",
+                message="Requested reference collection does not exist.",
+            )
+        return _ok(
+            request,
+            "collections.delete",
+            CollectionDeleteData(deleted_collection_id=collection_id, videos_preserved=True),
+        )
+
+    @router.post("/collections/{collection_id}/videos")
+    def add_video_to_collection(
+        request: Request, collection_id: str, payload: CollectionVideoRequest
+    ) -> Any:
+        with session_factory() as session:
+            try:
+                repository.add_video_to_collection(
+                    session, collection_id=collection_id, video_id=payload.video_id
+                )
+            except KeyError as exc:
+                code = str(exc.args[0]) if exc.args else "NOT_FOUND"
+                msg = (
+                    "Requested reference collection does not exist."
+                    if code == "COLLECTION_NOT_FOUND"
+                    else "Requested video record does not exist."
+                )
+                return _fail(
+                    request,
+                    "collections.add_video",
+                    status_code=404,
+                    code=code,
+                    message=msg,
+                )
+        return _ok(
+            request,
+            "collections.add_video",
+            CollectionMembershipData(
+                collection_id=collection_id, video_id=payload.video_id, member=True
+            ),
+        )
+
+    @router.delete("/collections/{collection_id}/videos/{video_id}")
+    def remove_video_from_collection(
+        request: Request, collection_id: str, video_id: str
+    ) -> Any:
+        with session_factory() as session:
+            repository.remove_video_from_collection(
+                session, collection_id=collection_id, video_id=video_id
+            )
+        return _ok(
+            request,
+            "collections.remove_video",
+            CollectionMembershipData(
+                collection_id=collection_id, video_id=video_id, member=False
+            ),
+        )
+
+    @router.get("/index/status")
+    def get_index_status(request: Request) -> dict[str, Any]:
+        with session_factory() as session:
+            report = index_manager.get_index_status(session)
+        active_dto = (
+            IndexVersionDTO(
+                id=report.active_index.id,
+                index_type=report.active_index.index_type,
+                model_version_id=report.active_index.model_version_id,
+                model_key=report.active_index.model_key,
+                model_format=report.active_index.model_format,
+                schema_version=report.active_index.schema_version,
+                backend_engine=report.active_index.backend_engine,
+                relative_path=report.active_index.relative_path,
+                entry_count=report.active_index.entry_count,
+                checksum_sha256=report.active_index.checksum_sha256,
+                status=report.active_index.status,
+                file_size_bytes=report.active_index.file_size_bytes,
+                created_at=report.active_index.created_at,
+                updated_at=report.active_index.updated_at,
+            )
+            if report.active_index is not None
+            else None
+        )
+        all_dtos = [
+            IndexVersionDTO(
+                id=item.id,
+                index_type=item.index_type,
+                model_version_id=item.model_version_id,
+                model_key=item.model_key,
+                model_format=item.model_format,
+                schema_version=item.schema_version,
+                backend_engine=item.backend_engine,
+                relative_path=item.relative_path,
+                entry_count=item.entry_count,
+                checksum_sha256=item.checksum_sha256,
+                status=item.status,
+                file_size_bytes=item.file_size_bytes,
+                created_at=item.created_at,
+                updated_at=item.updated_at,
+            )
+            for item in report.all_indexes
+        ]
+        return _ok(
+            request,
+            "index.status",
+            IndexStatusData(
+                health=report.health,
+                active_index=active_dto,
+                all_indexes=all_dtos,
+                active_model_version_id=report.active_model_version_id,
+                active_model_key=report.active_model_key,
+                active_model_format=report.active_model_format,
+                total_reference_videos=report.total_reference_videos,
+                indexed_reference_videos=report.indexed_reference_videos,
+                stale_reference_videos=report.stale_reference_videos,
+                unindexed_reference_videos=report.unindexed_reference_videos,
+                total_indexed_vectors=report.total_indexed_vectors,
+            ),
+        )
+
+    @router.post("/index/verify")
+    def verify_index(request: Request) -> dict[str, Any]:
+        with session_factory() as session:
+            rep = index_manager.verify_active_index(session)
+        return _ok(
+            request,
+            "index.verify",
+            IndexVerifyData(
+                healthy=rep.healthy,
+                status=rep.status,
+                index_version_id=rep.index_version_id,
+                checksum_valid=rep.checksum_valid,
+                loadable=rep.loadable,
+                expected_vector_count=rep.expected_vector_count,
+                actual_vector_count=rep.actual_vector_count,
+                missing_key_count=rep.missing_key_count,
+                orphan_key_count=rep.orphan_key_count,
+                issues=rep.issues,
+            ),
+        )
+
+    @router.post("/index/backup")
+    def backup_index(request: Request) -> Any:
+        with session_factory() as session:
+            try:
+                rep = index_manager.backup_active_index(session)
+            except IndexManagerError as exc:
+                status = 409 if exc.code in {"INDEX_UNINITIALIZED", "INDEX_CORRUPTED"} else 500
+                return _fail(
+                    request,
+                    "index.backup",
+                    status_code=status,
+                    code=exc.code,
+                    message=exc.message,
+                    retryable=exc.retryable,
+                )
+        return _ok(
+            request,
+            "index.backup",
+            IndexBackupData(
+                index_version_id=rep.index_version_id,
+                backup_path=rep.backup_path,
+                manifest_path=rep.manifest_path,
+                size_bytes=rep.size_bytes,
+                checksum_sha256=rep.checksum_sha256,
+                entry_count=rep.entry_count,
+                created_at=rep.created_at,
+            ),
+        )
+
+    @router.post("/videos/{video_id}/index")
+    def index_reference_video(
+        request: Request,
+        video_id: str,
+        payload: IndexVideoRequest | None = None,
+    ) -> Any:
+        _, corr_id = _request_ids(request)
+        req = payload or IndexVideoRequest()
+
+        with session_factory() as session:
+            video = session.get(Video, video_id)
+            if video is None:
+                return _fail(
+                    request,
+                    "video.index",
+                    status_code=404,
+                    code="VIDEO_NOT_FOUND",
+                    message="Requested video record does not exist.",
+                )
+            if video.role != VideoRole.REFERENCE.value:
+                return _fail(
+                    request,
+                    "video.index",
+                    status_code=400,
+                    code="NOT_A_REFERENCE_VIDEO",
+                    message="Only Reference Library videos can be indexed into the vector index.",
+                )
+            settings, _ = repository.get_settings(session)
+            profile = req.profile or ProcessingProfile(
+                str(settings.get("processing.profile", ProcessingProfile.BALANCED.value))
+            )
+            job = job_manager.create_job(
+                session,
+                job_type=JobType.INDEX_REFERENCE,
+                profile=profile,
+                correlation_id=corr_id,
+                video_id=video_id,
+                config={
+                    "task": "index_reference",
+                    "video_id": video_id,
+                    "model_version_id": req.model_version_id,
+                    "force": req.force,
+                },
+                initial_message=(
+                    "Queued full reference reindexing."
+                    if req.force
+                    else "Queued incremental reference indexing."
+                ),
+            )
+            job_dto = repository.get_job_with_events(session, job.id)
+            assert job_dto is not None
+
+        job_worker.enqueue_index_reference(job_dto.id)
+        return _ok(request, "video.index", job_dto)
+
+    @router.post("/index/rebuild")
+    def rebuild_index(
+        request: Request,
+        payload: RebuildIndexRequest | None = None,
+    ) -> Any:
+        _, corr_id = _request_ids(request)
+        req = payload or RebuildIndexRequest()
+
+        with session_factory() as session:
+            settings, _ = repository.get_settings(session)
+            profile = req.profile or ProcessingProfile(
+                str(settings.get("processing.profile", ProcessingProfile.BALANCED.value))
+            )
+            job = job_manager.create_job(
+                session,
+                job_type=JobType.REINDEX_LIBRARY,
+                profile=profile,
+                correlation_id=corr_id,
+                video_id=None,
+                config={
+                    "task": "reindex_library",
+                    "model_version_id": req.model_version_id,
+                    "embed_missing": req.embed_missing,
+                },
+                initial_message="Queued full local reference vector index rebuild.",
+            )
+            job_dto = repository.get_job_with_events(session, job.id)
+            assert job_dto is not None
+
+        job_worker.enqueue_rebuild_index(job_dto.id)
+        return _ok(request, "index.rebuild", job_dto)
+
+    @router.post("/library/search")
+    def search_library(request: Request, payload: LibrarySearchRequest) -> Any:
+        with session_factory() as session:
+            try:
+                res = index_manager.search_library(
+                    session,
+                    query_video_id=payload.query_video_id,
+                    collection_id=payload.collection_id,
+                    model_version_id=payload.model_version_id,
+                    top_k_per_frame=payload.top_k_per_frame,
+                    max_results=payload.max_results,
+                    max_pairs_per_video=payload.max_pairs_per_video,
+                )
+            except IndexManagerError as exc:
+                status = (
+                    404
+                    if exc.code in {"VIDEO_NOT_FOUND", "COLLECTION_NOT_FOUND"}
+                    else 400
+                )
+                return _fail(
+                    request,
+                    "library.search",
+                    status_code=status,
+                    code=exc.code,
+                    message=exc.message,
+                    retryable=exc.retryable,
+                )
+
+        dto = LibrarySearchData(
+            query_video_id=res.query_video_id,
+            query_video_name=res.query_video_name,
+            collection_id=res.collection_id,
+            collection_name=res.collection_name,
+            searched_reference_count=res.searched_reference_count,
+            indexed_reference_count=res.indexed_reference_count,
+            index_version_id=res.index_version_id,
+            search_mode=res.search_mode,
+            perceptual_algorithm_version=res.perceptual_algorithm_version,
+            embedding_model_key=res.embedding_model_key,
+            embedding_model_version_tag=res.embedding_model_version_tag,
+            embedding_model_format=res.embedding_model_format,
+            matches=[
+                LibraryVideoMatchDTO(
+                    reference_video_id=m.reference_video_id,
+                    reference_video_name=m.reference_video_name,
+                    collections=[
+                        CollectionRefDTO(id=cid, name=cname) for cid, cname in m.collections
+                    ],
+                    exact_file_match=m.exact_file_match,
+                    exact_frame_match_count=m.exact_frame_match_count,
+                    notable_pair_count=m.notable_pair_count,
+                    strong_visual_pair_count=m.strong_visual_pair_count,
+                    max_phash_similarity=m.max_phash_similarity,
+                    max_dhash_similarity=m.max_dhash_similarity,
+                    max_color_hist_similarity=m.max_color_hist_similarity,
+                    max_clip_cosine=m.max_clip_cosine,
+                    top_pairs=[
+                        FrameMatchPairDTO(
+                            query_frame_id=p.query_frame_id,
+                            query_frame_index=p.query_frame_index,
+                            query_timestamp_sec=p.query_timestamp_sec,
+                            target_frame_id=p.target_frame_id,
+                            target_frame_index=p.target_frame_index,
+                            target_timestamp_sec=p.target_timestamp_sec,
+                            exact_frame_match=p.exact_frame_match,
+                            phash_hamming=p.phash_hamming,
+                            phash_similarity=p.phash_similarity,
+                            dhash_hamming=p.dhash_hamming,
+                            dhash_similarity=p.dhash_similarity,
+                            color_hist_similarity=p.color_hist_similarity,
+                            clip_cosine=p.clip_cosine,
+                            signals=p.signals,
+                        )
+                        for p in m.top_pairs
+                    ],
+                )
+                for m in res.matches
+            ],
+            limitations=res.limitations,
+        )
+        return _ok(request, "library.search", dto)
 
     @router.get("/media/resolve/{kind}/{item_id}")
     def resolve_media(request: Request, kind: str, item_id: str) -> Any:
@@ -1279,7 +1709,29 @@ def create_router(
             task = str(cfg.get("task") or "import_metadata")
             profile = ProcessingProfile(original.profile)
 
-            if task in {"extract_frames", "detect_scenes", "preview_proxy", "embed_video"}:
+            if task == "reindex_library":
+                new_job = job_manager.create_job(
+                    session,
+                    job_type=JobType.REINDEX_LIBRARY,
+                    profile=profile,
+                    correlation_id=corr_id,
+                    video_id=None,
+                    config=cfg,
+                    retry_of_job_id=job_id,
+                    initial_message="Retrying full local reference vector index rebuild.",
+                )
+                new_job_dto = repository.get_job_with_events(session, new_job.id)
+                assert new_job_dto is not None
+                job_worker.enqueue_rebuild_index(new_job_dto.id)
+                return _ok(request, "job.retry", RetryJobData(job=new_job_dto, video=None))
+
+            if task in {
+                "extract_frames",
+                "detect_scenes",
+                "preview_proxy",
+                "embed_video",
+                "index_reference",
+            }:
                 video_id = str(cfg.get("video_id") or original.video_id or "")
                 video_dto = repository.get_video(session, video_id) if video_id else None
                 if video_dto is None:
@@ -1295,6 +1747,7 @@ def create_router(
                     "extract_frames": "Retrying local keyframe extraction.",
                     "preview_proxy": "Retrying local preview proxy generation.",
                     "embed_video": "Retrying local visual AI embedding generation.",
+                    "index_reference": "Retrying local reference video indexing.",
                 }
                 retry_msg = retry_msg_map[task]
                 new_job = job_manager.create_job(
@@ -1316,6 +1769,8 @@ def create_router(
                     job_worker.enqueue_extract_frames(new_job_dto.id)
                 elif task == "embed_video":
                     job_worker.enqueue_embed_video(new_job_dto.id)
+                elif task == "index_reference":
+                    job_worker.enqueue_index_reference(new_job_dto.id)
                 else:
                     job_worker.enqueue_preview_proxy(new_job_dto.id)
 
@@ -1415,6 +1870,7 @@ def create_router(
         cancelled = job_manager.cancel_all_active_jobs(reason="Graceful engine shutdown.")
         model_manager.shutdown()
         embedder.unload()
+        index_manager.close()
         if shutdown_callback is not None:
             threading.Timer(0.05, shutdown_callback).start()
         return _ok(

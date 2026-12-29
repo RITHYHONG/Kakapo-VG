@@ -26,11 +26,11 @@ Implementation strictly follows sequential milestone verification. **No mileston
 - **Scope:** ONNX Runtime model manager with SHA-256 verification (`model_registry`/`model_versions`), SigLIP Base (`INT8`/`FP16`, Apache-2.0) and OpenCLIP ViT-B/32 (`FP32`, MIT) vision-only ONNX inference (CoreML/DirectML + CPU fallback), air-gapped `.onnx` import, perceptual hashing (`pHash`/`dHash`/128-bin HSV histograms), disk-backed binary `.bin` embedding storage (`frame_embeddings`), and side-by-side pairwise visual comparison UI.
 - **Acceptance:** Detects known visual matches between two local videos with separated metrics and verified offline tests across Python, React, and Rust.
 
-### M5 — Reference Library *(Next Milestone)*
-- **Scope:** Versioned USearch vector index (`index_versions`), reference collections (`reference_collections`/`collection_videos`), incremental indexing (skip unchanged SHA-256 + model version), duplicate import detection, index integrity check, backup, and rebuild.
-- **Acceptance:** Query video searches cleanly against a multi-video local reference library with sub-linear retrieval latency and crash-safe index recovery.
+### M5 — Reference Library *(Verified)*
+- **Scope:** Versioned USearch vector index (`index_versions`, swappable `VectorIndexBackend`), reference collections (`reference_collections`/`collection_videos`), incremental indexing (skip unchanged vectors without regenerating embeddings), duplicate import filtering, index SHA-256 integrity verification, backup, corruption recovery rebuild, and multi-reference visual library search.
+- **Acceptance:** Query video searches cleanly against a multi-video local reference library (all references or scoped collection) with verified corruption recovery and zero data loss across Python, React, and Rust.
 
-### M6 — Audio Intelligence
+### M6 — Audio Intelligence *(Next Milestone)*
 - **Scope:** FFmpeg mono PCM extraction, Chromaprint sub-fingerprint generation (`audio_assets`/`audio_fingerprints`), local offline inverted index & offset-delta alignment, local audio reference library management.
 - **Acceptance:** Accurately identifies reused/matching audio segments against indexed local audio/video references with aligned timestamps, completely offline.
 

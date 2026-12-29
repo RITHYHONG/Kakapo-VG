@@ -12,6 +12,8 @@ interface AppStoreState {
   libraryViewMode: LibraryViewMode;
   librarySearch: string;
   libraryRoleFilter: "all" | VideoRole;
+  libraryCollectionFilter: string;
+  libraryDuplicatesOnly: boolean;
   historyStatusFilter: string;
   diagnosticsOpen: boolean;
   pendingDroppedPaths: string[];
@@ -23,6 +25,8 @@ interface AppStoreState {
   setLibraryViewMode: (mode: LibraryViewMode) => void;
   setLibrarySearch: (search: string) => void;
   setLibraryRoleFilter: (role: "all" | VideoRole) => void;
+  setLibraryCollectionFilter: (collectionId: string) => void;
+  setLibraryDuplicatesOnly: (duplicatesOnly: boolean) => void;
   setHistoryStatusFilter: (status: string) => void;
   setDiagnosticsOpen: (open: boolean) => void;
   queueDroppedPaths: (paths: string[]) => void;
@@ -42,6 +46,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   libraryViewMode: "table",
   librarySearch: "",
   libraryRoleFilter: "all",
+  libraryCollectionFilter: "all",
+  libraryDuplicatesOnly: false,
   historyStatusFilter: "all",
   diagnosticsOpen: false,
   pendingDroppedPaths: [],
@@ -75,6 +81,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   setLibraryViewMode: (libraryViewMode) => set({ libraryViewMode }),
   setLibrarySearch: (librarySearch) => set({ librarySearch }),
   setLibraryRoleFilter: (libraryRoleFilter) => set({ libraryRoleFilter }),
+  setLibraryCollectionFilter: (libraryCollectionFilter) => set({ libraryCollectionFilter }),
+  setLibraryDuplicatesOnly: (libraryDuplicatesOnly) => set({ libraryDuplicatesOnly }),
   setHistoryStatusFilter: (historyStatusFilter) => set({ historyStatusFilter }),
   setDiagnosticsOpen: (diagnosticsOpen) => set({ diagnosticsOpen }),
 

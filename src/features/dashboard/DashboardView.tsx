@@ -76,9 +76,13 @@ export function DashboardView() {
             label="Reference Clips"
             value={String(stats.total_reference_videos)}
             subtext={
-              stats.total_reference_videos === 0
-                ? "Add clips to compare against"
-                : "Available for local comparison"
+              stats.index_health === "corrupted"
+                ? "Index corrupted — rebuild in Library"
+                : stats.total_reference_videos === 0
+                  ? "Add clips to compare against"
+                  : stats.indexed_reference_count > 0
+                    ? `${stats.indexed_reference_count} indexed · ${stats.indexed_vector_count} vectors`
+                    : "Ready for local indexing"
             }
           />
           <SummaryCell

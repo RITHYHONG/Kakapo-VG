@@ -10,7 +10,13 @@ from sqlalchemy.orm import Session
 
 from kakapo_vg_engine.config import EngineConfig
 from kakapo_vg_engine.contracts.schemas import StorageCleanupData, StorageSummaryData
-from kakapo_vg_engine.db.models import ExtractedFrame, FrameEmbedding, Video, VideoAsset
+from kakapo_vg_engine.db.models import (
+    ExtractedFrame,
+    FrameEmbedding,
+    IndexVersion,
+    Video,
+    VideoAsset,
+)
 
 
 def _dir_usage(directory: Path) -> tuple[int, int]:
@@ -37,6 +43,7 @@ def compute_storage_summary(config: EngineConfig, session: Session) -> StorageSu
     frames_bytes, _ = _dir_usage(config.artifacts_dir / "frames")
     previews_bytes, _ = _dir_usage(config.artifacts_dir / "previews")
     embeddings_bytes, _ = _dir_usage(config.artifacts_dir / "embeddings")
+    indexes_bytes, _ = _dir_usage(config.artifacts_dir / "indexes")
     models_bytes, _ = _dir_usage(config.models_dir)
     temp_bytes, temp_entry_count = _dir_usage(config.temp_dir)
 
@@ -54,6 +61,15 @@ def compute_storage_summary(config: EngineConfig, session: Session) -> StorageSu
     )
     extracted_frame_count = int(session.scalar(select(func.count(ExtractedFrame.id))) or 0)
     embedding_count = int(session.scalar(select(func.count(FrameEmbedding.id))) or 0)
+    indexed_vector_count = int(
+        session.scalar(
+            select(func.coalesce(func.sum(IndexVersion.entry_count), 0)).where(
+                IndexVersion.index_type == "visual_vector",
+                IndexVersion.status == "active",
+            )
+        )
+        or 0
+    )
 
     total_bytes = (
         db_bytes
@@ -61,6 +77,7 @@ def compute_storage_summary(config: EngineConfig, session: Session) -> StorageSu
         + frames_bytes
         + previews_bytes
         + embeddings_bytes
+        + indexes_bytes
         + models_bytes
         + temp_bytes
     )
@@ -71,6 +88,7 @@ def compute_storage_summary(config: EngineConfig, session: Session) -> StorageSu
         frames_bytes=frames_bytes,
         previews_bytes=previews_bytes,
         embeddings_bytes=embeddings_bytes,
+        indexes_bytes=indexes_bytes,
         models_bytes=models_bytes,
         temp_bytes=temp_bytes,
         total_bytes=total_bytes,
@@ -78,6 +96,7 @@ def compute_storage_summary(config: EngineConfig, session: Session) -> StorageSu
         extracted_frame_count=extracted_frame_count,
         preview_proxy_count=preview_proxy_count,
         embedding_count=embedding_count,
+        indexed_vector_count=indexed_vector_count,
         temp_entry_count=temp_entry_count,
     )
 

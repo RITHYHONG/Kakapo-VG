@@ -12,6 +12,8 @@ from sqlalchemy.orm import Session, selectinload
 from kakapo_vg_engine.config import DEFAULT_SETTINGS
 from kakapo_vg_engine.contracts.schemas import (
     TERMINAL_JOB_STATUSES,
+    CollectionRefDTO,
+    CollectionSummaryDTO,
     DashboardStatsData,
     ExtractedFrameDTO,
     JobEventDTO,
@@ -28,6 +30,7 @@ from kakapo_vg_engine.contracts.schemas import (
 )
 from kakapo_vg_engine.db.models import (
     ApplicationSetting,
+    CollectionVideo,
     ExtractedFrame,
     FrameEmbedding,
     FrameFingerprint,
@@ -35,6 +38,7 @@ from kakapo_vg_engine.db.models import (
     Match,
     ModelRegistry,
     ModelVersion,
+    ReferenceCollection,
     ScanJob,
     Scene,
     Video,
@@ -148,6 +152,8 @@ def _to_video_dto(
     fingerprint_count: int = 0,
     embedding_count: int = 0,
     embedded_model_key: str | None = None,
+    indexed_model_version_id: str | None = None,
+    collections: list[CollectionRefDTO] | None = None,
 ) -> VideoRecordDTO:
     meta = video.video_metadata
     native_supported = (
@@ -187,6 +193,8 @@ def _to_video_dto(
         fingerprint_count=fingerprint_count,
         embedding_count=embedding_count,
         embedded_model_key=embedded_model_key,
+        indexed_model_version_id=indexed_model_version_id,
+        collections=collections or [],
     )
 
 
@@ -216,9 +224,11 @@ def _video_enrichment_maps(
     dict[str, int],
     dict[str, int],
     dict[str, str],
+    dict[str, str],
+    dict[str, list[CollectionRefDTO]],
 ]:
     if not video_ids:
-        return set(), set(), {}, {}, {}, {}, {}
+        return set(), set(), {}, {}, {}, {}, {}, {}, {}
     asset_rows = session.execute(
         select(VideoAsset.video_id, VideoAsset.asset_type).where(
             VideoAsset.video_id.in_(video_ids),
@@ -297,7 +307,48 @@ def _video_enrichment_maps(
             if active_model_ver_id and mv_id == active_model_ver_id:
                 emb_is_active.add(vid)
 
-    return thumb_ids, proxy_ids, frame_counts, scene_counts, fp_counts, emb_counts, emb_model_keys
+    indexed_mv_rows = session.execute(
+        select(ExtractedFrame.video_id, FrameEmbedding.model_version_id)
+        .join(FrameEmbedding, FrameEmbedding.frame_id == ExtractedFrame.id)
+        .join(IndexVersion, IndexVersion.id == FrameEmbedding.index_version_id)
+        .where(
+            ExtractedFrame.video_id.in_(video_ids),
+            IndexVersion.status == "active",
+        )
+        .distinct()
+    ).all()
+    indexed_mv_map: dict[str, str] = {}
+    for vid, mv_id in indexed_mv_rows:
+        if vid not in indexed_mv_map or (active_model_ver_id and mv_id == active_model_ver_id):
+            indexed_mv_map[str(vid)] = str(mv_id)
+
+    col_rows = session.execute(
+        select(
+            CollectionVideo.video_id,
+            ReferenceCollection.id,
+            ReferenceCollection.name,
+        )
+        .join(ReferenceCollection, ReferenceCollection.id == CollectionVideo.collection_id)
+        .where(CollectionVideo.video_id.in_(video_ids))
+        .order_by(ReferenceCollection.name.asc())
+    ).all()
+    collections_map: dict[str, list[CollectionRefDTO]] = {}
+    for vid, cid, cname in col_rows:
+        collections_map.setdefault(str(vid), []).append(
+            CollectionRefDTO(id=str(cid), name=str(cname))
+        )
+
+    return (
+        thumb_ids,
+        proxy_ids,
+        frame_counts,
+        scene_counts,
+        fp_counts,
+        emb_counts,
+        emb_model_keys,
+        indexed_mv_map,
+        collections_map,
+    )
 
 
 def to_job_dto(
@@ -425,6 +476,8 @@ def list_videos(
     session: Session,
     *,
     role: VideoRole | None = None,
+    collection_id: str | None = None,
+    duplicates_only: bool = False,
     search: str | None = None,
     limit: int = 100,
     offset: int = 0,
@@ -435,6 +488,22 @@ def list_videos(
     if role is not None:
         stmt = stmt.where(Video.role == role.value)
         count_stmt = count_stmt.where(Video.role == role.value)
+
+    if collection_id and collection_id.strip():
+        col_subq = select(CollectionVideo.video_id).where(
+            CollectionVideo.collection_id == collection_id.strip()
+        )
+        stmt = stmt.where(Video.id.in_(col_subq))
+        count_stmt = count_stmt.where(Video.id.in_(col_subq))
+
+    if duplicates_only:
+        dup_sha_subq = (
+            select(Video.sha256_checksum)
+            .group_by(Video.sha256_checksum)
+            .having(func.count(Video.id) > 1)
+        )
+        stmt = stmt.where(Video.sha256_checksum.in_(dup_sha_subq))
+        count_stmt = count_stmt.where(Video.sha256_checksum.in_(dup_sha_subq))
 
     if search and search.strip():
         pattern = f"%{search.strip()}%"
@@ -461,6 +530,8 @@ def list_videos(
         fp_counts,
         emb_counts,
         emb_model_keys,
+        indexed_mv_map,
+        collections_map,
     ) = _video_enrichment_maps(session, [v.id for v in rows])
     items = [
         _to_video_dto(
@@ -473,6 +544,8 @@ def list_videos(
             fingerprint_count=fp_counts.get(v.id, 0),
             embedding_count=emb_counts.get(v.id, 0),
             embedded_model_key=emb_model_keys.get(v.id),
+            indexed_model_version_id=indexed_mv_map.get(v.id),
+            collections=collections_map.get(v.id, []),
         )
         for v in rows
     ]
@@ -502,6 +575,8 @@ def get_video(session: Session, video_id: str) -> VideoRecordDTO | None:
         fp_counts,
         emb_counts,
         emb_model_keys,
+        indexed_mv_map,
+        collections_map,
     ) = _video_enrichment_maps(session, [video.id])
     return _to_video_dto(
         video,
@@ -513,6 +588,8 @@ def get_video(session: Session, video_id: str) -> VideoRecordDTO | None:
         fingerprint_count=fp_counts.get(video.id, 0),
         embedding_count=emb_counts.get(video.id, 0),
         embedded_model_key=emb_model_keys.get(video.id),
+        indexed_model_version_id=indexed_mv_map.get(video.id),
+        collections=collections_map.get(video.id, []),
     )
 
 
@@ -1030,6 +1107,24 @@ def get_dashboard_stats(session: Session) -> DashboardStatsData:
         )
         or 0
     )
+    indexed_reference_count = int(
+        session.scalar(
+            select(func.count(Video.id)).where(
+                Video.role == VideoRole.REFERENCE.value,
+                Video.indexing_status == "indexed",
+            )
+        )
+        or 0
+    )
+    indexed_vector_count = int(
+        session.scalar(
+            select(func.coalesce(func.sum(IndexVersion.entry_count), 0)).where(
+                IndexVersion.index_type == "visual_vector",
+                IndexVersion.status == "active",
+            )
+        )
+        or 0
+    )
 
     if corrupted_index_count > 0:
         index_health = "corrupted"
@@ -1053,6 +1148,187 @@ def get_dashboard_stats(session: Session) -> DashboardStatsData:
         videos_requiring_review=videos_requiring_review,
         index_health=index_health,
         active_index_count=active_index_count,
+        indexed_reference_count=indexed_reference_count,
+        indexed_vector_count=indexed_vector_count,
         recent_jobs=recent_jobs,
         recent_videos=recent_videos,
     )
+
+
+def list_collections(session: Session) -> list[CollectionSummaryDTO]:
+    counts = {
+        str(cid): int(cnt)
+        for cid, cnt in session.execute(
+            select(CollectionVideo.collection_id, func.count(CollectionVideo.video_id)).group_by(
+                CollectionVideo.collection_id
+            )
+        ).all()
+    }
+    rows = list(
+        session.scalars(
+            select(ReferenceCollection).order_by(ReferenceCollection.name.asc())
+        ).all()
+    )
+    return [
+        CollectionSummaryDTO(
+            id=row.id,
+            name=row.name,
+            description=row.description,
+            video_count=counts.get(row.id, 0),
+            created_at=row.created_at,
+            updated_at=row.updated_at,
+        )
+        for row in rows
+    ]
+
+
+def create_collection(
+    session: Session, *, name: str, description: str | None = None
+) -> CollectionSummaryDTO:
+    cleaned = name.strip()
+    if not cleaned:
+        raise ValueError("Collection name cannot be empty.")
+    existing = session.scalar(
+        select(ReferenceCollection).where(func.lower(ReferenceCollection.name) == cleaned.lower())
+    )
+    if existing is not None:
+        raise ValueError(f"A collection named '{cleaned}' already exists.")
+
+    now = utc_now_iso()
+    row = ReferenceCollection(
+        id=str(uuid.uuid4()),
+        name=cleaned,
+        description=description.strip() if description and description.strip() else None,
+        created_at=now,
+        updated_at=now,
+    )
+    session.add(row)
+    session.commit()
+    return CollectionSummaryDTO(
+        id=row.id,
+        name=row.name,
+        description=row.description,
+        video_count=0,
+        created_at=row.created_at,
+        updated_at=row.updated_at,
+    )
+
+
+def update_collection(
+    session: Session,
+    collection_id: str,
+    *,
+    name: str | None = None,
+    description: str | None = None,
+) -> CollectionSummaryDTO | None:
+    row = session.get(ReferenceCollection, collection_id)
+    if row is None:
+        return None
+    if name is not None:
+        cleaned = name.strip()
+        if not cleaned:
+            raise ValueError("Collection name cannot be empty.")
+        clash = session.scalar(
+            select(ReferenceCollection).where(
+                func.lower(ReferenceCollection.name) == cleaned.lower(),
+                ReferenceCollection.id != collection_id,
+            )
+        )
+        if clash is not None:
+            raise ValueError(f"A collection named '{cleaned}' already exists.")
+        row.name = cleaned
+    if description is not None:
+        row.description = description.strip() or None
+    row.updated_at = utc_now_iso()
+    session.commit()
+
+    video_count = int(
+        session.scalar(
+            select(func.count(CollectionVideo.video_id)).where(
+                CollectionVideo.collection_id == collection_id
+            )
+        )
+        or 0
+    )
+    return CollectionSummaryDTO(
+        id=row.id,
+        name=row.name,
+        description=row.description,
+        video_count=video_count,
+        created_at=row.created_at,
+        updated_at=row.updated_at,
+    )
+
+
+def delete_collection(session: Session, collection_id: str) -> bool:
+    row = session.get(ReferenceCollection, collection_id)
+    if row is None:
+        return False
+    session.delete(row)
+    session.commit()
+    return True
+
+
+def add_video_to_collection(session: Session, *, collection_id: str, video_id: str) -> bool:
+    if session.get(ReferenceCollection, collection_id) is None:
+        raise KeyError("COLLECTION_NOT_FOUND")
+    if session.get(Video, video_id) is None:
+        raise KeyError("VIDEO_NOT_FOUND")
+    existing = session.get(CollectionVideo, (collection_id, video_id))
+    if existing is None:
+        session.add(
+            CollectionVideo(
+                collection_id=collection_id,
+                video_id=video_id,
+                added_at=utc_now_iso(),
+            )
+        )
+        session.commit()
+    return True
+
+
+def remove_video_from_collection(session: Session, *, collection_id: str, video_id: str) -> bool:
+    existing = session.get(CollectionVideo, (collection_id, video_id))
+    if existing is None:
+        return False
+    session.delete(existing)
+    session.commit()
+    return True
+
+
+def reconcile_reference_staleness_for_model(
+    session: Session, active_model_version_id: str
+) -> None:
+    """Update videos.indexing_status when switching active ONNX model without losing indexes."""
+    active_index = session.scalar(
+        select(IndexVersion)
+        .where(
+            IndexVersion.index_type == "visual_vector",
+            IndexVersion.model_version_id == active_model_version_id,
+            IndexVersion.status == "active",
+        )
+        .order_by(IndexVersion.updated_at.desc())
+        .limit(1)
+    )
+    indexed_for_active: set[str] = set()
+    if active_index is not None:
+        indexed_for_active = set(
+            session.scalars(
+                select(ExtractedFrame.video_id)
+                .join(FrameEmbedding, FrameEmbedding.frame_id == ExtractedFrame.id)
+                .where(FrameEmbedding.index_version_id == active_index.id)
+                .distinct()
+            ).all()
+        )
+
+    now = utc_now_iso()
+    refs = list(
+        session.scalars(select(Video).where(Video.role == VideoRole.REFERENCE.value)).all()
+    )
+    for ref in refs:
+        if ref.id in indexed_for_active:
+            ref.indexing_status = "indexed"
+        elif ref.indexing_status == "indexed":
+            ref.indexing_status = "stale"
+        ref.updated_at = now
+    session.commit()
