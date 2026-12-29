@@ -26,6 +26,7 @@ ALLOWED_TRANSITIONS: dict[JobStatus, frozenset[JobStatus]] = {
         {
             JobStatus.EXTRACTING_METADATA,
             JobStatus.GENERATING_EMBEDDINGS,
+            JobStatus.ANALYZING_AUDIO,
             JobStatus.CANCELLED,
             JobStatus.FAILED,
         }
@@ -34,6 +35,7 @@ ALLOWED_TRANSITIONS: dict[JobStatus, frozenset[JobStatus]] = {
         {
             JobStatus.EXTRACTING_FRAMES,
             JobStatus.DETECTING_SCENES,
+            JobStatus.ANALYZING_AUDIO,
             JobStatus.COMPLETED,
             JobStatus.CANCELLED,
             JobStatus.FAILED,
@@ -43,6 +45,7 @@ ALLOWED_TRANSITIONS: dict[JobStatus, frozenset[JobStatus]] = {
         {
             JobStatus.DETECTING_SCENES,
             JobStatus.GENERATING_EMBEDDINGS,
+            JobStatus.ANALYZING_AUDIO,
             JobStatus.COMPLETED,
             JobStatus.CANCELLED,
             JobStatus.FAILED,
@@ -52,6 +55,7 @@ ALLOWED_TRANSITIONS: dict[JobStatus, frozenset[JobStatus]] = {
         {
             JobStatus.EXTRACTING_FRAMES,
             JobStatus.GENERATING_EMBEDDINGS,
+            JobStatus.ANALYZING_AUDIO,
             JobStatus.COMPLETED,
             JobStatus.CANCELLED,
             JobStatus.FAILED,

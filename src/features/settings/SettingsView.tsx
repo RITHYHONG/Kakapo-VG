@@ -688,6 +688,14 @@ export function SettingsView() {
                   value={diag.hardware.ffprobe.available ? "Ready" : "Unavailable"}
                 />
                 <InfoRow
+                  label="Audio Fingerprinter"
+                  value={
+                    diag.hardware.fpcalc.available
+                      ? "Chromaprint (fpcalc)"
+                      : "PCM Chromagram fallback"
+                  }
+                />
+                <InfoRow
                   label="ONNX Providers"
                   value={
                     diag.hardware.onnxruntime_installed

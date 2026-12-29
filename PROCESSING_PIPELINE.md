@@ -13,7 +13,7 @@ QUEUED
               └─▶ EXTRACTING_FRAMES  [M2 — Active]
                     └─▶ DETECTING_SCENES        [M3 — Active]
                           └─▶ GENERATING_EMBEDDINGS   [M4 — Active]
-                                └─▶ ANALYZING_AUDIO         [M6]
+                                └─▶ ANALYZING_AUDIO         [M6 — Active]
                                       └─▶ SEARCHING_REFERENCES    [M5 — Active]
                                             └─▶ MATCHING_SEGMENTS       [M7]
                                                   └─▶ GENERATING_REPORT       [M8]
@@ -69,11 +69,15 @@ To detect transformed reused footage without blowing up false positives:
 - **Speed Changes (0.75×–1.5×):** Handled during temporal alignment via diagonal slope tolerance / dynamic time warping (DTW).
 - No transformation will be claimed as supported until it passes ground-truth benchmark tests in `TEST_REPORT.md`.
 
-### Stage 5 — Independent Audio Fingerprinting (M6)
-- Extract mono 11,025 Hz PCM audio via FFmpeg into temporary scratch space (deleted immediately after fingerprinting).
-- Generate raw 32-bit Chromaprint sub-fingerprints (`fpcalc -raw` / `libchromaprint`).
-- Index sub-fingerprints in a local inverted index keyed by masked bit-segments for rapid offline lookup.
-- Align candidate audio matches using **offset-delta histogramming** (finding coherent `t_ref - t_query` peaks) and compute bit-error rate (BER) over the aligned window to separate exact recording reuse from merely similar-sounding audio.
+### Stage 5 — Independent Audio Fingerprinting (M6 — Active)
+- Extract ephemeral mono `11,025 Hz` 16-bit PCM WAV via FFmpeg (`-vn -sn -dn -ac 1 -ar 11025 -c:a pcm_s16le`) into the isolated job temp directory and delete it immediately after fingerprinting (`normalized_relative_path = NULL`).
+- Dual-engine local sub-fingerprint generation (`engine/kakapo_vg_engine/audio/`):
+  - **Primary (`chromaprint_fpcalc_v2`):** Runs external Chromaprint `fpcalc -algorithm 2 -raw -json -length 0` on the engine-controlled temp WAV, packing raw 32-bit sub-fingerprints (`~0.1238 s` step) into `<u4` BLOBs in `audio_fingerprints` and zero-masking silent patches (`rms < 1.5e-3`) so silent sections never collide on Chromaprint's constant silence bias hash.
+  - **Fallback (`chroma_subfp_v1`):** Pure-NumPy STFT (`4096` Hann window, `1365` hop) 12-bin semitone chromagram with 16 deterministic 2D time-frequency contrast filters quantized into 2-bit Gray codes (32-bit sub-fingerprints at the exact same `~0.1238 s` cadence), strictly isolated from `chromaprint_fpcalc_v2` by `algorithm`.
+- **Offline Multi-Band Inverted Index & Aligned Segment Matching (`matcher.py`):**
+  - Indexes active sub-fingerprints via three 16-bit projections (`hi16`, `lo16`, `even16`) across standalone reference audio tracks and video-derived reference soundtracks (optionally scoped by Reference Collection).
+  - Performs offset-delta histogram voting (`±1` step tolerance, up to 6 peaks per reference for repeated cues), followed by vectorized sliding-window Hamming BER verification (`np.bitwise_count`) with acoustic entropy guard (`>= 3` distinct non-zero hashes).
+  - Separates matches transparently into `exact_recording_match` (`>= 88%` bit sim / `BER <= 0.12`), `probable_audio_reuse` (`78–88%`), and `partial_acoustic_overlap` (`72–78%`), surfacing aligned `query_start..end ↔ ref_start..end` timestamps with click-to-seek preview and non-legal disclosures.
 
 ### Stage 6 — Temporal Sequence Alignment & Segment Grouping (M7)
 Single matching frames are **never** sufficient to classify reused footage.

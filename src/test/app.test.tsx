@@ -41,6 +41,9 @@ function createTestBridge(overrides?: Partial<KakapoVgBridge>): KakapoVgBridge {
     embedding_count: 2,
     embedded_model_key: "siglip-base-patch16-224 (onnx_int8)",
     indexed_model_version_id: "mv-siglip-int8",
+    audio_asset_id: "aud-vid-001",
+    audio_fingerprint_count: 142,
+    audio_algorithm: "chromaprint_fpcalc_v2",
     collections: [{ id: "col-001", name: "Studio Masters" }],
     metadata: {
       duration_seconds: 94.5,
@@ -189,8 +192,76 @@ function createTestBridge(overrides?: Partial<KakapoVgBridge>): KakapoVgBridge {
     name: "Studio Masters",
     description: "Owned original studio clips",
     video_count: 1,
+    audio_count: 1,
     created_at: "2026-12-28T06:00:00Z",
     updated_at: "2026-12-28T06:00:00Z",
+  };
+
+  const sampleStandaloneAudio = {
+    id: "aud-001",
+    video_id: null,
+    video_display_name: null,
+    role: "reference" as const,
+    source_kind: "standalone" as const,
+    display_name: "Licensed Synth Theme",
+    source_path: "/Users/demo/Music/synth_theme.mp3",
+    duration_seconds: 124.0,
+    sample_rate: 11025,
+    channels: 1,
+    sha256_checksum: "d".repeat(64),
+    duplicate_count: 0,
+    algorithm: "chromaprint_fpcalc_v2",
+    subfingerprint_count: 980,
+    fingerprint_created_at: "2026-12-29T06:00:00Z",
+    collections: [{ id: "col-001", name: "Studio Masters" }],
+    created_at: "2026-12-29T06:00:00Z",
+  };
+
+  const sampleAudioSearch = {
+    query_video_id: "vid-002",
+    query_video_name: "Edited Draft Cut",
+    query_audio_asset_id: "aud-vid-002",
+    query_algorithm: "chromaprint_fpcalc_v2",
+    query_duration_seconds: 94.5,
+    query_subfingerprint_count: 740,
+    collection_id: null,
+    collection_name: null,
+    references_searched: 2,
+    standalone_references_searched: 1,
+    video_references_searched: 1,
+    skipped_incompatible_algorithm_count: 0,
+    matches: [
+      {
+        reference_audio_asset_id: "aud-001",
+        reference_video_id: null,
+        reference_display_name: "Licensed Synth Theme",
+        reference_source_kind: "standalone",
+        algorithm: "chromaprint_fpcalc_v2",
+        exact_sha256_match: false,
+        best_similarity: 0.946,
+        total_matched_duration_sec: 14.2,
+        query_coverage_ratio: 0.15,
+        match_classification: "exact_recording_match",
+        segments: [
+          {
+            query_start_sec: 12.0,
+            query_end_sec: 26.2,
+            ref_start_sec: 30.5,
+            ref_end_sec: 44.7,
+            matched_duration_sec: 14.2,
+            subfingerprint_count: 112,
+            mean_bit_similarity: 0.946,
+            bit_error_rate: 0.054,
+            peak_bit_similarity: 1.0,
+            classification: "exact_recording_match",
+          },
+        ],
+      },
+    ],
+    limitations: [
+      "Local offline acoustic comparison only using Chromaprint (fpcalc algorithm 2); no cloud AcoustID, YouTube Content ID, or Meta Rights Manager databases were queried.",
+      "Audio fingerprint similarity detects potential recording overlap and does not verify music licensing, ownership, or fair-use rights.",
+    ],
   };
 
   const sampleIndexStatus = {
@@ -367,6 +438,7 @@ function createTestBridge(overrides?: Partial<KakapoVgBridge>): KakapoVgBridge {
       "/Users/demo/Movies/clip_one.mp4",
       "/Users/demo/Movies/clip_two.mp4",
     ]),
+    pickAudioFiles: vi.fn().mockResolvedValue(["/Users/demo/Music/new_cue.wav"]),
     pickModelFile: vi.fn().mockResolvedValue("/Users/demo/Models/vision_model_int8.onnx"),
     subscribeFileDrop: vi.fn().mockResolvedValue(() => {}),
     getSidecarStatus: vi.fn().mockResolvedValue({
@@ -375,7 +447,7 @@ function createTestBridge(overrides?: Partial<KakapoVgBridge>): KakapoVgBridge {
       port: 54321,
       pid: 4242,
       version: "0.1.0",
-      schema_revision: "0001_initial_schema",
+      schema_revision: "0002_collection_audio_assets",
       recovered_jobs: 0,
       restart_count: 0,
       last_error: null,
@@ -386,14 +458,14 @@ function createTestBridge(overrides?: Partial<KakapoVgBridge>): KakapoVgBridge {
       port: 54322,
       pid: 4243,
       version: "0.1.0",
-      schema_revision: "0001_initial_schema",
+      schema_revision: "0002_collection_audio_assets",
       recovered_jobs: 0,
       restart_count: 1,
       last_error: null,
     }),
     getDiagnostics: vi.fn().mockResolvedValue({
       engine_version: "0.1.0",
-      schema_revision: "0001_initial_schema",
+      schema_revision: "0002_collection_audio_assets",
       pid: 4242,
       data_dir: "/tmp/kakapo-vg",
       db_path: "/tmp/kakapo-vg/db/kakapo_vg.db",
@@ -416,7 +488,7 @@ function createTestBridge(overrides?: Partial<KakapoVgBridge>): KakapoVgBridge {
         available_execution_providers: ["CPUExecutionProvider"],
         ffmpeg: { available: true, path: "/opt/homebrew/bin/ffmpeg", version: "9.0.1", gpl_enabled: true },
         ffprobe: { available: true, path: "/opt/homebrew/bin/ffprobe", version: "9.0.1", gpl_enabled: true },
-        fpcalc: { available: false, path: null, version: null, gpl_enabled: null },
+        fpcalc: { available: true, path: "/opt/homebrew/bin/fpcalc", version: "fpcalc version 1.6.2", gpl_enabled: null },
       },
     }),
     getDashboardStats: vi.fn().mockResolvedValue({
@@ -433,6 +505,8 @@ function createTestBridge(overrides?: Partial<KakapoVgBridge>): KakapoVgBridge {
       active_index_count: 1,
       indexed_reference_count: 1,
       indexed_vector_count: 6,
+      total_reference_audio: 1,
+      indexed_audio_count: 2,
       recent_jobs: [sampleJob],
       recent_videos: [sampleVideo],
     }),
@@ -637,6 +711,41 @@ function createTestBridge(overrides?: Partial<KakapoVgBridge>): KakapoVgBridge {
       current_step_message: "Indexed 2 visual vectors for reference clip.",
     }),
     searchReferenceLibrary: vi.fn().mockResolvedValue(sampleLibrarySearch),
+    importAudioReference: vi.fn().mockResolvedValue({
+      audio: sampleStandaloneAudio,
+      job: { ...sampleJob, id: "job-audio-import-001", status: "COMPLETED" as const },
+      exact_duplicate_of_audio_ids: [],
+    }),
+    listAudioAssets: vi.fn().mockResolvedValue({
+      items: [sampleStandaloneAudio],
+      total: 1,
+      fpcalc_available: true,
+      active_algorithm: "chromaprint_fpcalc_v2",
+      standalone_count: 1,
+      video_audio_count: 1,
+    }),
+    deleteAudioAsset: vi.fn().mockResolvedValue({
+      deleted_audio_asset_id: "aud-001",
+      source_file_preserved: true,
+    }),
+    addAudioToCollection: vi.fn().mockResolvedValue({
+      collection_id: "col-001",
+      audio_asset_id: "aud-001",
+      member: true,
+    }),
+    removeAudioFromCollection: vi.fn().mockResolvedValue({
+      collection_id: "col-001",
+      audio_asset_id: "aud-001",
+      member: false,
+    }),
+    analyzeVideoAudio: vi.fn().mockResolvedValue({
+      ...sampleJob,
+      id: "job-audio-001",
+      job_type: "analyze_video",
+      status: "COMPLETED" as const,
+      current_step_message: "Generated local audio fingerprint (chromaprint_fpcalc_v2).",
+    }),
+    searchVideoAudio: vi.fn().mockResolvedValue(sampleAudioSearch),
     ...overrides,
   };
 }
@@ -648,6 +757,7 @@ afterEach(() => {
     theme: "dark",
     selectedVideoId: null,
     selectedJobId: null,
+    libraryTab: "videos",
     libraryViewMode: "table",
     librarySearch: "",
     libraryRoleFilter: "all",
@@ -895,10 +1005,11 @@ describe("Kakapo VG Studio Monochrome desktop interface (M1–M2)", () => {
       expect(screen.getByText(/Freed 8\.0 KB/i)).toBeInTheDocument();
     });
 
-    // Engine & Backup tab shows schema revision cleanly on demand
+    // Engine & Backup tab shows schema revision and Audio Fingerprinter cleanly on demand
     await user.click(screen.getByRole("tab", { name: /Engine & Backup/i }));
     await waitFor(() => {
-      expect(screen.getByText("0001_initial_schema")).toBeInTheDocument();
+      expect(screen.getByText("0002_collection_audio_assets")).toBeInTheDocument();
+      expect(screen.getByText("Chromaprint (fpcalc)")).toBeInTheDocument();
     });
   });
 
@@ -986,9 +1097,9 @@ describe("Kakapo VG Studio Monochrome desktop interface (M1–M2)", () => {
 
     render(<App queryClient={qc} />);
 
-    // Dashboard shows live indexed reference & vector count
+    // Dashboard shows live indexed reference, vector & audio ref counts
     await waitFor(() => {
-      expect(screen.getByText("1 indexed · 6 vectors")).toBeInTheDocument();
+      expect(screen.getByText("1 indexed · 6 vectors · 2 audio refs")).toBeInTheDocument();
     });
 
     // Reference Library displays Vector Index Health bar, collections, Verify, Backup & Rebuild
@@ -1050,6 +1161,74 @@ describe("Kakapo VG Studio Monochrome desktop interface (M1–M2)", () => {
       });
       expect(screen.getByText(/AI Cosine 0\.953/)).toBeInTheDocument();
       expect(screen.getByText(/00:18\.5/)).toBeInTheDocument();
+    });
+  });
+
+  it("manages Audio Tracks in Reference Library and searches Audio Fingerprint Matches in Results (M6)", async () => {
+    const bridge = createTestBridge();
+    setBridgeForTesting(bridge);
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const user = userEvent.setup();
+
+    render(<App queryClient={qc} />);
+
+    // Open Reference Library -> Audio Tracks tab
+    await user.click(screen.getByRole("button", { name: /Reference Library/i }));
+    await user.click(screen.getByRole("tab", { name: /Audio Tracks/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText("Audio Engine: Chromaprint (fpcalc)")).toBeInTheDocument();
+      expect(screen.getByText("Licensed Synth Theme")).toBeInTheDocument();
+      expect(screen.getByText("980 sub-fps")).toBeInTheDocument();
+    });
+
+    // Import a standalone audio reference track
+    await user.click(screen.getByRole("button", { name: /Import Audio Track/i }));
+    await waitFor(() => {
+      expect(bridge.pickAudioFiles).toHaveBeenCalledTimes(1);
+      expect(bridge.importAudioReference).toHaveBeenCalledWith({
+        source_path: "/Users/demo/Music/new_cue.wav",
+        collection_id: undefined,
+      });
+    });
+
+    // Open safe delete confirmation for standalone track and confirm removal
+    await user.click(
+      screen.getByRole("button", { name: /Remove Licensed Synth Theme from audio library/i }),
+    );
+    await waitFor(() => {
+      expect(screen.getByText(/original audio file on disk is never modified/i)).toBeInTheDocument();
+    });
+    await user.click(screen.getByRole("button", { name: /^Remove Record$/i }));
+    await waitFor(() => {
+      expect(bridge.deleteAudioAsset).toHaveBeenCalledWith("aud-001");
+    });
+
+    // Open Analysis Results -> check live Audio fingerprinting signal + search audio matches
+    await user.click(screen.getByRole("button", { name: /Analysis Results/i }));
+    await waitFor(() => {
+      expect(screen.getByText("Audio Fingerprint Matches")).toBeInTheDocument();
+      expect(screen.getByText("Chromaprint (142)")).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("button", { name: /Refresh Audio/i }));
+    await waitFor(() => {
+      expect(bridge.analyzeVideoAudio).toHaveBeenCalledWith({
+        video_id: "vid-001",
+        force: true,
+      });
+    });
+
+    await user.click(screen.getByRole("button", { name: /Search Audio References/i }));
+    await waitFor(() => {
+      expect(bridge.searchVideoAudio).toHaveBeenCalledWith({
+        video_id: "vid-001",
+        collection_id: undefined,
+        source_kind: "all",
+      });
+      expect(screen.getByText("Licensed Synth Theme")).toBeInTheDocument();
+      expect(screen.getAllByText("Exact recording match").length).toBeGreaterThanOrEqual(1);
+      expect(screen.getByText(/94\.6% sim \(BER 0\.054\)/)).toBeInTheDocument();
     });
   });
 });

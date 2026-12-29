@@ -1,7 +1,7 @@
 # Kakapo VG — Implementation Status
 
 **Last Updated:** 2026-12-29  
-**Active Milestone:** **M5 — Reference Library (`VERIFIED`)** → Ready to plan **M6 — Audio Intelligence**
+**Active Milestone:** **M6 — Audio Intelligence (`VERIFIED`)** → Ready to plan **M7 — Advanced Matching**
 
 ### Status Legend
 - `NOT STARTED` — Planned in roadmap, no code authored.
@@ -22,9 +22,9 @@
 | **M2** | Video Processing | `VERIFIED` | Merged to `main` (`c662dfa`, PR #1); passed Frontend + Windows CI and local macOS verification |
 | **M3** | Scene Detection | `VERIFIED` | Merged to `main` (`e0a7f8b`, PR #2); passed all 5/5 cross-platform GitHub Actions CI checks |
 | **M4** | Visual AI | `VERIFIED` | Merged to `main` (`ec26811`, PR #3); 41/41 local tests + green Ubuntu Frontend, macOS/Windows Python, and Windows Rust CI |
-| **M5** | Reference Library | `VERIFIED` | `./scripts/verify_m1.sh` exited `0` (**45/45 tests**): `usearch==2.26.6` behind swappable `VectorIndexBackend`, versioned `index_versions` snapshots with SHA-256 verification/backup/rebuild recovery, automatic incremental reference indexing, Reference Collections CRUD + filtering, multi-reference `POST /v1/library/search`, live Dashboard index health & Reference Library `IndexHealthBar` |
-| M6 | Audio Intelligence | `PLANNED` | Unlocked now that M5 passed full 3-stack automated verification; local offline Chromaprint inverted index finalized (ADR-005) |
-| M7 | Advanced Matching | `PLANNED` | Temporal alignment & transformation benchmark strategy defined |
+| **M5** | Reference Library | `VERIFIED` | Merged to `main` (`3bf9e24`, PR #4); 45/45 local tests + green Ubuntu Frontend & Windows Python/Rust CI |
+| **M6** | Audio Intelligence | `VERIFIED` | `./scripts/verify_m1.sh` exited `0` (**52/52 tests**): Alembic migration `0002_collection_audio_assets`, ephemeral FFmpeg `11,025 Hz` mono PCM extraction, dual-engine offline fingerprinting (`chromaprint_fpcalc_v2` via `fpcalc 1.6.2` primary + `chroma_subfp_v1` pure-NumPy fallback with silence masking & algorithm isolation), 3-band 16-bit inverted index + offset-delta histogram + vectorized Hamming BER alignment, automatic `ANALYZING_AUDIO` stage, Reference Library `Videos | Audio Tracks` tabs with collection support, and Analysis Results `AudioMatchesPanel` with click-to-seek |
+| M7 | Advanced Matching | `PLANNED` | Unlocked now that M6 passed full 3-stack automated verification; temporal visual alignment & transformation benchmark strategy defined |
 | M8 | Reporting | `PLANNED` | Explainable risk categories & mandatory limitation disclosures defined |
 | M9 | Online Discovery | `PLANNED` | Strictly optional, disabled by default |
 | M10 | Production Release | `PLANNED` | LGPL FFmpeg/Chromaprint, PyInstaller sidecar, macOS/Windows installers & CI defined |
@@ -46,7 +46,7 @@
 | PySceneDetect scene segmentation | M3 | `VERIFIED` | `test_scene_detection.py` (2/2): deterministic 3-scene cut accuracy under `AdaptiveDetector` & `ContentDetector`, single continuous shot handling (`start_in_scene=True`), `scene_id`-linked representative keyframes & server-side `/frames?scene_id=` filter, cancellation/retry & non-destructive delete; Vitest `app.test.tsx` (7/7) verifying `SceneTimeline` filter, `All Scenes` reset, `Scene List`, and `Re-detect` |
 | Perceptual hashes (pHash/dHash/histogram) & ONNX CLIP embeddings | M4 | `VERIFIED` | `test_visual_ai.py` (3/3): `perceptual-v1` invariance & separation, HTTPS host allowlist & startup `.part` recovery, air-gapped `.onnx` SHA-256 verification & tamper rejection, ONNX Runtime CoreML/CPU inference, disk-backed `.bin` embeddings, pairwise multi-layer comparison (`matching >> unrelated`), FK-safe model removal & video artifact cleanup; Rust `validates_local_onnx_model_paths` (7/7); Vitest `app.test.tsx` (8/8) covering Settings → Models & Results side-by-side comparison |
 | USearch reference library, collections & incremental indexing | M5 | `VERIFIED` | `test_reference_library.py` (3/3): `USearchBackend` cosine search/upsert/remove/save/load, Collections CRUD & non-destructive delete, duplicate filter, auto-indexing + incremental unchanged skip (`skipped_unchanged=True`), multi-reference & collection-scoped USearch search, SHA-256 verify/backup, 1-byte corruption detection + full Rebuild recovery, and deleted-video vector cleanup; Vitest `app.test.tsx` (9/9) covering Dashboard live index count, Library `IndexHealthBar`, `CollectionsDialog`, `Reindex`, and Results `Search Reference Library`; Rust `cargo clippy` (0) & `cargo test` (7/7) |
-| Chromaprint local audio fingerprinting & segment alignment | M6 | `PLANNED` | — |
+| Chromaprint local audio fingerprinting & segment alignment | M6 | `VERIFIED` | `test_audio_intelligence.py` (6/6): `0001→0002` migration preservation, standalone audio import/FFprobe validation/collections/ephemeral WAV cleanup/non-destructive delete, exact + lossy AAC 96k + embedded 6–14s offset alignment + silence rejection verified on BOTH `chromaprint_fpcalc_v2` (`fpcalc 1.6.2`) AND `chroma_subfp_v1`, strict algorithm isolation, and E2E video auto-audio analysis + library search; Vitest `app.test.tsx` (10/10) covering `AudioLibraryTab`, `AudioMatchesPanel`, live Verification Signals, and Settings diagnostics; Rust `cargo clippy` (0) & `cargo test` (7/7) |
 | Temporal sequence alignment & transformation robustness | M7 | `PLANNED` | — |
 | Explainable risk engine, comparison timeline, PDF export & batch scans | M8 | `PLANNED` | — |
 | Optional user-triggered online discovery | M9 | `PLANNED` | — |

@@ -1,9 +1,11 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, Copy, Cpu, Film, Loader2, ShieldAlert } from "lucide-react";
+import { AudioWaveform, Check, Copy, Cpu, Film, Loader2, ShieldAlert } from "lucide-react";
 import { FrameFilmstrip } from "@/components/media/FrameFilmstrip";
 import { SceneTimeline } from "@/components/media/SceneTimeline";
 import { VideoPreviewPlayer, type SeekRequest } from "@/components/media/VideoPreviewPlayer";
+import { formatAudioAlgorithm } from "@/features/library/AudioLibraryTab";
+import { AudioMatchesPanel } from "@/features/results/AudioMatchesPanel";
 import { VisualComparisonPanel } from "@/features/results/VisualComparisonPanel";
 import { ErrorBanner } from "@/components/ui/ErrorBanner";
 import { StatusDot } from "@/components/ui/badge";
@@ -26,6 +28,7 @@ export function ResultsView() {
   const selectedVideoId = useAppStore((s) => s.selectedVideoId);
   const selectVideo = useAppStore((s) => s.selectVideo);
   const setActiveSection = useAppStore((s) => s.setActiveSection);
+  const setLibraryTab = useAppStore((s) => s.setLibraryTab);
 
   const [copiedField, setCopiedField] = useState<"sha" | "path" | null>(null);
   const [selectedMode, setSelectedMode] = useState<ExtractionMode>("scene");
@@ -38,6 +41,7 @@ export function ResultsView() {
   const [extractError, setExtractError] = useState<string | null>(null);
   const [sceneError, setSceneError] = useState<string | null>(null);
   const [embedError, setEmbedError] = useState<string | null>(null);
+  const [audioError, setAudioError] = useState<string | null>(null);
   const [proxyError, setProxyError] = useState<string | null>(null);
 
   const videosQuery = useQuery({
@@ -56,6 +60,7 @@ export function ResultsView() {
     setExtractError(null);
     setSceneError(null);
     setEmbedError(null);
+    setAudioError(null);
     setProxyError(null);
   }, [activeId]);
 
@@ -146,6 +151,7 @@ export function ResultsView() {
     void queryClient.invalidateQueries({ queryKey: ["video-frames", activeId] });
     void queryClient.invalidateQueries({ queryKey: ["video-detail", activeId] });
     void queryClient.invalidateQueries({ queryKey: ["videos"] });
+    void queryClient.invalidateQueries({ queryKey: ["audio-assets"] });
     void queryClient.invalidateQueries({ queryKey: ["jobs"] });
     void queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] });
     void queryClient.invalidateQueries({ queryKey: ["storage-summary"] });
@@ -163,6 +169,7 @@ export function ResultsView() {
     setTrackedProxyJobId(null);
     void queryClient.invalidateQueries({ queryKey: ["video-detail", activeId] });
     void queryClient.invalidateQueries({ queryKey: ["videos"] });
+    void queryClient.invalidateQueries({ queryKey: ["audio-assets"] });
     void queryClient.invalidateQueries({ queryKey: ["jobs"] });
     void queryClient.invalidateQueries({ queryKey: ["storage-summary"] });
   }, [trackedProxyJobId, proxyJobStatus, proxyJobQuery.data?.error_message, activeId, queryClient]);
@@ -220,6 +227,22 @@ export function ResultsView() {
     },
     onError: (err) => {
       setEmbedError(err instanceof IpcClientError ? err.message : String(err));
+    },
+  });
+
+  const analyzeAudioMutation = useMutation({
+    mutationFn: (force: boolean) =>
+      getBridge().analyzeVideoAudio({
+        video_id: activeId!,
+        force,
+      }),
+    onSuccess: (job) => {
+      setAudioError(null);
+      setTrackedExtractJobId(job.id);
+      void queryClient.invalidateQueries({ queryKey: ["jobs"] });
+    },
+    onError: (err) => {
+      setAudioError(err instanceof IpcClientError ? err.message : String(err));
     },
   });
 
@@ -407,6 +430,22 @@ export function ResultsView() {
               }
               onOpenVideo={(targetVideoId) => selectVideo(targetVideoId)}
               onOpenModelSettings={() => setActiveSection("settings")}
+            />
+
+            <AudioMatchesPanel
+              queryVideo={video}
+              analyzePending={analyzeAudioMutation.isPending}
+              onAnalyzeAudio={() =>
+                analyzeAudioMutation.mutate(video.audio_fingerprint_count > 0)
+              }
+              onSeekToTime={(seconds) =>
+                setSeekRequest((prev) => ({ time: seconds, seq: (prev?.seq ?? 0) + 1 }))
+              }
+              onOpenVideo={(targetVideoId) => selectVideo(targetVideoId)}
+              onOpenAudioLibrary={() => {
+                setLibraryTab("audio");
+                setActiveSection("library");
+              }}
             />
 
             <section className="space-y-6 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5">
@@ -668,40 +707,85 @@ export function ResultsView() {
                     </dd>
                   </div>
                 ) : null}
-                <div className="flex items-center justify-between py-2.5">
+                <div className="flex items-center justify-between gap-2 py-2.5">
                   <dt className="text-[var(--text-secondary)]">Audio fingerprinting</dt>
-                  <dd className="text-[var(--text-muted)]">Not yet enabled</dd>
+                  <dd className="text-right">
+                    {!video.metadata?.has_audio ? (
+                      <span className="text-[var(--text-muted)]">No audio stream</span>
+                    ) : video.audio_fingerprint_count > 0 ? (
+                      <StatusDot
+                        tone="ok"
+                        label={`${formatAudioAlgorithm(video.audio_algorithm)} (${video.audio_fingerprint_count})`}
+                      />
+                    ) : (
+                      <span className="text-[var(--text-muted)]">Not analyzed</span>
+                    )}
+                  </dd>
                 </div>
               </dl>
 
-              {totalFrames > 0 ? (
+              {totalFrames > 0 || video.metadata?.has_audio ? (
                 <div className="mt-4 space-y-2 border-t border-[var(--border-subtle)] pt-3">
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    size="sm"
-                    className="w-full"
-                    disabled={
-                      !getBridge().isDesktopRuntime() ||
-                      embedMutation.isPending ||
-                      Boolean(
-                        activeExtractJobId &&
-                          extractJobQuery.data &&
-                          !TERMINAL_STATES.has(extractJobQuery.data.status),
-                      )
-                    }
-                    onClick={() => embedMutation.mutate()}
-                  >
-                    {embedMutation.isPending ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                    ) : (
-                      <Cpu className="h-3.5 w-3.5" aria-hidden="true" />
-                    )}
-                    {video.embedding_count > 0 ? "Refresh Visual AI" : "Generate Visual AI"}
-                  </Button>
+                  {totalFrames > 0 ? (
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      className="w-full"
+                      disabled={
+                        !getBridge().isDesktopRuntime() ||
+                        embedMutation.isPending ||
+                        Boolean(
+                          activeExtractJobId &&
+                            extractJobQuery.data &&
+                            !TERMINAL_STATES.has(extractJobQuery.data.status),
+                        )
+                      }
+                      onClick={() => embedMutation.mutate()}
+                    >
+                      {embedMutation.isPending ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <Cpu className="h-3.5 w-3.5" aria-hidden="true" />
+                      )}
+                      {video.embedding_count > 0 ? "Refresh Visual AI" : "Generate Visual AI"}
+                    </Button>
+                  ) : null}
+                  {video.metadata?.has_audio ? (
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      className="w-full"
+                      disabled={
+                        !getBridge().isDesktopRuntime() ||
+                        analyzeAudioMutation.isPending ||
+                        Boolean(
+                          activeExtractJobId &&
+                            extractJobQuery.data &&
+                            !TERMINAL_STATES.has(extractJobQuery.data.status),
+                        )
+                      }
+                      onClick={() =>
+                        analyzeAudioMutation.mutate(video.audio_fingerprint_count > 0)
+                      }
+                    >
+                      {analyzeAudioMutation.isPending ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <AudioWaveform className="h-3.5 w-3.5" aria-hidden="true" />
+                      )}
+                      {video.audio_fingerprint_count > 0 ? "Refresh Audio" : "Analyze Audio"}
+                    </Button>
+                  ) : null}
                   {embedError ? (
                     <p role="alert" className="text-xs text-[var(--status-error)]">
                       {embedError}
+                    </p>
+                  ) : null}
+                  {audioError ? (
+                    <p role="alert" className="text-xs text-[var(--status-error)]">
+                      {audioError}
                     </p>
                   ) : null}
                 </div>

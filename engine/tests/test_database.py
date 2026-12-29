@@ -45,7 +45,8 @@ def test_all_22_tables_created_by_alembic(engine_runtime: EngineRuntime) -> None
     actual_tables = set(inspector.get_table_names())
     missing = EXPECTED_TABLES - actual_tables
     assert not missing, f"Missing required SQLite tables: {missing}"
-    assert engine_runtime.schema_revision == "0001_initial_schema"
+    assert "collection_audio_assets" in actual_tables
+    assert engine_runtime.schema_revision == "0002_collection_audio_assets"
 
 
 def test_sqlite_pragmas_and_foreign_key_enforcement(engine_runtime: EngineRuntime) -> None:

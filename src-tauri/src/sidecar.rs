@@ -366,7 +366,7 @@ mod tests {
             assert_eq!(status.host, "127.0.0.1");
             assert_eq!(
                 status.schema_revision.as_deref(),
-                Some("0001_initial_schema")
+                Some("0002_collection_audio_assets")
             );
 
             let health = client

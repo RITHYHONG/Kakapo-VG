@@ -50,14 +50,27 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install FFmpeg (macOS)
+      - name: Install FFmpeg & Chromaprint (macOS)
         if: runner.os == 'macOS'
-        run: brew install ffmpeg
+        run: brew install ffmpeg chromaprint
 
-      - name: Install FFmpeg (Windows)
+      - name: Install FFmpeg & Chromaprint (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: choco install ffmpeg -y --no-progress
+        run: |
+          choco install ffmpeg -y --no-progress
+          $zipPath = "$env:TEMP\chromaprint-1.6.2.zip"
+          $extractDir = "$env:TEMP\chromaprint-1.6.2"
+          $expectedSha = "b74369726676670af3ab0eadff45f960cf969fdf4a87a971ba37eaf8d530e874"
+          Invoke-WebRequest -Uri "https://github.com/acoustid/chromaprint/releases/download/v1.6.2/chromaprint-fpcalc-1.6.2-windows-x86_64.zip" -OutFile $zipPath
+          $actualSha = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualSha -ne $expectedSha) {
+            throw "Chromaprint ZIP SHA-256 mismatch: expected $expectedSha, got $actualSha"
+          }
+          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+          $fpcalcDir = (Get-ChildItem -Path $extractDir -Recurse -Filter "fpcalc.exe" | Select-Object -First 1).DirectoryName
+          Add-Content -Path $env:GITHUB_PATH -Value $fpcalcDir
+          & "$fpcalcDir\fpcalc.exe" -version
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v5

@@ -25,6 +25,7 @@ export function CollectionsDialog({ open, onOpenChange, collections }: Collectio
   const invalidate = () => {
     void queryClient.invalidateQueries({ queryKey: ["collections"] });
     void queryClient.invalidateQueries({ queryKey: ["videos"] });
+    void queryClient.invalidateQueries({ queryKey: ["audio-assets"] });
   };
 
   const createMutation = useMutation({
@@ -164,6 +165,9 @@ export function CollectionsDialog({ open, onOpenChange, collections }: Collectio
                           </div>
                           <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
                             {col.video_count} {col.video_count === 1 ? "clip" : "clips"}
+                            {col.audio_count > 0
+                              ? ` · ${col.audio_count} ${col.audio_count === 1 ? "audio" : "audio tracks"}`
+                              : ""}
                             {col.description ? ` · ${col.description}` : ""}
                           </div>
                         </div>

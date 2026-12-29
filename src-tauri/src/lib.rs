@@ -94,6 +94,13 @@ pub fn run() {
             commands::rebuild_index,
             commands::index_reference_video,
             commands::search_reference_library,
+            commands::import_audio_reference,
+            commands::list_audio_assets,
+            commands::delete_audio_asset,
+            commands::add_audio_to_collection,
+            commands::remove_audio_from_collection,
+            commands::analyze_video_audio,
+            commands::search_video_audio,
         ])
         .build(tauri::generate_context!())
         .expect("Failed to build Kakapo VG desktop application");

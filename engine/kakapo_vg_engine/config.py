@@ -17,6 +17,10 @@ SUPPORTED_VIDEO_EXTENSIONS: frozenset[str] = frozenset(
     {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v"}
 )
 
+SUPPORTED_AUDIO_EXTENSIONS: frozenset[str] = frozenset(
+    {".mp3", ".wav", ".flac", ".m4a", ".ogg", ".aac", ".opus", ".wma"}
+)
+
 DEFAULT_SETTINGS: dict[str, tuple[str, Any]] = {
     "processing.profile": ("processing", "balanced"),
     "processing.max_memory_mb": ("processing", 2560),
@@ -93,6 +97,7 @@ class EngineConfig:
     parent_pid: int | None = None
     ffmpeg_bin: str | None = None
     ffprobe_bin: str | None = None
+    fpcalc_bin: str | None = None
     allow_test_client: bool = False
     _allowed_hosts: set[str] = field(default_factory=set)
 
@@ -178,6 +183,7 @@ def _probe_binary_version(binary_name: str, override: str | None = None) -> dict
 def detect_hardware(
     ffmpeg_bin: str | None = None,
     ffprobe_bin: str | None = None,
+    fpcalc_bin: str | None = None,
 ) -> dict[str, Any]:
     """Detect local OS, CPU, memory, ONNX EPs (when installed), and FFmpeg status."""
     vm = psutil.virtual_memory()
@@ -214,7 +220,7 @@ def detect_hardware(
 
     ffmpeg_info = _probe_binary_version("ffmpeg", ffmpeg_bin)
     ffprobe_info = _probe_binary_version("ffprobe", ffprobe_bin)
-    fpcalc_info = _probe_binary_version("fpcalc", None)
+    fpcalc_info = _probe_binary_version("fpcalc", fpcalc_bin)
 
     return {
         "os": system_name,

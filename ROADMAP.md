@@ -30,11 +30,11 @@ Implementation strictly follows sequential milestone verification. **No mileston
 - **Scope:** Versioned USearch vector index (`index_versions`, swappable `VectorIndexBackend`), reference collections (`reference_collections`/`collection_videos`), incremental indexing (skip unchanged vectors without regenerating embeddings), duplicate import filtering, index SHA-256 integrity verification, backup, corruption recovery rebuild, and multi-reference visual library search.
 - **Acceptance:** Query video searches cleanly against a multi-video local reference library (all references or scoped collection) with verified corruption recovery and zero data loss across Python, React, and Rust.
 
-### M6 — Audio Intelligence *(Next Milestone)*
-- **Scope:** FFmpeg mono PCM extraction, Chromaprint sub-fingerprint generation (`audio_assets`/`audio_fingerprints`), local offline inverted index & offset-delta alignment, local audio reference library management.
-- **Acceptance:** Accurately identifies reused/matching audio segments against indexed local audio/video references with aligned timestamps, completely offline.
+### M6 — Audio Intelligence *(Verified)*
+- **Scope:** Reversible Alembic migration `0002_collection_audio_assets`, FFmpeg ephemeral `11,025 Hz` mono PCM extraction, dual-engine offline audio fingerprinting (`chromaprint_fpcalc_v2` via `fpcalc` primary + transparent pure-NumPy `chroma_subfp_v1` fallback with silence masking and strict algorithm isolation), 3-band 16-bit inverted sub-fingerprint index with offset-delta histogramming & vectorized Hamming BER segment alignment, Local Audio Reference Library (`Videos | Audio Tracks` tabs with Reference Collections), automatic `ANALYZING_AUDIO` stage, and interactive `AudioMatchesPanel` with click-to-seek.
+- **Acceptance:** Accurately identifies exact, re-encoded, and offset-embedded audio segments against indexed standalone and video audio references while rejecting unrelated audio and silence completely offline across Python, React, and Rust.
 
-### M7 — Advanced Matching
+### M7 — Advanced Matching *(Next Milestone)*
 - **Scope:** Temporal sequence alignment (RANSAC offset voting + bounded DTW), contiguous segment grouping (`match_segments`), transformation robustness (mirroring, border-trim cropping, resize, color grade, overlays, speed changes), multi-signal evidence aggregation (`match_evidence`), formal ground-truth accuracy benchmark suite.
 - **Acceptance:** Measurable precision/recall/FPR and temporal alignment accuracy documented per transformation type in `TEST_REPORT.md`.
 

@@ -2,16 +2,26 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import uuid
+from dataclasses import dataclass
 from typing import Any
 
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session, selectinload
 
+from kakapo_vg_engine.audio.fingerprint import (
+    ALGO_CHROMAPRINT_FPCALC,
+    AUDIO_CHANNELS,
+    AUDIO_SAMPLE_RATE,
+    ComputedAudioFingerprint,
+)
+from kakapo_vg_engine.audio.matcher import IndexedAudioCandidate
 from kakapo_vg_engine.config import DEFAULT_SETTINGS
 from kakapo_vg_engine.contracts.schemas import (
     TERMINAL_JOB_STATUSES,
+    AudioAssetDTO,
     CollectionRefDTO,
     CollectionSummaryDTO,
     DashboardStatsData,
@@ -30,6 +40,9 @@ from kakapo_vg_engine.contracts.schemas import (
 )
 from kakapo_vg_engine.db.models import (
     ApplicationSetting,
+    AudioAsset,
+    AudioFingerprint,
+    CollectionAudioAsset,
     CollectionVideo,
     ExtractedFrame,
     FrameEmbedding,
@@ -153,6 +166,9 @@ def _to_video_dto(
     embedding_count: int = 0,
     embedded_model_key: str | None = None,
     indexed_model_version_id: str | None = None,
+    audio_asset_id: str | None = None,
+    audio_fingerprint_count: int = 0,
+    audio_algorithm: str | None = None,
     collections: list[CollectionRefDTO] | None = None,
 ) -> VideoRecordDTO:
     meta = video.video_metadata
@@ -194,6 +210,9 @@ def _to_video_dto(
         embedding_count=embedding_count,
         embedded_model_key=embedded_model_key,
         indexed_model_version_id=indexed_model_version_id,
+        audio_asset_id=audio_asset_id,
+        audio_fingerprint_count=audio_fingerprint_count,
+        audio_algorithm=audio_algorithm,
         collections=collections or [],
     )
 
@@ -214,21 +233,25 @@ def _to_frame_dto(frame: ExtractedFrame) -> ExtractedFrameDTO:
     )
 
 
-def _video_enrichment_maps(
-    session: Session, video_ids: list[str]
-) -> tuple[
-    set[str],
-    set[str],
-    dict[str, int],
-    dict[str, int],
-    dict[str, int],
-    dict[str, int],
-    dict[str, str],
-    dict[str, str],
-    dict[str, list[CollectionRefDTO]],
-]:
+@dataclass(frozen=True)
+class _VideoEnrichment:
+    thumb_ids: set[str]
+    proxy_ids: set[str]
+    frame_counts: dict[str, int]
+    scene_counts: dict[str, int]
+    fp_counts: dict[str, int]
+    emb_counts: dict[str, int]
+    emb_model_keys: dict[str, str]
+    indexed_mv_map: dict[str, str]
+    audio_asset_ids: dict[str, str]
+    audio_fp_counts: dict[str, int]
+    audio_algorithms: dict[str, str]
+    collections_map: dict[str, list[CollectionRefDTO]]
+
+
+def _video_enrichment_maps(session: Session, video_ids: list[str]) -> _VideoEnrichment:
     if not video_ids:
-        return set(), set(), {}, {}, {}, {}, {}, {}, {}
+        return _VideoEnrichment(set(), set(), {}, {}, {}, {}, {}, {}, {}, {}, {}, {})
     asset_rows = session.execute(
         select(VideoAsset.video_id, VideoAsset.asset_type).where(
             VideoAsset.video_id.in_(video_ids),
@@ -338,16 +361,50 @@ def _video_enrichment_maps(
             CollectionRefDTO(id=str(cid), name=str(cname))
         )
 
-    return (
-        thumb_ids,
-        proxy_ids,
-        frame_counts,
-        scene_counts,
-        fp_counts,
-        emb_counts,
-        emb_model_keys,
-        indexed_mv_map,
-        collections_map,
+    audio_rows = session.execute(
+        select(
+            AudioAsset.video_id,
+            AudioAsset.id,
+            AudioFingerprint.algorithm,
+            AudioFingerprint.subfingerprint_count,
+        )
+        .outerjoin(AudioFingerprint, AudioFingerprint.audio_asset_id == AudioAsset.id)
+        .where(AudioAsset.video_id.in_(video_ids))
+        .order_by(AudioFingerprint.created_at.desc())
+    ).all()
+    audio_asset_ids: dict[str, str] = {}
+    audio_fp_counts: dict[str, int] = {}
+    audio_algorithms: dict[str, str] = {}
+    for audio_vid, aid, algo, sub_cnt in audio_rows:
+        if audio_vid is None:
+            continue
+        vid_s = str(audio_vid)
+        aid_s = str(aid)
+        if vid_s not in audio_asset_ids:
+            audio_asset_ids[vid_s] = aid_s
+        if algo is not None and sub_cnt is not None:
+            algo_s = str(algo)
+            if vid_s not in audio_algorithms or (
+                algo_s == ALGO_CHROMAPRINT_FPCALC
+                and audio_algorithms[vid_s] != ALGO_CHROMAPRINT_FPCALC
+            ):
+                audio_asset_ids[vid_s] = aid_s
+                audio_algorithms[vid_s] = algo_s
+                audio_fp_counts[vid_s] = int(sub_cnt)
+
+    return _VideoEnrichment(
+        thumb_ids=thumb_ids,
+        proxy_ids=proxy_ids,
+        frame_counts=frame_counts,
+        scene_counts=scene_counts,
+        fp_counts=fp_counts,
+        emb_counts=emb_counts,
+        emb_model_keys=emb_model_keys,
+        indexed_mv_map=indexed_mv_map,
+        audio_asset_ids=audio_asset_ids,
+        audio_fp_counts=audio_fp_counts,
+        audio_algorithms=audio_algorithms,
+        collections_map=collections_map,
     )
 
 
@@ -522,30 +579,23 @@ def list_videos(
         ).all()
     )
     dup_map = _duplicate_counts_by_sha(session, [v.sha256_checksum for v in rows])
-    (
-        thumb_ids,
-        proxy_ids,
-        frame_counts,
-        scene_counts,
-        fp_counts,
-        emb_counts,
-        emb_model_keys,
-        indexed_mv_map,
-        collections_map,
-    ) = _video_enrichment_maps(session, [v.id for v in rows])
+    enr = _video_enrichment_maps(session, [v.id for v in rows])
     items = [
         _to_video_dto(
             v,
             duplicate_count=dup_map.get(v.sha256_checksum, 0),
-            has_thumbnail=v.id in thumb_ids,
-            has_preview_proxy=v.id in proxy_ids,
-            extracted_frame_count=frame_counts.get(v.id, 0),
-            scene_count=scene_counts.get(v.id, 0),
-            fingerprint_count=fp_counts.get(v.id, 0),
-            embedding_count=emb_counts.get(v.id, 0),
-            embedded_model_key=emb_model_keys.get(v.id),
-            indexed_model_version_id=indexed_mv_map.get(v.id),
-            collections=collections_map.get(v.id, []),
+            has_thumbnail=v.id in enr.thumb_ids,
+            has_preview_proxy=v.id in enr.proxy_ids,
+            extracted_frame_count=enr.frame_counts.get(v.id, 0),
+            scene_count=enr.scene_counts.get(v.id, 0),
+            fingerprint_count=enr.fp_counts.get(v.id, 0),
+            embedding_count=enr.emb_counts.get(v.id, 0),
+            embedded_model_key=enr.emb_model_keys.get(v.id),
+            indexed_model_version_id=enr.indexed_mv_map.get(v.id),
+            audio_asset_id=enr.audio_asset_ids.get(v.id),
+            audio_fingerprint_count=enr.audio_fp_counts.get(v.id, 0),
+            audio_algorithm=enr.audio_algorithms.get(v.id),
+            collections=enr.collections_map.get(v.id, []),
         )
         for v in rows
     ]
@@ -567,29 +617,22 @@ def get_video(session: Session, video_id: str) -> VideoRecordDTO | None:
         )
         or 0
     )
-    (
-        thumb_ids,
-        proxy_ids,
-        frame_counts,
-        scene_counts,
-        fp_counts,
-        emb_counts,
-        emb_model_keys,
-        indexed_mv_map,
-        collections_map,
-    ) = _video_enrichment_maps(session, [video.id])
+    enr = _video_enrichment_maps(session, [video.id])
     return _to_video_dto(
         video,
         duplicate_count=dup_count,
-        has_thumbnail=video.id in thumb_ids,
-        has_preview_proxy=video.id in proxy_ids,
-        extracted_frame_count=frame_counts.get(video.id, 0),
-        scene_count=scene_counts.get(video.id, 0),
-        fingerprint_count=fp_counts.get(video.id, 0),
-        embedding_count=emb_counts.get(video.id, 0),
-        embedded_model_key=emb_model_keys.get(video.id),
-        indexed_model_version_id=indexed_mv_map.get(video.id),
-        collections=collections_map.get(video.id, []),
+        has_thumbnail=video.id in enr.thumb_ids,
+        has_preview_proxy=video.id in enr.proxy_ids,
+        extracted_frame_count=enr.frame_counts.get(video.id, 0),
+        scene_count=enr.scene_counts.get(video.id, 0),
+        fingerprint_count=enr.fp_counts.get(video.id, 0),
+        embedding_count=enr.emb_counts.get(video.id, 0),
+        embedded_model_key=enr.emb_model_keys.get(video.id),
+        indexed_model_version_id=enr.indexed_mv_map.get(video.id),
+        audio_asset_id=enr.audio_asset_ids.get(video.id),
+        audio_fingerprint_count=enr.audio_fp_counts.get(video.id, 0),
+        audio_algorithm=enr.audio_algorithms.get(video.id),
+        collections=enr.collections_map.get(video.id, []),
     )
 
 
@@ -1125,6 +1168,23 @@ def get_dashboard_stats(session: Session) -> DashboardStatsData:
         )
         or 0
     )
+    total_reference_audio = int(
+        session.scalar(
+            select(func.count(AudioAsset.id)).where(
+                AudioAsset.role == VideoRole.REFERENCE.value,
+                AudioAsset.video_id.is_(None),
+            )
+        )
+        or 0
+    )
+    indexed_audio_count = int(
+        session.scalar(
+            select(func.count(func.distinct(AudioAsset.id)))
+            .join(AudioFingerprint, AudioFingerprint.audio_asset_id == AudioAsset.id)
+            .where(AudioAsset.role == VideoRole.REFERENCE.value)
+        )
+        or 0
+    )
 
     if corrupted_index_count > 0:
         index_health = "corrupted"
@@ -1150,6 +1210,8 @@ def get_dashboard_stats(session: Session) -> DashboardStatsData:
         active_index_count=active_index_count,
         indexed_reference_count=indexed_reference_count,
         indexed_vector_count=indexed_vector_count,
+        total_reference_audio=total_reference_audio,
+        indexed_audio_count=indexed_audio_count,
         recent_jobs=recent_jobs,
         recent_videos=recent_videos,
     )
@@ -1164,6 +1226,14 @@ def list_collections(session: Session) -> list[CollectionSummaryDTO]:
             )
         ).all()
     }
+    audio_counts = {
+        str(cid): int(cnt)
+        for cid, cnt in session.execute(
+            select(
+                CollectionAudioAsset.collection_id, func.count(CollectionAudioAsset.audio_asset_id)
+            ).group_by(CollectionAudioAsset.collection_id)
+        ).all()
+    }
     rows = list(
         session.scalars(
             select(ReferenceCollection).order_by(ReferenceCollection.name.asc())
@@ -1175,6 +1245,7 @@ def list_collections(session: Session) -> list[CollectionSummaryDTO]:
             name=row.name,
             description=row.description,
             video_count=counts.get(row.id, 0),
+            audio_count=audio_counts.get(row.id, 0),
             created_at=row.created_at,
             updated_at=row.updated_at,
         )
@@ -1250,11 +1321,20 @@ def update_collection(
         )
         or 0
     )
+    audio_count = int(
+        session.scalar(
+            select(func.count(CollectionAudioAsset.audio_asset_id)).where(
+                CollectionAudioAsset.collection_id == collection_id
+            )
+        )
+        or 0
+    )
     return CollectionSummaryDTO(
         id=row.id,
         name=row.name,
         description=row.description,
         video_count=video_count,
+        audio_count=audio_count,
         created_at=row.created_at,
         updated_at=row.updated_at,
     )
@@ -1332,3 +1412,551 @@ def reconcile_reference_staleness_for_model(
             ref.indexing_status = "stale"
         ref.updated_at = now
     session.commit()
+
+
+# ---------------------------------------------------------------------------
+# Audio Assets, Audio Fingerprints & Audio Collection Membership (M6)
+# ---------------------------------------------------------------------------
+
+
+def _select_preferred_fingerprint(
+    fps: list[AudioFingerprint],
+    *,
+    preferred_algorithm: str | None = None,
+) -> AudioFingerprint | None:
+    if not fps:
+        return None
+    if preferred_algorithm:
+        for fp in fps:
+            if fp.algorithm == preferred_algorithm:
+                return fp
+    for fp in fps:
+        if fp.algorithm == ALGO_CHROMAPRINT_FPCALC:
+            return fp
+    return sorted(fps, key=lambda f: f.created_at, reverse=True)[0]
+
+
+def _audio_asset_collections_map(
+    session: Session, assets: list[AudioAsset]
+) -> dict[str, list[CollectionRefDTO]]:
+    standalone_ids = [a.id for a in assets if a.video_id is None]
+    video_ids = [a.video_id for a in assets if a.video_id is not None]
+    result: dict[str, list[CollectionRefDTO]] = {}
+
+    if standalone_ids:
+        rows = session.execute(
+            select(
+                CollectionAudioAsset.audio_asset_id,
+                ReferenceCollection.id,
+                ReferenceCollection.name,
+            )
+            .join(ReferenceCollection, ReferenceCollection.id == CollectionAudioAsset.collection_id)
+            .where(CollectionAudioAsset.audio_asset_id.in_(standalone_ids))
+            .order_by(ReferenceCollection.name.asc())
+        ).all()
+        for aid, cid, cname in rows:
+            result.setdefault(str(aid), []).append(CollectionRefDTO(id=str(cid), name=str(cname)))
+
+    if video_ids:
+        v_rows = session.execute(
+            select(
+                CollectionVideo.video_id,
+                ReferenceCollection.id,
+                ReferenceCollection.name,
+            )
+            .join(ReferenceCollection, ReferenceCollection.id == CollectionVideo.collection_id)
+            .where(CollectionVideo.video_id.in_(video_ids))
+            .order_by(ReferenceCollection.name.asc())
+        ).all()
+        by_video: dict[str, list[CollectionRefDTO]] = {}
+        for vid, cid, cname in v_rows:
+            by_video.setdefault(str(vid), []).append(
+                CollectionRefDTO(id=str(cid), name=str(cname))
+            )
+        for asset in assets:
+            if asset.video_id is not None:
+                result[asset.id] = list(by_video.get(asset.video_id, []))
+
+    return result
+
+
+def _to_audio_asset_dtos(
+    session: Session,
+    assets: list[AudioAsset],
+    *,
+    preferred_algorithm: str | None = None,
+) -> list[AudioAssetDTO]:
+    if not assets:
+        return []
+    asset_ids = [a.id for a in assets]
+    video_ids = [a.video_id for a in assets if a.video_id is not None]
+    checksums = [a.sha256_checksum for a in assets]
+
+    dup_counts = {
+        str(sha): max(0, int(cnt) - 1)
+        for sha, cnt in session.execute(
+            select(AudioAsset.sha256_checksum, func.count(AudioAsset.id))
+            .where(AudioAsset.sha256_checksum.in_(checksums))
+            .group_by(AudioAsset.sha256_checksum)
+        ).all()
+    }
+
+    video_names: dict[str, str] = {}
+    if video_ids:
+        video_names = {
+            str(vid): str(name)
+            for vid, name in session.execute(
+                select(Video.id, Video.display_name).where(Video.id.in_(video_ids))
+            ).all()
+        }
+
+    fps_by_asset: dict[str, list[AudioFingerprint]] = {}
+    for fp in session.scalars(
+        select(AudioFingerprint).where(AudioFingerprint.audio_asset_id.in_(asset_ids))
+    ).all():
+        fps_by_asset.setdefault(fp.audio_asset_id, []).append(fp)
+
+    cols_map = _audio_asset_collections_map(session, assets)
+
+    dtos: list[AudioAssetDTO] = []
+    for asset in assets:
+        chosen_fp = _select_preferred_fingerprint(
+            fps_by_asset.get(asset.id, []),
+            preferred_algorithm=preferred_algorithm,
+        )
+        dtos.append(
+            AudioAssetDTO(
+                id=asset.id,
+                video_id=asset.video_id,
+                video_display_name=(
+                    video_names.get(asset.video_id) if asset.video_id is not None else None
+                ),
+                role=VideoRole(asset.role),
+                source_kind="video" if asset.video_id is not None else "standalone",
+                display_name=asset.display_name,
+                source_path=asset.source_path,
+                duration_seconds=asset.duration_seconds,
+                sample_rate=asset.sample_rate,
+                channels=asset.channels,
+                sha256_checksum=asset.sha256_checksum,
+                duplicate_count=dup_counts.get(asset.sha256_checksum, 0),
+                algorithm=chosen_fp.algorithm if chosen_fp else None,
+                subfingerprint_count=chosen_fp.subfingerprint_count if chosen_fp else 0,
+                fingerprint_created_at=chosen_fp.created_at if chosen_fp else None,
+                collections=cols_map.get(asset.id, []),
+                created_at=asset.created_at,
+            )
+        )
+    return dtos
+
+
+def upsert_video_audio_fingerprint(
+    session: Session,
+    *,
+    video_id: str,
+    duration_seconds: float,
+    sha256_checksum: str,
+    fingerprint: ComputedAudioFingerprint,
+) -> AudioAssetDTO:
+    """Persist or update the audio asset & fingerprint for an imported video."""
+    video = session.get(Video, video_id)
+    if video is None:
+        raise KeyError("VIDEO_NOT_FOUND")
+
+    now = utc_now_iso()
+    asset = session.scalar(select(AudioAsset).where(AudioAsset.video_id == video_id))
+    if asset is None:
+        asset = AudioAsset(
+            id=str(uuid.uuid4()),
+            video_id=video_id,
+            role=video.role,
+            display_name=video.display_name,
+            source_path=video.source_path,
+            normalized_relative_path=None,
+            duration_seconds=round(duration_seconds, 3),
+            sample_rate=AUDIO_SAMPLE_RATE,
+            channels=AUDIO_CHANNELS,
+            sha256_checksum=sha256_checksum,
+            created_at=now,
+        )
+        session.add(asset)
+        session.flush()
+    else:
+        asset.role = video.role
+        asset.display_name = video.display_name
+        asset.source_path = video.source_path
+        asset.duration_seconds = round(duration_seconds, 3)
+        asset.sample_rate = AUDIO_SAMPLE_RATE
+        asset.channels = AUDIO_CHANNELS
+        asset.sha256_checksum = sha256_checksum
+
+    existing_fp = session.scalar(
+        select(AudioFingerprint).where(
+            AudioFingerprint.audio_asset_id == asset.id,
+            AudioFingerprint.algorithm == fingerprint.algorithm,
+        )
+    )
+    if existing_fp is None:
+        session.add(
+            AudioFingerprint(
+                id=str(uuid.uuid4()),
+                audio_asset_id=asset.id,
+                algorithm=fingerprint.algorithm,
+                duration_seconds=fingerprint.duration_seconds,
+                subfingerprint_count=fingerprint.subfingerprint_count,
+                raw_fingerprint_blob=fingerprint.raw_fingerprint_blob,
+                encoded_fingerprint=fingerprint.encoded_fingerprint,
+                created_at=now,
+            )
+        )
+    else:
+        existing_fp.duration_seconds = fingerprint.duration_seconds
+        existing_fp.subfingerprint_count = fingerprint.subfingerprint_count
+        existing_fp.raw_fingerprint_blob = fingerprint.raw_fingerprint_blob
+        existing_fp.encoded_fingerprint = fingerprint.encoded_fingerprint
+        existing_fp.created_at = now
+
+    session.commit()
+    return _to_audio_asset_dtos(session, [asset], preferred_algorithm=fingerprint.algorithm)[0]
+
+
+def create_standalone_audio_asset_with_fingerprint(
+    session: Session,
+    *,
+    display_name: str,
+    source_path: str,
+    duration_seconds: float,
+    sha256_checksum: str,
+    fingerprint: ComputedAudioFingerprint,
+    collection_id: str | None = None,
+) -> tuple[AudioAssetDTO, list[str]]:
+    """Persist a standalone local audio reference track and its acoustic fingerprint."""
+    if collection_id and session.get(ReferenceCollection, collection_id) is None:
+        raise KeyError("COLLECTION_NOT_FOUND")
+
+    existing_dup_ids = list(
+        session.scalars(
+            select(AudioAsset.id).where(AudioAsset.sha256_checksum == sha256_checksum)
+        ).all()
+    )
+
+    now = utc_now_iso()
+    asset_id = str(uuid.uuid4())
+    asset = AudioAsset(
+        id=asset_id,
+        video_id=None,
+        role=VideoRole.REFERENCE.value,
+        display_name=display_name,
+        source_path=source_path,
+        normalized_relative_path=None,
+        duration_seconds=round(duration_seconds, 3),
+        sample_rate=AUDIO_SAMPLE_RATE,
+        channels=AUDIO_CHANNELS,
+        sha256_checksum=sha256_checksum,
+        created_at=now,
+    )
+    session.add(asset)
+    session.flush()
+
+    session.add(
+        AudioFingerprint(
+            id=str(uuid.uuid4()),
+            audio_asset_id=asset_id,
+            algorithm=fingerprint.algorithm,
+            duration_seconds=fingerprint.duration_seconds,
+            subfingerprint_count=fingerprint.subfingerprint_count,
+            raw_fingerprint_blob=fingerprint.raw_fingerprint_blob,
+            encoded_fingerprint=fingerprint.encoded_fingerprint,
+            created_at=now,
+        )
+    )
+
+    if collection_id:
+        session.add(
+            CollectionAudioAsset(
+                collection_id=collection_id,
+                audio_asset_id=asset_id,
+                added_at=now,
+            )
+        )
+
+    session.commit()
+    dto = _to_audio_asset_dtos(session, [asset], preferred_algorithm=fingerprint.algorithm)[0]
+    return dto, existing_dup_ids
+
+
+def list_audio_assets(
+    session: Session,
+    *,
+    role: VideoRole | None = None,
+    source_kind: str | None = None,
+    collection_id: str | None = None,
+    search: str | None = None,
+    preferred_algorithm: str | None = None,
+    limit: int = 100,
+    offset: int = 0,
+) -> tuple[list[AudioAssetDTO], int, int, int]:
+    stmt = select(AudioAsset)
+    count_stmt = select(func.count(AudioAsset.id))
+
+    if role is not None:
+        stmt = stmt.where(AudioAsset.role == role.value)
+        count_stmt = count_stmt.where(AudioAsset.role == role.value)
+
+    if source_kind == "standalone":
+        stmt = stmt.where(AudioAsset.video_id.is_(None))
+        count_stmt = count_stmt.where(AudioAsset.video_id.is_(None))
+    elif source_kind == "video":
+        stmt = stmt.where(AudioAsset.video_id.is_not(None))
+        count_stmt = count_stmt.where(AudioAsset.video_id.is_not(None))
+
+    if collection_id and collection_id.strip():
+        cid = collection_id.strip()
+        standalone_subq = select(CollectionAudioAsset.audio_asset_id).where(
+            CollectionAudioAsset.collection_id == cid
+        )
+        video_subq = select(CollectionVideo.video_id).where(CollectionVideo.collection_id == cid)
+        col_cond = AudioAsset.id.in_(standalone_subq) | AudioAsset.video_id.in_(video_subq)
+        stmt = stmt.where(col_cond)
+        count_stmt = count_stmt.where(col_cond)
+
+    if search and search.strip():
+        pattern = f"%{search.strip()}%"
+        cond = (
+            AudioAsset.display_name.ilike(pattern)
+            | AudioAsset.source_path.ilike(pattern)
+            | AudioAsset.sha256_checksum.ilike(pattern)
+        )
+        stmt = stmt.where(cond)
+        count_stmt = count_stmt.where(cond)
+
+    total = int(session.scalar(count_stmt) or 0)
+    rows = list(
+        session.scalars(
+            stmt.order_by(AudioAsset.created_at.desc()).offset(offset).limit(limit)
+        ).all()
+    )
+
+    standalone_count = int(
+        session.scalar(
+            select(func.count(AudioAsset.id)).where(
+                AudioAsset.role == VideoRole.REFERENCE.value,
+                AudioAsset.video_id.is_(None),
+            )
+        )
+        or 0
+    )
+    video_audio_count = int(
+        session.scalar(
+            select(func.count(AudioAsset.id)).where(
+                AudioAsset.role == VideoRole.REFERENCE.value,
+                AudioAsset.video_id.is_not(None),
+            )
+        )
+        or 0
+    )
+
+    dtos = _to_audio_asset_dtos(session, rows, preferred_algorithm=preferred_algorithm)
+    return dtos, total, standalone_count, video_audio_count
+
+
+def get_audio_asset(
+    session: Session,
+    audio_asset_id: str,
+    *,
+    preferred_algorithm: str | None = None,
+) -> AudioAssetDTO | None:
+    asset = session.get(AudioAsset, audio_asset_id)
+    if asset is None:
+        return None
+    return _to_audio_asset_dtos(session, [asset], preferred_algorithm=preferred_algorithm)[0]
+
+
+def delete_standalone_audio_asset(session: Session, audio_asset_id: str) -> str:
+    """Delete a standalone audio reference record while preserving source media on disk."""
+    asset = session.get(AudioAsset, audio_asset_id)
+    if asset is None:
+        return "not_found"
+    if asset.video_id is not None:
+        return "linked_to_video"
+    session.delete(asset)
+    session.commit()
+    return "deleted"
+
+
+def add_audio_to_collection(
+    session: Session, *, collection_id: str, audio_asset_id: str
+) -> bool:
+    if session.get(ReferenceCollection, collection_id) is None:
+        raise KeyError("COLLECTION_NOT_FOUND")
+    asset = session.get(AudioAsset, audio_asset_id)
+    if asset is None:
+        raise KeyError("AUDIO_NOT_FOUND")
+    if asset.video_id is not None:
+        return add_video_to_collection(
+            session, collection_id=collection_id, video_id=asset.video_id
+        )
+    existing = session.get(CollectionAudioAsset, (collection_id, audio_asset_id))
+    if existing is None:
+        session.add(
+            CollectionAudioAsset(
+                collection_id=collection_id,
+                audio_asset_id=audio_asset_id,
+                added_at=utc_now_iso(),
+            )
+        )
+        session.commit()
+    return True
+
+
+def remove_audio_from_collection(
+    session: Session, *, collection_id: str, audio_asset_id: str
+) -> bool:
+    asset = session.get(AudioAsset, audio_asset_id)
+    if asset is not None and asset.video_id is not None:
+        return remove_video_from_collection(
+            session, collection_id=collection_id, video_id=asset.video_id
+        )
+    existing = session.get(CollectionAudioAsset, (collection_id, audio_asset_id))
+    if existing is None:
+        return False
+    session.delete(existing)
+    session.commit()
+    return True
+
+
+def get_video_audio_fingerprint(
+    session: Session,
+    video_id: str,
+    *,
+    preferred_algorithm: str | None = None,
+) -> tuple[AudioAsset, AudioFingerprint] | None:
+    asset = session.scalar(select(AudioAsset).where(AudioAsset.video_id == video_id))
+    if asset is None:
+        return None
+    fps = list(
+        session.scalars(
+            select(AudioFingerprint).where(AudioFingerprint.audio_asset_id == asset.id)
+        ).all()
+    )
+    chosen = _select_preferred_fingerprint(fps, preferred_algorithm=preferred_algorithm)
+    if chosen is None:
+        return None
+    return asset, chosen
+
+
+def list_reference_audio_fingerprints(
+    session: Session,
+    *,
+    preferred_algorithm: str | None = None,
+    collection_id: str | None = None,
+    source_kind: str | None = None,
+    exclude_video_id: str | None = None,
+) -> list[IndexedAudioCandidate]:
+    stmt = select(AudioAsset).where(AudioAsset.role == VideoRole.REFERENCE.value)
+
+    if exclude_video_id:
+        stmt = stmt.where(
+            AudioAsset.video_id.is_(None) | (AudioAsset.video_id != exclude_video_id)
+        )
+
+    if source_kind == "standalone":
+        stmt = stmt.where(AudioAsset.video_id.is_(None))
+    elif source_kind == "video":
+        stmt = stmt.where(AudioAsset.video_id.is_not(None))
+
+    if collection_id and collection_id.strip():
+        cid = collection_id.strip()
+        standalone_subq = select(CollectionAudioAsset.audio_asset_id).where(
+            CollectionAudioAsset.collection_id == cid
+        )
+        video_subq = select(CollectionVideo.video_id).where(CollectionVideo.collection_id == cid)
+        stmt = stmt.where(AudioAsset.id.in_(standalone_subq) | AudioAsset.video_id.in_(video_subq))
+
+    assets = list(session.scalars(stmt.order_by(AudioAsset.created_at.desc())).all())
+    if not assets:
+        return []
+
+    asset_ids = [a.id for a in assets]
+    fps_by_asset: dict[str, list[AudioFingerprint]] = {}
+    for fp in session.scalars(
+        select(AudioFingerprint).where(AudioFingerprint.audio_asset_id.in_(asset_ids))
+    ).all():
+        fps_by_asset.setdefault(fp.audio_asset_id, []).append(fp)
+
+    candidates: list[IndexedAudioCandidate] = []
+    for asset in assets:
+        chosen = _select_preferred_fingerprint(
+            fps_by_asset.get(asset.id, []),
+            preferred_algorithm=preferred_algorithm,
+        )
+        if chosen is None:
+            continue
+        candidates.append(
+            IndexedAudioCandidate(
+                audio_asset_id=asset.id,
+                video_id=asset.video_id,
+                display_name=asset.display_name,
+                source_kind="video" if asset.video_id is not None else "standalone",
+                algorithm=chosen.algorithm,
+                duration_seconds=chosen.duration_seconds,
+                sha256_checksum=asset.sha256_checksum,
+                raw_fingerprint_blob=chosen.raw_fingerprint_blob,
+            )
+        )
+    return candidates
+
+
+def sync_audio_index_version(session: Session, *, active_algorithm: str) -> IndexVersion:
+    """Maintain an active index_versions metadata record for local audio sub-fingerprints."""
+    rows = session.execute(
+        select(
+            AudioAsset.id,
+            AudioFingerprint.algorithm,
+            AudioFingerprint.subfingerprint_count,
+            AudioFingerprint.raw_fingerprint_blob,
+        )
+        .join(AudioFingerprint, AudioFingerprint.audio_asset_id == AudioAsset.id)
+        .where(AudioAsset.role == VideoRole.REFERENCE.value)
+        .order_by(AudioAsset.id.asc(), AudioFingerprint.algorithm.asc())
+    ).all()
+
+    hasher = hashlib.sha256()
+    total_subfps = 0
+    for aid, algo, count, blob in rows:
+        total_subfps += int(count)
+        blob_sha = hashlib.sha256(blob).hexdigest()
+        hasher.update(f"{aid}:{algo}:{count}:{blob_sha}\n".encode())
+    checksum = hasher.hexdigest()
+
+    now = utc_now_iso()
+    idx_row = session.scalar(
+        select(IndexVersion)
+        .where(IndexVersion.index_type == "audio_subfingerprint")
+        .order_by(IndexVersion.updated_at.desc())
+        .limit(1)
+    )
+    if idx_row is None:
+        idx_row = IndexVersion(
+            id=str(uuid.uuid4()),
+            index_type="audio_subfingerprint",
+            model_version_id=None,
+            schema_version=1,
+            backend_engine=active_algorithm,
+            relative_path="sqlite://audio_fingerprints",
+            entry_count=total_subfps,
+            checksum_sha256=checksum,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(idx_row)
+    else:
+        idx_row.backend_engine = active_algorithm
+        idx_row.entry_count = total_subfps
+        idx_row.checksum_sha256 = checksum
+        idx_row.status = "active"
+        idx_row.updated_at = now
+
+    session.commit()
+    return idx_row

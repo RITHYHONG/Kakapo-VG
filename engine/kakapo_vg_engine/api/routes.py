@@ -16,11 +16,31 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from kakapo_vg_engine import __version__
+from kakapo_vg_engine.audio.extractor import (
+    AudioProcessingError,
+    extract_normalized_mono_wav,
+    probe_audio_file,
+)
+from kakapo_vg_engine.audio.fingerprint import (
+    ALGO_CHROMAPRINT_FPCALC,
+    active_audio_algorithm,
+    fingerprint_normalized_wav,
+)
+from kakapo_vg_engine.audio.matcher import match_audio_against_candidates
 from kakapo_vg_engine.config import EngineConfig, detect_hardware
 from kakapo_vg_engine.contracts.schemas import (
+    AnalyzeVideoAudioRequest,
     ApiEnvelope,
     ApiError,
+    AudioAssetListData,
+    AudioImportData,
+    AudioImportRequest,
+    AudioMatchSegmentDTO,
+    AudioReferenceMatchDTO,
+    AudioSearchData,
     BackupData,
+    CollectionAudioMembershipData,
+    CollectionAudioRequest,
     CollectionDeleteData,
     CollectionListData,
     CollectionMembershipData,
@@ -30,6 +50,7 @@ from kakapo_vg_engine.contracts.schemas import (
     ComparisonSummaryDTO,
     CreateCollectionRequest,
     DashboardStatsData,
+    DeleteAudioAssetData,
     DeleteVideoData,
     DetectScenesRequest,
     DiagnosticsData,
@@ -61,6 +82,7 @@ from kakapo_vg_engine.contracts.schemas import (
     ResolvedMediaData,
     RetryJobData,
     SceneListData,
+    SearchVideoAudioRequest,
     SettingsData,
     SettingsUpdateRequest,
     ShutdownData,
@@ -78,7 +100,7 @@ from kakapo_vg_engine.contracts.schemas import (
 )
 from kakapo_vg_engine.db import repository
 from kakapo_vg_engine.db.engine import backup_sqlite_database
-from kakapo_vg_engine.db.models import ModelVersion, ScanJob, Video
+from kakapo_vg_engine.db.models import ModelVersion, ReferenceCollection, ScanJob, Video
 from kakapo_vg_engine.indexing.manager import IndexManagerError, VisualIndexManager
 from kakapo_vg_engine.jobs.lifecycle import JobManager
 from kakapo_vg_engine.jobs.worker import BackgroundJobWorker
@@ -93,6 +115,7 @@ from kakapo_vg_engine.security.paths import (
     cleanup_video_artifacts,
     create_safe_job_temp_dir,
     resolve_confined_artifact_path,
+    validate_import_audio_path,
     validate_import_video_path,
 )
 from kakapo_vg_engine.vision.embedder import OnnxVisualEmbedder, load_video_embedding_matrix
@@ -386,6 +409,245 @@ def _execute_import_job(
         job_manager.unregister_active_job(job_id)
 
 
+def _execute_audio_import_job(
+    *,
+    config: EngineConfig,
+    session_factory: sessionmaker[Session],
+    job_manager: JobManager,
+    payload: AudioImportRequest,
+    correlation_id: str,
+    retry_of_job_id: str | None = None,
+) -> tuple[AudioImportData | None, ApiError | None, int]:
+    """Validate, extract ephemeral mono PCM, fingerprint, and persist a standalone audio track."""
+    with session_factory() as session:
+        if (
+            payload.collection_id
+            and session.get(ReferenceCollection, payload.collection_id) is None
+        ):
+            return (
+                None,
+                ApiError(
+                    code="COLLECTION_NOT_FOUND",
+                    message="Requested reference collection does not exist.",
+                    retryable=False,
+                ),
+                404,
+            )
+        job = job_manager.create_job(
+            session,
+            job_type=JobType.INDEX_REFERENCE,
+            profile=payload.profile,
+            correlation_id=correlation_id,
+            video_id=None,
+            config={
+                "task": "import_audio",
+                "source_path": payload.source_path,
+                "display_name": payload.display_name,
+                "collection_id": payload.collection_id,
+            },
+            retry_of_job_id=retry_of_job_id,
+            initial_message="Queued local audio reference validation and fingerprinting.",
+        )
+        job_id = job.id
+
+    cancel_flag = job_manager.register_active_job(job_id)
+    job_temp_dir: Path | None = None
+    temp_wav: Path | None = None
+    try:
+        with session_factory() as session:
+            job_manager.transition(
+                session,
+                job_id,
+                JobStatus.INITIALIZING,
+                message="Validating local audio file path and permissions.",
+                progress_percent=10.0,
+            )
+
+        canonical_path = validate_import_audio_path(payload.source_path)
+
+        with session_factory() as session:
+            job_manager.transition(
+                session,
+                job_id,
+                JobStatus.EXTRACTING_METADATA,
+                message="Inspecting audio stream with FFprobe and computing SHA-256 checksum.",
+                progress_percent=25.0,
+                details={"filename": canonical_path.name},
+            )
+            settings, _ = repository.get_settings(session)
+            raw_threads = settings.get("processing.max_cpu_threads")
+            max_threads = int(raw_threads) if isinstance(raw_threads, (int, float)) else None
+
+        probed = probe_audio_file(canonical_path, ffprobe_bin=config.ffprobe_bin)
+        if cancel_flag.is_set():
+            raise OperationCancelledError("Audio import cancelled before checksum computation.")
+
+        checksum = compute_file_sha256(canonical_path, cancel_check=cancel_flag.is_set)
+        active_algo, _ = active_audio_algorithm(config.fpcalc_bin)
+
+        with session_factory() as session:
+            job_manager.transition(
+                session,
+                job_id,
+                JobStatus.ANALYZING_AUDIO,
+                message=f"Extracting 11,025 Hz mono PCM and fingerprinting ({active_algo})…",
+                progress_percent=50.0,
+                details={"audio_algorithm": active_algo},
+            )
+
+        job_temp_dir = create_safe_job_temp_dir(config.temp_dir, job_id)
+        temp_wav = job_temp_dir / "audio_11025_mono.wav"
+        stderr_log = job_temp_dir / "ffmpeg_audio_import.log"
+
+        decoded_dur = extract_normalized_mono_wav(
+            canonical_path,
+            temp_wav,
+            stderr_log_path=stderr_log,
+            duration_seconds=probed.duration_seconds,
+            ffmpeg_bin=config.ffmpeg_bin,
+            max_cpu_threads=max_threads,
+            cancel_check=cancel_flag.is_set,
+        )
+        computed = fingerprint_normalized_wav(
+            temp_wav,
+            fpcalc_bin=config.fpcalc_bin,
+            cancel_check=cancel_flag.is_set,
+        )
+
+        tag_title = probed.tags.get("title")
+        fallback_name = tag_title or canonical_path.stem or canonical_path.name
+        display_name = (payload.display_name or fallback_name).strip() or canonical_path.name
+
+        with session_factory() as session:
+            audio_dto, dup_ids = repository.create_standalone_audio_asset_with_fingerprint(
+                session,
+                display_name=display_name,
+                source_path=str(canonical_path),
+                duration_seconds=decoded_dur,
+                sha256_checksum=checksum,
+                fingerprint=computed,
+                collection_id=payload.collection_id,
+            )
+            repository.sync_audio_index_version(session, active_algorithm=computed.algorithm)
+            job_manager.transition(
+                session,
+                job_id,
+                JobStatus.COMPLETED,
+                message=(
+                    f"Indexed reference audio '{display_name}' locally "
+                    f"({computed.algorithm}, {computed.subfingerprint_count} sub-fingerprints)."
+                ),
+                progress_percent=100.0,
+                details={
+                    "audio_asset_id": audio_dto.id,
+                    "audio_algorithm": computed.algorithm,
+                    "subfingerprint_count": computed.subfingerprint_count,
+                    "duration_seconds": decoded_dur,
+                    "exact_duplicate_count": len(dup_ids),
+                },
+            )
+            job_dto = repository.get_job_with_events(session, job_id)
+            assert job_dto is not None
+
+        return (
+            AudioImportData(
+                audio=audio_dto,
+                job=job_dto,
+                exact_duplicate_of_audio_ids=dup_ids,
+            ),
+            None,
+            200,
+        )
+
+    except OperationCancelledError as exc:
+        with session_factory() as session:
+            job_manager.cancel_job(session, job_id, reason=str(exc))
+        return (
+            None,
+            ApiError(
+                code="JOB_CANCELLED",
+                message=str(exc),
+                retryable=True,
+                details={"job_id": job_id},
+            ),
+            409,
+        )
+    except PathSecurityError as exc:
+        with session_factory() as session:
+            job_manager.transition(
+                session,
+                job_id,
+                JobStatus.FAILED,
+                message=exc.message,
+                level=EventLevel.ERROR,
+                error_code=exc.code,
+                error_message=exc.message,
+                recoverable=False,
+            )
+        status = 404 if exc.code == "FILE_NOT_FOUND" else 400
+        return (
+            None,
+            ApiError(
+                code=exc.code,
+                message=exc.message,
+                retryable=False,
+                details={"job_id": job_id},
+            ),
+            status,
+        )
+    except AudioProcessingError as exc:
+        with session_factory() as session:
+            job_manager.transition(
+                session,
+                job_id,
+                JobStatus.FAILED,
+                message=exc.message,
+                level=EventLevel.ERROR,
+                error_code=exc.code,
+                error_message=exc.message,
+                recoverable=exc.retryable,
+                details=exc.details,
+            )
+        return (
+            None,
+            ApiError(
+                code=exc.code,
+                message=exc.message,
+                retryable=exc.retryable,
+                details={**exc.details, "job_id": job_id},
+            ),
+            422,
+        )
+    except Exception:  # noqa: BLE001
+        with session_factory() as session:
+            job_manager.transition(
+                session,
+                job_id,
+                JobStatus.FAILED,
+                message="Unexpected error while importing audio reference.",
+                level=EventLevel.ERROR,
+                error_code="AUDIO_IMPORT_INTERNAL_ERROR",
+                error_message="Unexpected error while importing audio reference.",
+                recoverable=True,
+            )
+        return (
+            None,
+            ApiError(
+                code="AUDIO_IMPORT_INTERNAL_ERROR",
+                message="Unexpected error while importing audio reference.",
+                retryable=True,
+                details={"job_id": job_id},
+            ),
+            500,
+        )
+    finally:
+        if temp_wav is not None and temp_wav.exists():
+            temp_wav.unlink(missing_ok=True)
+        if job_temp_dir is not None:
+            cleanup_temp_dir(job_temp_dir, config.temp_dir)
+        job_manager.unregister_active_job(job_id)
+
+
 def create_router(
     *,
     config: EngineConfig,
@@ -401,7 +663,7 @@ def create_router(
     router = APIRouter(prefix="/v1")
 
     def _build_model_list(session: Session) -> ModelListData:
-        hw = detect_hardware(config.ffmpeg_bin, config.ffprobe_bin)
+        hw = detect_hardware(config.ffmpeg_bin, config.ffprobe_bin, config.fpcalc_bin)
         ver_ids = [
             row_id
             for (row_id,) in session.execute(select(ModelVersion.id)).all()
@@ -427,7 +689,7 @@ def create_router(
 
     @router.get("/health")
     def health(request: Request) -> dict[str, Any]:
-        hw = detect_hardware(config.ffmpeg_bin, config.ffprobe_bin)
+        hw = detect_hardware(config.ffmpeg_bin, config.ffprobe_bin, config.fpcalc_bin)
         with session_factory() as session:
             row = session.execute(
                 text("SELECT version_num FROM alembic_version LIMIT 1")
@@ -447,13 +709,14 @@ def create_router(
                 "available_ram_mb": hw["available_ram_mb"],
                 "ffmpeg_available": hw["ffmpeg"]["available"],
                 "ffprobe_available": hw["ffprobe"]["available"],
+                "fpcalc_available": hw["fpcalc"]["available"],
             },
         )
         return _ok(request, "system.health", data)
 
     @router.get("/diagnostics")
     def diagnostics(request: Request) -> dict[str, Any]:
-        hw = detect_hardware(config.ffmpeg_bin, config.ffprobe_bin)
+        hw = detect_hardware(config.ffmpeg_bin, config.ffprobe_bin, config.fpcalc_bin)
         with session_factory() as session:
             row = session.execute(
                 text("SELECT version_num FROM alembic_version LIMIT 1")
@@ -543,6 +806,9 @@ def create_router(
         with session_factory() as session:
             index_manager.remove_video_vectors(session, video_id)
             deleted = repository.delete_video(session, video_id)
+            if deleted:
+                active_algo, _ = active_audio_algorithm(config.fpcalc_bin)
+                repository.sync_audio_index_version(session, active_algorithm=active_algo)
         if not deleted:
             return _fail(
                 request,
@@ -1225,6 +1491,346 @@ def create_router(
             ),
         )
 
+    @router.post("/collections/{collection_id}/audio")
+    def add_audio_to_collection(
+        request: Request, collection_id: str, payload: CollectionAudioRequest
+    ) -> Any:
+        with session_factory() as session:
+            try:
+                repository.add_audio_to_collection(
+                    session,
+                    collection_id=collection_id,
+                    audio_asset_id=payload.audio_asset_id,
+                )
+            except KeyError as exc:
+                code = str(exc.args[0]) if exc.args else "NOT_FOUND"
+                msg = (
+                    "Requested reference collection does not exist."
+                    if code == "COLLECTION_NOT_FOUND"
+                    else "Requested audio reference record does not exist."
+                )
+                return _fail(
+                    request,
+                    "collections.add_audio",
+                    status_code=404,
+                    code=code,
+                    message=msg,
+                )
+        return _ok(
+            request,
+            "collections.add_audio",
+            CollectionAudioMembershipData(
+                collection_id=collection_id,
+                audio_asset_id=payload.audio_asset_id,
+                member=True,
+            ),
+        )
+
+    @router.delete("/collections/{collection_id}/audio/{audio_asset_id}")
+    def remove_audio_from_collection(
+        request: Request, collection_id: str, audio_asset_id: str
+    ) -> Any:
+        with session_factory() as session:
+            repository.remove_audio_from_collection(
+                session, collection_id=collection_id, audio_asset_id=audio_asset_id
+            )
+        return _ok(
+            request,
+            "collections.remove_audio",
+            CollectionAudioMembershipData(
+                collection_id=collection_id,
+                audio_asset_id=audio_asset_id,
+                member=False,
+            ),
+        )
+
+    @router.post("/audio/import")
+    def import_audio_reference(request: Request, payload: AudioImportRequest) -> Any:
+        _, corr_id = _request_ids(request)
+        result, err, status_code = _execute_audio_import_job(
+            config=config,
+            session_factory=session_factory,
+            job_manager=job_manager,
+            payload=payload,
+            correlation_id=corr_id,
+        )
+        if err is not None:
+            return _fail(
+                request,
+                "audio.import",
+                status_code=status_code,
+                code=err.code,
+                message=err.message,
+                retryable=err.retryable,
+                details=err.details,
+            )
+        return _ok(request, "audio.import", result)
+
+    @router.get("/audio")
+    def list_audio_assets(
+        request: Request,
+        role: Annotated[VideoRole | None, Query()] = None,
+        source_kind: Annotated[str | None, Query(pattern="^(all|standalone|video)$")] = None,
+        collection_id: Annotated[str | None, Query(max_length=64)] = None,
+        search: Annotated[str | None, Query(max_length=256)] = None,
+        limit: Annotated[int, Query(ge=1, le=500)] = 100,
+        offset: Annotated[int, Query(ge=0)] = 0,
+    ) -> dict[str, Any]:
+        active_algo, fpcalc_path = active_audio_algorithm(config.fpcalc_bin)
+        effective_kind = None if source_kind in {None, "all"} else source_kind
+        with session_factory() as session:
+            items, total, standalone_count, video_audio_count = repository.list_audio_assets(
+                session,
+                role=role,
+                source_kind=effective_kind,
+                collection_id=collection_id,
+                search=search,
+                preferred_algorithm=active_algo,
+                limit=limit,
+                offset=offset,
+            )
+        return _ok(
+            request,
+            "audio.list",
+            AudioAssetListData(
+                items=items,
+                total=total,
+                fpcalc_available=fpcalc_path is not None,
+                active_algorithm=active_algo,
+                standalone_count=standalone_count,
+                video_audio_count=video_audio_count,
+            ),
+        )
+
+    @router.delete("/audio/{audio_asset_id}")
+    def delete_audio_asset(request: Request, audio_asset_id: str) -> Any:
+        with session_factory() as session:
+            outcome = repository.delete_standalone_audio_asset(session, audio_asset_id)
+            if outcome == "deleted":
+                active_algo, _ = active_audio_algorithm(config.fpcalc_bin)
+                repository.sync_audio_index_version(session, active_algorithm=active_algo)
+        if outcome == "not_found":
+            return _fail(
+                request,
+                "audio.delete",
+                status_code=404,
+                code="AUDIO_NOT_FOUND",
+                message="Requested audio reference record does not exist.",
+            )
+        if outcome == "linked_to_video":
+            return _fail(
+                request,
+                "audio.delete",
+                status_code=409,
+                code="AUDIO_LINKED_TO_VIDEO",
+                message=(
+                    "Video soundtrack records are managed with their parent video. "
+                    "Remove the parent video in Reference Library → Videos if needed."
+                ),
+            )
+        return _ok(
+            request,
+            "audio.delete",
+            DeleteAudioAssetData(
+                deleted_audio_asset_id=audio_asset_id,
+                source_file_preserved=True,
+            ),
+        )
+
+    @router.post("/videos/{video_id}/analyze-audio")
+    def analyze_video_audio(
+        request: Request,
+        video_id: str,
+        payload: AnalyzeVideoAudioRequest | None = None,
+    ) -> Any:
+        _, corr_id = _request_ids(request)
+        req = payload or AnalyzeVideoAudioRequest()
+
+        with session_factory() as session:
+            video = session.get(Video, video_id)
+            if video is None:
+                return _fail(
+                    request,
+                    "video.analyze_audio",
+                    status_code=404,
+                    code="VIDEO_NOT_FOUND",
+                    message="Requested video record does not exist.",
+                )
+            meta = video.video_metadata
+            if meta is None or not bool(meta.has_audio):
+                return _fail(
+                    request,
+                    "video.analyze_audio",
+                    status_code=422,
+                    code="NO_AUDIO_STREAM",
+                    message="This video does not contain an audio stream.",
+                )
+            settings, _ = repository.get_settings(session)
+            profile = req.profile or ProcessingProfile(
+                str(settings.get("processing.profile", ProcessingProfile.BALANCED.value))
+            )
+            job_type = (
+                JobType.INDEX_REFERENCE
+                if video.role == VideoRole.REFERENCE.value
+                else JobType.ANALYZE_VIDEO
+            )
+            job = job_manager.create_job(
+                session,
+                job_type=job_type,
+                profile=profile,
+                correlation_id=corr_id,
+                video_id=video_id,
+                config={
+                    "task": "analyze_video_audio",
+                    "video_id": video_id,
+                    "force": req.force,
+                },
+                initial_message="Queued local audio extraction and fingerprinting.",
+            )
+            job_dto = repository.get_job_with_events(session, job.id)
+            assert job_dto is not None
+
+        job_worker.enqueue_analyze_video_audio(job_dto.id)
+        return _ok(request, "video.analyze_audio", job_dto)
+
+    @router.post("/videos/{video_id}/search-audio")
+    def search_video_audio(
+        request: Request,
+        video_id: str,
+        payload: SearchVideoAudioRequest | None = None,
+    ) -> Any:
+        req = payload or SearchVideoAudioRequest()
+        active_algo, _ = active_audio_algorithm(config.fpcalc_bin)
+        effective_kind = None if req.source_kind in {None, "all"} else req.source_kind
+
+        with session_factory() as session:
+            video = session.get(Video, video_id)
+            if video is None:
+                return _fail(
+                    request,
+                    "video.search_audio",
+                    status_code=404,
+                    code="VIDEO_NOT_FOUND",
+                    message="Requested video record does not exist.",
+                )
+
+            collection_name: str | None = None
+            if req.collection_id:
+                col_row = session.get(ReferenceCollection, req.collection_id)
+                if col_row is None:
+                    return _fail(
+                        request,
+                        "video.search_audio",
+                        status_code=404,
+                        code="COLLECTION_NOT_FOUND",
+                        message="Requested reference collection does not exist.",
+                    )
+                collection_name = col_row.name
+
+            query_pair = repository.get_video_audio_fingerprint(
+                session, video_id, preferred_algorithm=active_algo
+            )
+            if query_pair is None:
+                return _fail(
+                    request,
+                    "video.search_audio",
+                    status_code=422,
+                    code="AUDIO_NOT_ANALYZED",
+                    message=(
+                        "No local audio fingerprint exists for this video yet. "
+                        "Run Analyze Audio before searching reference audio."
+                    ),
+                )
+
+            query_asset, query_fp = query_pair
+            candidates = repository.list_reference_audio_fingerprints(
+                session,
+                preferred_algorithm=query_fp.algorithm,
+                collection_id=req.collection_id,
+                source_kind=effective_kind,
+                exclude_video_id=video_id,
+            )
+
+        outcome = match_audio_against_candidates(
+            query_algorithm=query_fp.algorithm,
+            query_duration_seconds=query_fp.duration_seconds,
+            query_sha256=query_asset.sha256_checksum,
+            query_raw_blob=query_fp.raw_fingerprint_blob,
+            candidates=candidates,
+            min_segment_seconds=req.min_segment_seconds,
+            max_results=req.max_results,
+        )
+
+        engine_label = (
+            "Chromaprint (fpcalc algorithm 2)"
+            if query_fp.algorithm == ALGO_CHROMAPRINT_FPCALC
+            else "Local FFmpeg/NumPy PCM Chromagram fallback (chroma_subfp_v1)"
+        )
+        limitations = [
+            f"Local offline acoustic comparison only using {engine_label}; "
+            "no cloud AcoustID, YouTube Content ID, or Meta Rights Manager databases were queried.",
+            "Audio fingerprint similarity detects potential recording overlap and does not "
+            "verify music licensing, ownership, or fair-use rights.",
+        ]
+        if outcome.skipped_incompatible_algorithm_count > 0:
+            limitations.append(
+                f"{outcome.skipped_incompatible_algorithm_count} indexed reference audio "
+                "record(s) used a different fingerprinting algorithm and were skipped "
+                "(re-analyze them to match with the current engine)."
+            )
+
+        match_dtos = [
+            AudioReferenceMatchDTO(
+                reference_audio_asset_id=m.reference_audio_asset_id,
+                reference_video_id=m.reference_video_id,
+                reference_display_name=m.reference_display_name,
+                reference_source_kind=m.reference_source_kind,
+                algorithm=m.algorithm,
+                exact_sha256_match=m.exact_sha256_match,
+                best_similarity=m.best_similarity,
+                total_matched_duration_sec=m.total_matched_duration_sec,
+                query_coverage_ratio=m.query_coverage_ratio,
+                match_classification=m.match_classification,
+                segments=[
+                    AudioMatchSegmentDTO(
+                        query_start_sec=s.query_start_sec,
+                        query_end_sec=s.query_end_sec,
+                        ref_start_sec=s.ref_start_sec,
+                        ref_end_sec=s.ref_end_sec,
+                        matched_duration_sec=s.matched_duration_sec,
+                        subfingerprint_count=s.subfingerprint_count,
+                        mean_bit_similarity=s.mean_bit_similarity,
+                        bit_error_rate=s.bit_error_rate,
+                        peak_bit_similarity=s.peak_bit_similarity,
+                        classification=s.classification,
+                    )
+                    for s in m.segments
+                ],
+            )
+            for m in outcome.matches
+        ]
+
+        return _ok(
+            request,
+            "video.search_audio",
+            AudioSearchData(
+                query_video_id=video_id,
+                query_video_name=video.display_name,
+                query_audio_asset_id=query_asset.id,
+                query_algorithm=query_fp.algorithm,
+                query_duration_seconds=query_fp.duration_seconds,
+                query_subfingerprint_count=query_fp.subfingerprint_count,
+                collection_id=req.collection_id,
+                collection_name=collection_name,
+                references_searched=outcome.references_searched,
+                standalone_references_searched=outcome.standalone_references_searched,
+                video_references_searched=outcome.video_references_searched,
+                skipped_incompatible_algorithm_count=outcome.skipped_incompatible_algorithm_count,
+                matches=match_dtos,
+                limitations=limitations,
+            ),
+        )
+
     @router.get("/index/status")
     def get_index_status(request: Request) -> dict[str, Any]:
         with session_factory() as session:
@@ -1725,12 +2331,50 @@ def create_router(
                 job_worker.enqueue_rebuild_index(new_job_dto.id)
                 return _ok(request, "job.retry", RetryJobData(job=new_job_dto, video=None))
 
+            if task == "import_audio":
+                audio_source = cfg.get("source_path")
+                if not audio_source:
+                    return _fail(
+                        request,
+                        "job.retry",
+                        status_code=422,
+                        code="JOB_MISSING_SOURCE",
+                        message="Original audio import job is missing source_path.",
+                    )
+                audio_req = AudioImportRequest(
+                    source_path=str(audio_source),
+                    display_name=cfg.get("display_name"),
+                    collection_id=cfg.get("collection_id"),
+                    profile=profile,
+                )
+                audio_res, audio_err, audio_status = _execute_audio_import_job(
+                    config=config,
+                    session_factory=session_factory,
+                    job_manager=job_manager,
+                    payload=audio_req,
+                    correlation_id=corr_id,
+                    retry_of_job_id=job_id,
+                )
+                if audio_err is not None:
+                    return _fail(
+                        request,
+                        "job.retry",
+                        status_code=audio_status,
+                        code=audio_err.code,
+                        message=audio_err.message,
+                        retryable=audio_err.retryable,
+                        details=audio_err.details,
+                    )
+                assert audio_res is not None
+                return _ok(request, "job.retry", RetryJobData(job=audio_res.job, video=None))
+
             if task in {
                 "extract_frames",
                 "detect_scenes",
                 "preview_proxy",
                 "embed_video",
                 "index_reference",
+                "analyze_video_audio",
             }:
                 video_id = str(cfg.get("video_id") or original.video_id or "")
                 video_dto = repository.get_video(session, video_id) if video_id else None
@@ -1748,6 +2392,7 @@ def create_router(
                     "preview_proxy": "Retrying local preview proxy generation.",
                     "embed_video": "Retrying local visual AI embedding generation.",
                     "index_reference": "Retrying local reference video indexing.",
+                    "analyze_video_audio": "Retrying local video audio fingerprinting.",
                 }
                 retry_msg = retry_msg_map[task]
                 new_job = job_manager.create_job(
@@ -1771,6 +2416,8 @@ def create_router(
                     job_worker.enqueue_embed_video(new_job_dto.id)
                 elif task == "index_reference":
                     job_worker.enqueue_index_reference(new_job_dto.id)
+                elif task == "analyze_video_audio":
+                    job_worker.enqueue_analyze_video_audio(new_job_dto.id)
                 else:
                     job_worker.enqueue_preview_proxy(new_job_dto.id)
 

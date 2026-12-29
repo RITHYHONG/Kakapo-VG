@@ -1,7 +1,7 @@
 # Kakapo VG — Local Database Schema
 
 **Engine:** SQLite 3 (`WAL` journal mode, `PRAGMA foreign_keys = ON`, `PRAGMA busy_timeout = 5000`)  
-**ORM / Migrations:** SQLAlchemy 2.0 + Alembic (`engine/alembic/versions/0001_initial_schema.py`)  
+**ORM / Migrations:** SQLAlchemy 2.0 + Alembic (`engine/alembic/versions/0001_initial_schema.py` → `0002_collection_audio_assets.py`)  
 **Storage Principle:** Structured metadata, audit logs, relationships, and evidence pointers live in SQLite. Large binary payloads (extracted frames, thumbnails, float16/float32 embedding tensors, USearch vector indexes, PDF binaries) live on disk under `<data_dir>/artifacts/` and are referenced by relative path + SHA-256 checksum.
 
 ---
@@ -190,18 +190,19 @@ Normalized audio tracks extracted from videos or imported directly as audio refe
 - `created_at` (`TEXT NOT NULL`)
 
 ### 11. `audio_fingerprints`
-Chromaprint raw sub-fingerprint binaries stored compactly as `BLOB`s with algorithm version tracking (M6).
+Raw 32-bit audio sub-fingerprint binaries stored compactly as `BLOB`s with strict algorithm version isolation (M6 — Active).
 - `id` (`TEXT PRIMARY KEY`)
 - `audio_asset_id` (`TEXT NOT NULL REFERENCES audio_assets(id) ON DELETE CASCADE`)
-- `algorithm` (`TEXT NOT NULL`, e.g., `'chromaprint_v2'`)
+- `algorithm` (`TEXT NOT NULL`, `'chromaprint_fpcalc_v2'` primary or `'chroma_subfp_v1'` pure-NumPy fallback)
 - `duration_seconds` (`REAL NOT NULL`)
 - `subfingerprint_count` (`INTEGER NOT NULL`)
-- `raw_fingerprint_blob` (`BLOB NOT NULL`) — packed uint32 little-endian array
-- `encoded_fingerprint` (`TEXT NULL`) — optional compressed Chromaprint string for opt-in AcoustID lookup
+- `raw_fingerprint_blob` (`BLOB NOT NULL`) — packed `<u4` little-endian `uint32` array (silent patches zero-masked)
+- `encoded_fingerprint` (`TEXT NULL`) — optional compressed Chromaprint string for opt-in M9 AcoustID lookup
 - `created_at` (`TEXT NOT NULL`)
+- **Indexes:** `ix_audio_fingerprints_asset_id`, `ux_audio_fingerprints_asset_algo` (`UNIQUE(audio_asset_id, algorithm)` added in `0002_collection_audio_assets`)
 
 ### 12. `reference_collections`
-Logical user-created folders/groups for organizing local reference libraries (M5).
+Logical user-created folders/groups for organizing local reference videos and standalone audio tracks (M5/M6 — Active).
 - `id` (`TEXT PRIMARY KEY`)
 - `name` (`TEXT NOT NULL UNIQUE`)
 - `description` (`TEXT NULL`)
@@ -213,6 +214,14 @@ Many-to-many membership join table between `reference_collections` and `videos`.
 - `video_id` (`TEXT NOT NULL REFERENCES videos(id) ON DELETE CASCADE`)
 - `added_at` (`TEXT NOT NULL`)
 - **Primary Key:** `(collection_id, video_id)`
+
+### 13b. `collection_audio_assets` *(Added in `0002_collection_audio_assets`, M6)*
+Many-to-many membership join table between `reference_collections` and standalone `audio_assets`.
+- `collection_id` (`TEXT NOT NULL REFERENCES reference_collections(id) ON DELETE CASCADE`)
+- `audio_asset_id` (`TEXT NOT NULL REFERENCES audio_assets(id) ON DELETE CASCADE`)
+- `added_at` (`TEXT NOT NULL`)
+- **Primary Key:** `(collection_id, audio_asset_id)`
+- **Indexes:** `ix_collection_audio_assets_asset_id`
 
 ### 14. `matches`
 Top-level comparison pairing between a query video and a matched reference video or audio asset within a scan job (M4–M8).
