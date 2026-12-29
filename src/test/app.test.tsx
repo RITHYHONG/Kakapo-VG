@@ -912,6 +912,121 @@ function createTestBridge(overrides?: Partial<KakapoVgBridge>): KakapoVgBridge {
       status: "COMPLETED" as const,
       current_step_message: "Batch scan finished: 2/2 videos completed.",
     }),
+    getDiscoveryCredentialsStatus: vi.fn().mockResolvedValue({
+      youtube_configured: false,
+      acoustid_configured: false,
+    }),
+    setDiscoveryCredential: vi.fn().mockImplementation(async (provider: string) => ({
+      youtube_configured: provider === "youtube_data_api",
+      acoustid_configured: provider === "acoustid",
+    })),
+    deleteDiscoveryCredential: vi.fn().mockResolvedValue({
+      youtube_configured: false,
+      acoustid_configured: false,
+    }),
+    listSourceCandidates: vi.fn().mockResolvedValue({
+      query_video_id: "vid-001",
+      items: [],
+      total: 0,
+      online_discovery_ran: false,
+      online_providers_used: [],
+    }),
+    saveSourceCandidate: vi.fn().mockImplementation(async (input) => ({
+      id: "cand-saved-001",
+      scan_job_id: input.scan_job_id ?? "job-disc-001",
+      query_video_id: input.video_id,
+      provider: input.provider,
+      source_url: input.source_url,
+      title: input.title ?? "Saved External Source",
+      channel_or_author: input.channel_or_author ?? "Original Studio",
+      published_at: input.published_at ?? "2024-03-10T00:00:00Z",
+      verification_status: "unverified" as const,
+      evidence_notes: input.evidence_notes ?? null,
+      created_at: "2026-12-29T08:00:00Z",
+    })),
+    inspectReferenceUrl: vi.fn().mockImplementation(async (input) => ({
+      candidate: {
+        id: "cand-url-001",
+        scan_job_id: "job-disc-url-001",
+        query_video_id: input.video_id,
+        provider: input.fetch_metadata ? "youtube_oembed" : "manual_url",
+        source_url: input.url,
+        title: input.title ?? "Reference YouTube Upload",
+        channel_or_author: "Original Archive Channel",
+        published_at: null,
+        verification_status: "unverified" as const,
+        evidence_notes: input.evidence_notes ?? null,
+        created_at: "2026-12-29T08:00:00Z",
+      },
+      metadata_fetched: Boolean(input.fetch_metadata),
+      metadata_note: input.fetch_metadata
+        ? "Public metadata fetched via YouTube oEmbed (no API key required)."
+        : "Attached manually offline without making any external network request.",
+      deduplicated: false,
+    })),
+    updateSourceCandidate: vi.fn().mockImplementation(async (input) => ({
+      id: input.candidate_id,
+      scan_job_id: "job-disc-001",
+      query_video_id: "vid-001",
+      provider: "youtube_oembed",
+      source_url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+      title: "Reference YouTube Upload",
+      channel_or_author: "Original Archive Channel",
+      published_at: "2024-03-10T00:00:00Z",
+      verification_status: input.verification_status ?? "user_confirmed",
+      evidence_notes: input.evidence_notes ?? "Verified original date",
+      created_at: "2026-12-29T08:00:00Z",
+    })),
+    deleteSourceCandidate: vi.fn().mockResolvedValue({
+      deleted_candidate_id: "cand-001",
+    }),
+    searchYouTubeDiscovery: vi.fn().mockResolvedValue({
+      scan_job_id: "job-yt-001",
+      query: "Original Reference Footage",
+      quota_units_estimated: 100,
+      items: [
+        {
+          provider: "youtube_data_api",
+          source_url: "https://www.youtube.com/watch?v=abc123XYZ_0",
+          title: "Original Reference Footage Official Upload",
+          channel_or_author: "Creator Archive",
+          published_at: "2023-11-20T09:00:00Z",
+          score: null,
+          summary: "Official high-definition release.",
+          already_saved: false,
+        },
+      ],
+      limitations: [
+        "Searches public YouTube Data API v3 text metadata only (~100 quota units per request).",
+      ],
+    }),
+    lookupAcoustIdDiscovery: vi.fn().mockResolvedValue({
+      scan_job_id: "job-ac-001",
+      duration_seconds: 24.5,
+      items: [
+        {
+          provider: "acoustid",
+          source_url: "https://musicbrainz.org/recording/f277189f-86f2-4e8b-9679-b1d31fa8efd2",
+          title: "Ambient Score Track 1",
+          channel_or_author: "Studio Composer",
+          published_at: null,
+          score: 0.94,
+          summary: "AcoustID acoustic fingerprint match (94.0% score).",
+          already_saved: false,
+        },
+      ],
+      limitations: [
+        "Only the compact Chromaprint acoustic fingerprint and clip duration were sent to AcoustID v2.",
+      ],
+    }),
+    openExternalUrl: vi.fn().mockImplementation(async (url: string) => ({
+      opened: true,
+      url,
+    })),
+    revealFrameInFolder: vi.fn().mockImplementation(async (frameId: string) => ({
+      revealed: true,
+      frame_id: frameId,
+    })),
     ...overrides,
   };
 }
@@ -925,6 +1040,7 @@ afterEach(() => {
     selectedJobId: null,
     libraryTab: "videos",
     historyTab: "jobs",
+    settingsTab: "general",
     libraryViewMode: "table",
     librarySearch: "",
     libraryRoleFilter: "all",
@@ -1571,6 +1687,179 @@ describe("Kakapo VG Studio Monochrome desktop interface (M1–M2)", () => {
     await user.click(screen.getByRole("button", { name: /^Delete Report$/i }));
     await waitFor(() => {
       expect(bridge.deleteReport).toHaveBeenCalledWith("rep-001");
+    });
+  });
+
+  it("manages opt-in Online Discovery toggles and OS Keychain API keys in Settings (M9)", async () => {
+    const bridge = createTestBridge();
+    setBridgeForTesting(bridge);
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const user = userEvent.setup();
+
+    render(<App queryClient={qc} />);
+
+    // Open Settings -> Storage & Privacy tab
+    await user.click(screen.getByRole("button", { name: /Settings/i }));
+    await user.click(screen.getByRole("tab", { name: /Storage & Privacy/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/Discovery API Keys \(OS Keychain\)/i)).toBeInTheDocument();
+      expect(screen.getByText(/free for non-commercial use only/i)).toBeInTheDocument();
+    });
+
+    // Master toggle starts off -> YouTube & AcoustID sub-toggles stay hidden until enabled
+    expect(
+      screen.queryByRole("switch", { name: /Enable YouTube Data API v3 metadata search/i }),
+    ).not.toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole("switch", { name: /Allow optional online source lookup/i }),
+    );
+    await waitFor(() => {
+      expect(
+        screen.getByRole("switch", { name: /Enable YouTube Data API v3 metadata search/i }),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByRole("switch", { name: /Enable optional AcoustID audio lookup/i }),
+      ).toBeInTheDocument();
+    });
+
+    // Save a YouTube API key to OS Keychain -> input clears and never echoes key back
+    const ytInput = screen.getByLabelText("YouTube Data API v3 key");
+    await user.type(ytInput, "AIzaSyMockKeyForUiTest123");
+    const saveButtons = screen.getAllByRole("button", { name: /^Save Key$/i });
+    await user.click(saveButtons[0]);
+
+    await waitFor(() => {
+      expect(bridge.setDiscoveryCredential).toHaveBeenCalledWith(
+        "youtube_data_api",
+        "AIzaSyMockKeyForUiTest123",
+      );
+      expect(ytInput).toHaveValue("");
+    });
+  });
+
+  it("supports offline-first Online Discovery panel, YouTube search, source verification, and manual reverse-image helpers (M9)", async () => {
+    const savedCandidate = {
+      id: "cand-001",
+      scan_job_id: "job-yt-001",
+      query_video_id: "vid-001",
+      provider: "youtube_oembed",
+      source_url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+      title: "Original Archive Footage",
+      channel_or_author: "Archive Channel",
+      published_at: "2023-06-15T00:00:00Z",
+      verification_status: "unverified" as const,
+      evidence_notes: null,
+      created_at: "2026-12-29T08:00:00Z",
+    };
+
+    const bridge = createTestBridge({
+      getSettings: vi.fn().mockResolvedValue({
+        settings: {
+          "processing.profile": "balanced",
+          "processing.extraction_mode": "scene",
+          "processing.scene_detector": "adaptive",
+          "processing.scene_sensitivity": "default",
+          "processing.max_memory_mb": 2560,
+          "processing.max_cpu_threads": 4,
+          "processing.hardware_acceleration": "auto",
+          "processing.frame_interval_seconds": 2.5,
+          "storage.copy_imported_videos": false,
+          "storage.auto_clean_temp": true,
+          "privacy.online_discovery_enabled": true,
+          "discovery.youtube_api_enabled": true,
+          "discovery.acoustid_enabled": true,
+          "privacy.telemetry_enabled": false,
+          "ui.theme": "dark",
+        },
+        categories: {},
+      }),
+      getDiscoveryCredentialsStatus: vi.fn().mockResolvedValue({
+        youtube_configured: true,
+        acoustid_configured: true,
+      }),
+      listSourceCandidates: vi.fn().mockResolvedValue({
+        query_video_id: "vid-001",
+        items: [savedCandidate],
+        total: 1,
+        online_discovery_ran: true,
+        online_providers_used: ["youtube_oembed"],
+      }),
+    });
+    setBridgeForTesting(bridge);
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const user = userEvent.setup();
+
+    render(<App queryClient={qc} />);
+
+    // Open Analysis Results -> verify Optional Online Source Discovery section & saved candidate
+    await user.click(screen.getByRole("button", { name: /Analysis Results/i }));
+    await waitFor(() => {
+      expect(screen.getByText("Optional Online Source Discovery")).toBeInTheDocument();
+      expect(screen.getByText("Original Archive Footage")).toBeInTheDocument();
+    });
+
+    // Confirm saved source candidate status
+    await user.click(screen.getByRole("button", { name: /^Confirmed$/i }));
+    await waitFor(() => {
+      expect(bridge.updateSourceCandidate).toHaveBeenCalledWith({
+        candidate_id: "cand-001",
+        verification_status: "user_confirmed",
+      });
+    });
+
+    // Attach & check a reference URL via oEmbed
+    await user.type(
+      screen.getByLabelText(/Public Reference URL/i),
+      "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+    );
+    await user.click(screen.getByRole("button", { name: /Check & Save URL/i }));
+    await waitFor(() => {
+      expect(bridge.inspectReferenceUrl).toHaveBeenCalledWith({
+        video_id: "vid-001",
+        url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        fetch_metadata: true,
+        title: undefined,
+        evidence_notes: undefined,
+      });
+    });
+
+    // Switch to YouTube Search tab -> explicit keyword search -> save candidate
+    await user.click(screen.getByRole("tab", { name: /YouTube Search/i }));
+    await user.type(
+      screen.getByLabelText(/Public YouTube Metadata Keywords/i),
+      "Original Reference Footage",
+    );
+    await user.click(screen.getByRole("button", { name: /Search YouTube/i }));
+    await waitFor(() => {
+      expect(bridge.searchYouTubeDiscovery).toHaveBeenCalledWith({
+        video_id: "vid-001",
+        query: "Original Reference Footage",
+        max_results: 5,
+      });
+      expect(screen.getByText("Original Reference Footage Official Upload")).toBeInTheDocument();
+    });
+    await user.click(screen.getByRole("button", { name: /Save Candidate/i }));
+    await waitFor(() => {
+      expect(bridge.saveSourceCandidate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          video_id: "vid-001",
+          provider: "youtube_data_api",
+          source_url: "https://www.youtube.com/watch?v=abc123XYZ_0",
+        }),
+      );
+    });
+
+    // Switch to Reverse-Image tab -> reveal local keyframe + open Google Lens safely
+    await user.click(screen.getByRole("tab", { name: /Reverse-Image/i }));
+    await user.click(screen.getByRole("button", { name: /Reveal Frame File/i }));
+    await waitFor(() => {
+      expect(bridge.revealFrameInFolder).toHaveBeenCalledWith("frame-001");
+    });
+    await user.click(screen.getByRole("button", { name: /Open Google Lens/i }));
+    await waitFor(() => {
+      expect(bridge.openExternalUrl).toHaveBeenCalledWith("https://lens.google.com/");
     });
   });
 });

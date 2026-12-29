@@ -65,8 +65,12 @@ Kakapo VG uses a **three-tier local desktop architecture** that strictly separat
   - Registers Tauri 2 asynchronous URI scheme `kakapomedia` (`kakapomedia://localhost/...` on macOS/Linux; `http://kakapomedia.localhost/...` on Windows WebView2) strictly locked to ID-only routes (`/videos/{id}/thumbnail`, `/videos/{id}/stream`, `/frames/{id}`).
   - Resolves canonical local file descriptors via the authenticated sidecar (`GET /v1/media/resolve/{kind}/{id}`) — never accepts filesystem paths from the renderer and never exposes `X-KakapoVG-Token` in media URLs.
   - Serves RFC 9110 `206 Partial Content` byte ranges directly from disk (`File::seek` + `take`) with a `2 MiB` chunk cap per response so scrubbing multi-GB videos stays memory-safe on 8 GB RAM hardware.
+- **OS Keychain & Validated External Opening (`credentials.rs` & `security.rs`, M9):**
+  - Stores optional user-supplied third-party API keys (`youtube_data_api_v3`, `acoustid_api_v2`) strictly inside macOS Keychain / Windows Credential Manager (`keyring` v3 under service `com.kakapovg.desktop`). The WebView receives only boolean configured status (`DiscoveryCredentialsStatus`), never raw secrets.
+  - Injects keys transiently via dedicated loopback headers (`X-KakapoVG-YouTube-Key`, `X-KakapoVG-AcoustID-Key`) only on explicit user-triggered discovery commands; keys are never persisted to SQLite, `ScanJob` configs, or logs.
+  - Wraps `tauri-plugin-opener` strictly inside validated Rust commands (`open_external_url` enforcing public `https://` port-443 non-private URLs; `reveal_frame_in_folder` resolving only verified DB frame IDs via `/v1/media/resolve?kind=frame&id=...`) without granting raw JS opener permissions in `capabilities/default.json`.
 - **IPC Bridge (`ipc.rs` & `commands.rs`):**
-  - Attaches `X-KakapoVG-Token`, `X-Request-ID`, and `X-Correlation-ID` to every request.
+  - Attaches `X-KakapoVG-Token`, `X-Request-ID`, and `X-Correlation-ID` to every request (plus transient OS Keychain headers strictly on explicit M9 discovery commands).
   - Enforces per-operation timeouts (e.g., 5 s health, 120 s large-file import/hash, 30 s DB query).
   - Maintains a canonicalized user-approved file allowlist populated from native file dialogs and drag-and-drop drop events.
 
@@ -134,7 +138,7 @@ Every IPC exchange uses a uniform envelope verified by Pydantic v2 (Python), Ser
 }
 ```
 
-### Allowlisted M1–M5 Operations
+### Allowlisted M1–M9 Operations
 | Operation | HTTP Method & Path | Timeout | Description |
 |---|---|---|---|
 | `system.health` | `GET /v1/health` | 5 s | Authenticated liveness, engine version, DB schema version, hardware summary |
@@ -176,6 +180,10 @@ Every IPC exchange uses a uniform envelope verified by Pydantic v2 (Python), Ser
 | `settings.get` | `GET /v1/settings` | 10 s | Reads persisted `application_settings` key-value configuration |
 | `settings.update` | `PUT /v1/settings` | 10 s | Validates and atomically updates persisted settings |
 | `database.backup` | `POST /v1/database/backup` | 30 s | Uses SQLite online backup API (`sqlite3.Connection.backup`) to snapshot DB |
+| `discovery.candidates.list` / `save` / `update` / `delete` | `GET/POST /v1/videos/{id}/source-candidates`, `PATCH/DELETE /v1/source-candidates/{id}` | 10 s | Manages persisted `source_candidates` verification statuses (`unverified` / `user_confirmed` / `dismissed`) and manual provenance notes |
+| `discovery.url.inspect` | `POST /v1/videos/{id}/source-candidates/url` | 20 s | Validates public `https://` URLs; fetches keyless YouTube/Vimeo oEmbed metadata when opt-in enabled (optional 1-unit YouTube `videos.list` enrichment) or attaches offline with zero scraping |
+| `discovery.youtube.search` | `POST /v1/discovery/youtube/search` | 20 s | Explicit user-initiated YouTube Data API v3 `search.list` (`X-goog-api-key` header, ~100 units); gated on `privacy.online_discovery_enabled` + `discovery.youtube_api_enabled` |
+| `discovery.acoustid.lookup` | `POST /v1/discovery/acoustid/lookup` | 60 s | Explicit user-initiated AcoustID v2 lookup using on-demand cached compressed Chromaprint (`fpcalc`, rate-limited `<= 3 req/s`); gated on `privacy.online_discovery_enabled` + `discovery.acoustid_enabled` |
 
 ---
 

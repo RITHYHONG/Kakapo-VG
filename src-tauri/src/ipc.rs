@@ -35,6 +35,21 @@ impl EngineClient {
         body: Option<Value>,
         timeout: Duration,
     ) -> Result<Value, KakapoVgError> {
+        self.request_json_with_headers(port, token, method, path, body, timeout, &[])
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn request_json_with_headers(
+        &self,
+        port: u16,
+        token: &AuthToken,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        timeout: Duration,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<Value, KakapoVgError> {
         let url = format!("http://127.0.0.1:{port}{path}");
         let req_id = Uuid::new_v4().to_string();
         let corr_id = Uuid::new_v4().to_string();
@@ -46,6 +61,10 @@ impl EngineClient {
             .header(TOKEN_HEADER, token.expose())
             .header(REQUEST_ID_HEADER, &req_id)
             .header(CORRELATION_ID_HEADER, &corr_id);
+
+        for (header_name, header_val) in extra_headers {
+            req = req.header(*header_name, *header_val);
+        }
 
         if let Some(payload) = body {
             req = req.json(&payload);

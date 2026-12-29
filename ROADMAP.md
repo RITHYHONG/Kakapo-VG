@@ -42,11 +42,11 @@ Implementation strictly follows sequential milestone verification. **No mileston
 - **Scope:** Transparent deterministic risk classification engine (`LOW`/`MEDIUM`/`HIGH`/`REVIEW_REQUIRED`, `0`-reference guard), interactive dual-track `ComparisonTimeline` wired to video seek & evidence focus, persisted per-match `review_notes`, user licensing attestation (default `false`), backend sequential `batch_analyze` pipeline (`POST /v1/scans/batch`), structured Markdown + offline **ReportLab (BSD-3-Clause)** PDF export with embedded matched keyframe previews (`reports`), atomic Rust Save-As export (`dialog:allow-save`), and `Scan Jobs | Generated Reports` tabs in Scan History.
 - **Acceptance:** User completes a full local investigation (single or batch) from import to archived and exported PDF/Markdown report with zero fabricated scores and 65/65 cross-stack tests verified.
 
-### M9 — Online Discovery *(Next Milestone — Strictly Optional, Disabled by Default)*
-- **Scope:** Explicit user-triggered external discovery: YouTube Data API v3 metadata search (user API key in OS Keychain), user-provided reference URL metadata checks, manual reverse-image search helper links from keyframes, optional AcoustID lookup with license disclosure, graceful offline/quota failure handling.
-- **Acceptance:** Online discovery assists manual investigation when explicitly triggered while zero network calls occur by default.
+### M9 — Online Discovery *(Verified — Strictly Optional, Disabled by Default)*
+- **Scope:** Explicit user-triggered external discovery behind off-by-default `privacy.online_discovery_enabled`: SSRF-hardened allowlisted HTTPS client (`www.googleapis.com`, `www.youtube.com`, `vimeo.com`, `api.acoustid.org`), keyless YouTube/Vimeo oEmbed + offline manual HTTPS reference URL attachment (zero arbitrary-page scraping), quota-aware YouTube Data API v3 metadata search (`X-goog-api-key` header), on-demand Chromaprint AcoustID v2 lookup with non-commercial license notice, manual keyframe reverse-image search helpers (`Reveal Frame File` + validated HTTPS browser links, zero automatic frame uploads), Rust OS Keychain (`keyring 3.6.3`) secret storage, persisted `source_candidates` verification (`unverified` / `user_confirmed` / `dismissed` + notes), and M8 PDF/Markdown report integration (`scan_scope = local_and_online`) keeping local similarity risk strictly separate.
+- **Acceptance:** Zero outbound network calls occur by default; all 4 optional discovery workflows, OS Keychain isolation, URL/SSRF protections, and M8 `local_and_online` report integration pass 78/78 cross-stack tests offline.
 
-### M10 — Production Release
+### M10 — Production Release *(Next Milestone)*
 - **Scope:** Cross-platform macOS (DMG, Hardened Runtime, recursive sidecar `codesign`, Apple Notarization) and Windows (MSI/NSIS, Authenticode signing) packaging, LGPL-only FFmpeg/Chromaprint bundling, PyInstaller sidecar freezing, GitHub Actions macOS+Windows CI, SBOM + third-party notices, clean-machine install & crash-recovery audits.
 - **Acceptance:** Installs and operates reliably on clean macOS and Windows machines within documented resource bounds.
 

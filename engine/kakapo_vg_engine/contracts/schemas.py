@@ -196,6 +196,7 @@ class VideoRecordDTO(BaseModel):
     matched_segment_count: int = 0
     report_count: int = 0
     latest_report_risk: RiskCategory | None = None
+    source_candidate_count: int = 0
     collections: list[CollectionRefDTO] = Field(default_factory=list)
 
 
@@ -915,6 +916,7 @@ class ReportRecordDTO(BaseModel):
     pdf_size_bytes: int = 0
     matched_reference_count: int = 0
     matched_segment_count: int = 0
+    source_candidate_count: int = 0
     created_at: str
 
 
@@ -948,6 +950,119 @@ class BatchScanRequest(BaseModel):
     include_audio: bool = True
     generate_report: bool = True
     include_pdf: bool = True
+
+
+class SourceVerificationStatus(StrEnum):
+    UNVERIFIED = "unverified"
+    USER_CONFIRMED = "user_confirmed"
+    DISMISSED = "dismissed"
+
+
+class SourceCandidateDTO(BaseModel):
+    id: str
+    scan_job_id: str
+    query_video_id: str
+    provider: str
+    source_url: str
+    title: str | None = None
+    channel_or_author: str | None = None
+    published_at: str | None = None
+    verification_status: SourceVerificationStatus = SourceVerificationStatus.UNVERIFIED
+    evidence_notes: str | None = None
+    created_at: str
+
+
+class SourceCandidateListData(BaseModel):
+    query_video_id: str
+    items: list[SourceCandidateDTO] = Field(default_factory=list)
+    total: int = 0
+    online_discovery_ran: bool = False
+    online_providers_used: list[str] = Field(default_factory=list)
+
+
+class InspectReferenceUrlRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    url: str = Field(min_length=1, max_length=2048)
+    fetch_metadata: bool = True
+    title: str | None = Field(default=None, max_length=300)
+    channel_or_author: str | None = Field(default=None, max_length=200)
+    evidence_notes: str | None = Field(default=None, max_length=4000)
+
+
+class InspectReferenceUrlData(BaseModel):
+    candidate: SourceCandidateDTO
+    metadata_fetched: bool = False
+    metadata_note: str | None = None
+    deduplicated: bool = False
+
+
+class SaveSourceCandidateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    scan_job_id: str | None = Field(default=None, max_length=64)
+    provider: str = Field(
+        pattern="^(manual_url|youtube_oembed|vimeo_oembed|youtube_data_api|acoustid)$"
+    )
+    source_url: str = Field(min_length=1, max_length=2048)
+    title: str | None = Field(default=None, max_length=300)
+    channel_or_author: str | None = Field(default=None, max_length=200)
+    published_at: str | None = Field(default=None, max_length=64)
+    evidence_notes: str | None = Field(default=None, max_length=4000)
+
+
+class UpdateSourceCandidateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    verification_status: SourceVerificationStatus | None = None
+    evidence_notes: str | None = Field(default=None, max_length=4000)
+
+
+class DeleteSourceCandidateData(BaseModel):
+    deleted_candidate_id: str
+
+
+class DiscoverySearchHitDTO(BaseModel):
+    provider: str
+    source_url: str
+    title: str | None = None
+    channel_or_author: str | None = None
+    published_at: str | None = None
+    score: float | None = None
+    summary: str | None = None
+    already_saved: bool = False
+
+
+class YouTubeSearchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    video_id: str = Field(min_length=1, max_length=64)
+    query: str = Field(min_length=1, max_length=256)
+    max_results: int = Field(default=5, ge=1, le=10)
+    published_before: str | None = Field(default=None, max_length=64)
+    published_after: str | None = Field(default=None, max_length=64)
+
+
+class YouTubeSearchData(BaseModel):
+    scan_job_id: str
+    query: str
+    quota_units_estimated: int = 100
+    items: list[DiscoverySearchHitDTO] = Field(default_factory=list)
+    limitations: list[str] = Field(default_factory=list)
+
+
+class AcoustIdLookupRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    video_id: str = Field(min_length=1, max_length=64)
+    min_score: float = Field(default=0.5, ge=0.0, le=1.0)
+
+
+class AcoustIdLookupData(BaseModel):
+    scan_job_id: str
+    duration_seconds: float
+    items: list[DiscoverySearchHitDTO] = Field(default_factory=list)
+    limitations: list[str] = Field(default_factory=list)
 
 
 VideoImportData.model_rebuild()

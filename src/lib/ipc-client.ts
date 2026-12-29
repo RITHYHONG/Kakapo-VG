@@ -3,6 +3,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { z } from "zod";
 import {
+  AcoustIdLookupResultSchema,
   AudioAssetListSchema,
   AudioImportResultSchema,
   AudioSearchSchema,
@@ -16,12 +17,15 @@ import {
   DashboardStatsSchema,
   DeleteAudioAssetSchema,
   DeleteReportResultSchema,
+  DeleteSourceCandidateResultSchema,
   DiagnosticsSchema,
+  DiscoveryCredentialsStatusSchema,
   ExportReportResultSchema,
   ExtractedFrameListSchema,
   IndexBackupSchema,
   IndexStatusSchema,
   IndexVerifySchema,
+  InspectReferenceUrlResultSchema,
   JobListSchema,
   JobRecordSchema,
   LibrarySearchSchema,
@@ -29,13 +33,17 @@ import {
   ModelDeleteResultSchema,
   ModelListSchema,
   ModelVersionSchema,
+  OpenExternalUrlResultSchema,
   PersistedMatchSchema,
   ReportListSchema,
   ReportRecordSchema,
   RetryJobResultSchema,
+  RevealFrameResultSchema,
   SceneListSchema,
   SettingsDataSchema,
   SidecarStatusSchema,
+  SourceCandidateListSchema,
+  SourceCandidateSchema,
   StorageCleanupResultSchema,
   StorageSummarySchema,
   VideoComparisonSchema,
@@ -43,7 +51,9 @@ import {
   VideoListSchema,
   VideoMatchesDataSchema,
   VideoRecordSchema,
+  YouTubeSearchResultSchema,
   envelopeSchema,
+  type AcoustIdLookupResult,
   type AudioAssetList,
   type AudioImportResult,
   type AudioSearchResult,
@@ -57,13 +67,16 @@ import {
   type DashboardStats,
   type DeleteAudioAssetResult,
   type DeleteReportResult,
+  type DeleteSourceCandidateResult,
   type DiagnosticsData,
+  type DiscoveryCredentialsStatus,
   type ExportReportResult,
   type ExtractedFrameList,
   type ExtractionMode,
   type IndexBackupResult,
   type IndexStatus,
   type IndexVerifyResult,
+  type InspectReferenceUrlResult,
   type JobList,
   type JobRecord,
   type LibrarySearchResult,
@@ -71,17 +84,22 @@ import {
   type ModelDeleteResult,
   type ModelList,
   type ModelVersion,
+  type OpenExternalUrlResult,
   type PersistedMatch,
   type ProcessingProfile,
   type ReportList,
   type ReportRecord,
   type RetryJobResult,
+  type RevealFrameResult,
   type RiskCategory,
   type SceneDetectorType,
   type SceneList,
   type SceneSensitivity,
   type SettingsData,
   type SidecarStatus,
+  type SourceCandidate,
+  type SourceCandidateList,
+  type SourceVerificationStatus,
   type StorageCleanupResult,
   type StorageSummary,
   type VideoComparison,
@@ -90,6 +108,7 @@ import {
   type VideoMatchesData,
   type VideoRecord,
   type VideoRole,
+  type YouTubeSearchResult,
 } from "@/types/ipc";
 
 export class IpcClientError extends Error {
@@ -233,6 +252,47 @@ export interface BatchScanInput {
   include_pdf?: boolean;
 }
 
+export type DiscoveryCredentialProvider = "youtube_data_api" | "acoustid";
+
+export interface SaveSourceCandidateInput {
+  video_id: string;
+  scan_job_id?: string;
+  provider: string;
+  source_url: string;
+  title?: string | null;
+  channel_or_author?: string | null;
+  published_at?: string | null;
+  evidence_notes?: string | null;
+}
+
+export interface InspectReferenceUrlInput {
+  video_id: string;
+  url: string;
+  fetch_metadata?: boolean;
+  title?: string;
+  channel_or_author?: string;
+  evidence_notes?: string;
+}
+
+export interface UpdateSourceCandidateInput {
+  candidate_id: string;
+  verification_status?: SourceVerificationStatus;
+  evidence_notes?: string;
+}
+
+export interface YouTubeSearchInput {
+  video_id: string;
+  query: string;
+  max_results?: number;
+  published_before?: string;
+  published_after?: string;
+}
+
+export interface AcoustIdLookupInput {
+  video_id: string;
+  min_score?: number;
+}
+
 export interface FileDropHandlers {
   onHoverChange?: (active: boolean) => void;
   onDropPaths: (paths: string[]) => void;
@@ -327,6 +387,23 @@ export interface KakapoVgBridge {
   deleteReport(reportId: string): Promise<DeleteReportResult>;
   exportReportFile(input: ExportReportInput): Promise<ExportReportResult>;
   startBatchScan(input: BatchScanInput): Promise<JobRecord>;
+  getDiscoveryCredentialsStatus(): Promise<DiscoveryCredentialsStatus>;
+  setDiscoveryCredential(
+    provider: DiscoveryCredentialProvider,
+    apiKey: string,
+  ): Promise<DiscoveryCredentialsStatus>;
+  deleteDiscoveryCredential(
+    provider: DiscoveryCredentialProvider,
+  ): Promise<DiscoveryCredentialsStatus>;
+  listSourceCandidates(videoId: string): Promise<SourceCandidateList>;
+  saveSourceCandidate(input: SaveSourceCandidateInput): Promise<SourceCandidate>;
+  inspectReferenceUrl(input: InspectReferenceUrlInput): Promise<InspectReferenceUrlResult>;
+  updateSourceCandidate(input: UpdateSourceCandidateInput): Promise<SourceCandidate>;
+  deleteSourceCandidate(candidateId: string): Promise<DeleteSourceCandidateResult>;
+  searchYouTubeDiscovery(input: YouTubeSearchInput): Promise<YouTubeSearchResult>;
+  lookupAcoustIdDiscovery(input: AcoustIdLookupInput): Promise<AcoustIdLookupResult>;
+  openExternalUrl(url: string): Promise<OpenExternalUrlResult>;
+  revealFrameInFolder(frameId: string): Promise<RevealFrameResult>;
 }
 
 function hasTauriRuntime(): boolean {
@@ -659,6 +736,98 @@ const defaultTauriBridge: KakapoVgBridge = {
   },
   startBatchScan: (input) =>
     invokeEnvelope("start_batch_scan", JobRecordSchema, { args: input }),
+  async getDiscoveryCredentialsStatus(): Promise<DiscoveryCredentialsStatus> {
+    if (!hasTauriRuntime()) {
+      return { youtube_configured: false, acoustid_configured: false };
+    }
+    try {
+      const raw = await invoke<unknown>("get_discovery_credentials_status");
+      return DiscoveryCredentialsStatusSchema.parse(raw);
+    } catch (err) {
+      throw normalizeError(err);
+    }
+  },
+  async setDiscoveryCredential(
+    provider: DiscoveryCredentialProvider,
+    apiKey: string,
+  ): Promise<DiscoveryCredentialsStatus> {
+    if (!hasTauriRuntime()) {
+      throw new IpcClientError(
+        "DESKTOP_HOST_REQUIRED",
+        "Saving API keys to OS Keychain requires the Kakapo VG desktop application.",
+        false,
+      );
+    }
+    try {
+      const raw = await invoke<unknown>("set_discovery_credential", {
+        args: { provider, api_key: apiKey },
+      });
+      return DiscoveryCredentialsStatusSchema.parse(raw);
+    } catch (err) {
+      throw normalizeError(err);
+    }
+  },
+  async deleteDiscoveryCredential(
+    provider: DiscoveryCredentialProvider,
+  ): Promise<DiscoveryCredentialsStatus> {
+    if (!hasTauriRuntime()) {
+      throw new IpcClientError(
+        "DESKTOP_HOST_REQUIRED",
+        "Removing API keys from OS Keychain requires the Kakapo VG desktop application.",
+        false,
+      );
+    }
+    try {
+      const raw = await invoke<unknown>("delete_discovery_credential", { provider });
+      return DiscoveryCredentialsStatusSchema.parse(raw);
+    } catch (err) {
+      throw normalizeError(err);
+    }
+  },
+  listSourceCandidates: (videoId) =>
+    invokeEnvelope("list_source_candidates", SourceCandidateListSchema, { videoId }),
+  saveSourceCandidate: (input) =>
+    invokeEnvelope("save_source_candidate", SourceCandidateSchema, { args: input }),
+  inspectReferenceUrl: (input) =>
+    invokeEnvelope("inspect_reference_url", InspectReferenceUrlResultSchema, { args: input }),
+  updateSourceCandidate: (input) =>
+    invokeEnvelope("update_source_candidate", SourceCandidateSchema, { args: input }),
+  deleteSourceCandidate: (candidateId) =>
+    invokeEnvelope("delete_source_candidate", DeleteSourceCandidateResultSchema, { candidateId }),
+  searchYouTubeDiscovery: (input) =>
+    invokeEnvelope("search_youtube_discovery", YouTubeSearchResultSchema, { args: input }),
+  lookupAcoustIdDiscovery: (input) =>
+    invokeEnvelope("lookup_acoustid_discovery", AcoustIdLookupResultSchema, { args: input }),
+  async openExternalUrl(url: string): Promise<OpenExternalUrlResult> {
+    if (!hasTauriRuntime()) {
+      throw new IpcClientError(
+        "DESKTOP_HOST_REQUIRED",
+        "Opening verified external URLs requires the Kakapo VG desktop application.",
+        false,
+      );
+    }
+    try {
+      const raw = await invoke<unknown>("open_external_url", { url });
+      return OpenExternalUrlResultSchema.parse(raw);
+    } catch (err) {
+      throw normalizeError(err);
+    }
+  },
+  async revealFrameInFolder(frameId: string): Promise<RevealFrameResult> {
+    if (!hasTauriRuntime()) {
+      throw new IpcClientError(
+        "DESKTOP_HOST_REQUIRED",
+        "Revealing local keyframe files requires the Kakapo VG desktop application.",
+        false,
+      );
+    }
+    try {
+      const raw = await invoke<unknown>("reveal_frame_in_folder", { frameId });
+      return RevealFrameResultSchema.parse(raw);
+    } catch (err) {
+      throw normalizeError(err);
+    }
+  },
 };
 
 let activeBridge: KakapoVgBridge = defaultTauriBridge;

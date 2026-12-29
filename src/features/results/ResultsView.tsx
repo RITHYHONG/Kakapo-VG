@@ -7,6 +7,7 @@ import { SceneTimeline } from "@/components/media/SceneTimeline";
 import { VideoPreviewPlayer, type SeekRequest } from "@/components/media/VideoPreviewPlayer";
 import { formatAudioAlgorithm } from "@/features/library/AudioLibraryTab";
 import { AudioMatchesPanel } from "@/features/results/AudioMatchesPanel";
+import { OnlineDiscoveryPanel } from "@/features/results/OnlineDiscoveryPanel";
 import { ReportExportPanel, riskBadgeMeta } from "@/features/results/ReportExportPanel";
 import { TemporalMatchesPanel } from "@/features/results/TemporalMatchesPanel";
 import { VisualComparisonPanel } from "@/features/results/VisualComparisonPanel";
@@ -32,6 +33,7 @@ export function ResultsView() {
   const selectVideo = useAppStore((s) => s.selectVideo);
   const setActiveSection = useAppStore((s) => s.setActiveSection);
   const setLibraryTab = useAppStore((s) => s.setLibraryTab);
+  const setSettingsTab = useAppStore((s) => s.setSettingsTab);
 
   const [copiedField, setCopiedField] = useState<"sha" | "path" | null>(null);
   const [selectedMode, setSelectedMode] = useState<ExtractionMode>("scene");
@@ -499,6 +501,15 @@ export function ResultsView() {
               }}
             />
 
+            <OnlineDiscoveryPanel
+              queryVideo={video}
+              frames={allFrames}
+              onOpenPrivacySettings={() => {
+                setSettingsTab("privacy");
+                setActiveSection("settings");
+              }}
+            />
+
             <section className="space-y-6 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5">
               <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[var(--border-subtle)] pb-4">
                 <div className="min-w-0">
@@ -785,6 +796,21 @@ export function ResultsView() {
                       />
                     ) : (
                       <span className="text-[var(--text-muted)]">None recorded</span>
+                    )}
+                  </dd>
+                </div>
+                <div className="flex items-center justify-between gap-2 py-2.5">
+                  <dt className="text-[var(--text-secondary)]">External sources</dt>
+                  <dd className="text-right">
+                    {video.source_candidate_count > 0 ? (
+                      <StatusDot
+                        tone="info"
+                        label={`${video.source_candidate_count} ${
+                          video.source_candidate_count === 1 ? "candidate" : "candidates"
+                        }`}
+                      />
+                    ) : (
+                      <span className="text-[var(--text-muted)]">Offline only</span>
                     )}
                   </dd>
                 </div>

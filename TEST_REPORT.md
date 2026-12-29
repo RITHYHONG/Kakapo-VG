@@ -363,5 +363,48 @@ Reference clip: 18.0 s synthetic asymmetric multi-scene 640×360 @ 24 fps video 
 
 ## M8 Acceptance Gate Summary
 
-- **Status:** **VERIFIED** (65 / 65 automated tests passing across Python, TypeScript, and Rust; 0 ruff/mypy/tsc/clippy warnings; pure-Python ReportLab `4.5.1` offline PDF generation verified locally).
-- **Next Gate:** Cross-platform GitHub Actions CI verification on PR #7 (`feat/m8-reporting`), then plan **M9 — Online Discovery**.
+- **Status:** **VERIFIED & MERGED** (`99c737c`, PR #7; 65 / 65 local tests + 5 / 5 cross-platform GitHub Actions CI checks green across macOS & Windows).
+
+---
+
+## Milestone M9 — Online Discovery Test Results (2026-12-29)
+
+### Cross-Stack Verification Summary
+- **Result:** **PASS — 78 / 78 automated tests passing** (`0` Ruff, strict Mypy, TypeScript, or Clippy errors/warnings; 100% offline mocked external HTTP via `httpx.MockTransport` — zero live internet calls).
+- **Note on Host Disk Space:** Initial full `./scripts/verify_m1.sh` completed all Python (`50/50`), Frontend (`15/15` + Vite build), and `cargo clippy` checks before hitting local host `ENOSPC` (`346 MiB` free on `/System/Volumes/Data` due to accumulated `6.2 GB` `src-tauri/target` incremental cache). Running `CARGO_INCREMENTAL=0 cargo test --manifest-path src-tauri/Cargo.toml -- --nocapture` immediately compiled and passed all **13 / 13 Rust tests** (`2.94s`).
+
+### 1. Python 3.12 Local Engine (`engine/`)
+
+| Check | Command | Result | Details |
+|---|---|---|---|
+| Linter | `uv run ruff check kakapo_vg_engine tests` | **PASS** | 0 errors across 47 engine modules and test suites |
+| Static Typing | `uv run mypy kakapo_vg_engine` | **PASS** | `mypy --strict`: 0 issues across 47 source files |
+| Full M1–M9 Suite | `uv run pytest -v` | **PASS (50/50)** | All 44 M1–M8 tests + 6 new offline mocked M9 suites in `tests/test_online_discovery.py` (`99.46s` total; M9 suite runs in `3.86s` completely offline) |
+| M9 URL Validation & SSRF Allowlist | `test_url_validation_and_ssrf_allowlist` | **PASS** | Verified rejection of `http://`, `file://`, `javascript:`, `localhost`, `127.0.0.1`, `169.254.169.254`, RFC1918, `[::1]`, credentials-in-URL, non-443 ports, non-allowlisted outbound hosts (`DISCOVERY_HOST_NOT_ALLOWED`), HTTP `302` redirects (`PROVIDER_REDIRECT_BLOCKED`), and `> 512 KiB` responses (`PROVIDER_RESPONSE_TOO_LARGE`) |
+| M9 Offline-by-Default Privacy Guard | `test_offline_by_default_blocks_all_external_discovery_calls` | **PASS** | Verified URL oEmbed, YouTube search, and AcoustID lookup all return `403 ONLINE_DISCOVERY_DISABLED` with **0** outbound HTTP calls when `privacy.online_discovery_enabled == False`, while offline manual URL attachment succeeds with **0** network traffic |
+| M9 oEmbed, Enrichment, Dedup & Zero Scraping | `test_reference_url_oembed_enrichment_dedup_and_no_scraping` | **PASS** | Verified YouTube oEmbed + raw `<iframe>` stripping + optional 1-unit `videos.list` `publishedAt` enrichment (`X-goog-api-key` header), Vimeo oEmbed, canonical URL deduplication, and **0** outbound scraping calls on arbitrary public HTTPS URLs |
+| M9 YouTube Data API v3 Search & Audit Safety | `test_youtube_search_header_auth_errors_and_audit_safety` | **PASS** | Verified `X-goog-api-key` header (never query string), `100`-unit estimate, quota (`429`), invalid key (`401`), and offline (`503`) error mapping, zero secret leakage in SQLite `scan_jobs` / responses, and `409 JOB_NOT_RETRYABLE` blocking auto-retry of external discovery jobs |
+| M9 AcoustID v2 & Compressed Chromaprint Caching | `test_acoustid_lookup_chromaprint_caching_and_errors` | **PASS** | Generated real compressed Chromaprint via local `fpcalc 1.6.2` on a synthetic 4.5 s FFmpeg video, verified caching into `audio_fingerprints.encoded_fingerprint`, verified MusicBrainz URL normalization, `429` / code `4` error handling, and `422 FPCALC_REQUIRED_FOR_ACOUSTID` when `fpcalc` is absent |
+| M9 Candidate Verification & M8 Report Integration | `test_source_candidate_verification_and_m8_report_integration` | **PASS** | Verified `unverified → user_confirmed` status & reviewer notes, `video.source_candidate_count == 1`, regenerated M8 report recording `scan_scope == "local_and_online"`, `overall_risk == "REVIEW_REQUIRED"` (local risk kept separate from external metadata), Section 4 External Source Candidates in Markdown and valid `%PDF-` file, and explicit non-Content-ID / non-Meta-Rights-Manager disclosures |
+
+### 2. Frontend React / TypeScript Desktop UI (`src/`)
+
+| Check | Command | Result | Details |
+|---|---|---|---|
+| TypeScript Check | `npm run typecheck` (`tsc --noEmit`) | **PASS** | 0 errors under `strict: true` |
+| Unit & Component Tests | `npm test` (`CI=true vitest run`) | **PASS (15/15)** | Added 2 M9 Vitest suites verifying **Settings → Storage & Privacy** (master off-by-default switch hiding YouTube/AcoustID sub-toggles until enabled, OS Keychain key save without UI echo, AcoustID non-commercial notice) and **Analysis Results → Optional Online Source Discovery** (saved candidate `Confirmed` toggle, oEmbed URL attach, YouTube search + `Save Candidate`, and manual reverse-image `Reveal Frame File` + `Open Google Lens`) (`19.30s`) |
+| Production Bundle | `npm run build` (`vite build`) | **PASS** | Clean production bundle into `dist/` (`14.05s`) |
+
+### 3. Tauri 2 Rust Host (`src-tauri/`)
+
+| Check | Command | Result | Details |
+|---|---|---|---|
+| Rust Linter | `cd src-tauri && cargo clippy --all-targets -- -D warnings` | **PASS** | 0 warnings across `credentials.rs`, `security.rs`, `ipc.rs`, and 12 new M9 Tauri commands using `keyring 3.6.3`, `tauri-plugin-opener 2.7.3`, and `url 2` |
+| Rust Unit & Sidecar Tests | `CARGO_INCREMENTAL=0 cargo test --manifest-path src-tauri/Cargo.toml -- --nocapture` | **PASS (13/13)** | Added 5 M9 Rust tests (`credentials::tests` 3/3: `SecretKey([REDACTED])` debug formatting, strict provider/key rules, `InMemoryCredentialStore` status/CRUD; `security::tests` 2/2: strict public HTTPS URL validation rejecting `http`/`file`/`javascript`/loopback/private/link-local/userinfo/non-443 ports, and local `.jpg`/`.png` keyframe reveal path validation) alongside media protocol & live Rust↔Python sidecar handshake (`2.94s`) |
+
+---
+
+## M9 Acceptance Gate Summary
+
+- **Status:** **VERIFIED** (78 / 78 automated tests passing across Python, TypeScript, and Rust; 0 Ruff/Mypy/TSC/Clippy warnings; zero outbound network traffic by default; zero automatic video/frame uploads).
+- **Next Gate:** Cross-platform GitHub Actions CI verification on PR for `feat/m9-online-discovery`, then plan **M10 — Production Release**.

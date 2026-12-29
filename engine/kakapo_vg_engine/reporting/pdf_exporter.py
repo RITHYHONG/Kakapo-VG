@@ -27,7 +27,12 @@ from reportlab.platypus import (
 from reportlab.platypus import Image as RLImage
 
 from kakapo_vg_engine import __version__
-from kakapo_vg_engine.contracts.schemas import PersistedMatchDTO, RiskCategory, VideoRecordDTO
+from kakapo_vg_engine.contracts.schemas import (
+    PersistedMatchDTO,
+    RiskCategory,
+    SourceCandidateDTO,
+    VideoRecordDTO,
+)
 from kakapo_vg_engine.media.hashing import compute_file_sha256
 from kakapo_vg_engine.reporting.risk import RiskAssessmentResult
 from kakapo_vg_engine.security.paths import (
@@ -189,6 +194,7 @@ def export_investigation_pdf(
     assessment: RiskAssessmentResult,
     matches: list[PersistedMatchDTO],
     frame_rel_paths: dict[str, str] | None = None,
+    source_candidates: list[SourceCandidateDTO] | None = None,
 ) -> GeneratedPdfInfo:
     """Render and atomically persist a local offline ReportLab PDF report."""
     report_dir = ensure_confined_artifact_dir(artifacts_dir, "reports", report_id)
@@ -528,9 +534,79 @@ def export_investigation_pdf(
                 story.append(extra)
             story.append(Spacer(1, 6))
 
+    # Optional Section 4: External Source Candidates (M9)
+    candidates = list(source_candidates or [])
+    show_sources = bool(candidates) or assessment.scan_scope == "local_and_online"
+    limitations_section_num = 5 if show_sources else 4
+
+    if show_sources:
+        story.append(
+            Paragraph(
+                "4. External Source Candidates (Optional Online Discovery)",
+                styles["SectionHeading"],
+            )
+        )
+        if not candidates:
+            story.append(
+                Paragraph(
+                    "Explicit online discovery was run for this video, with no external source "
+                    "candidates saved.",
+                    styles["Body"],
+                )
+            )
+        else:
+            cand_rows: list[list[Any]] = [
+                ["Provider", "Status", "Title / Channel / Published", "Source URL"]
+            ]
+            for cand in candidates:
+                detail_parts = [cand.title or "Untitled external source"]
+                if cand.channel_or_author:
+                    detail_parts.append(f"Author: {cand.channel_or_author}")
+                if cand.published_at:
+                    detail_parts.append(f"Published: {cand.published_at}")
+                if cand.evidence_notes and cand.evidence_notes.strip():
+                    detail_parts.append(f"Notes: {cand.evidence_notes.strip()}")
+                cand_rows.append(
+                    [
+                        Paragraph(_safe_text(cand.provider), styles["MonoSmall"]),
+                        Paragraph(_safe_text(cand.verification_status.value), styles["Caption"]),
+                        Paragraph(
+                            "<br/>".join(_safe_text(part) for part in detail_parts),
+                            styles["Caption"],
+                        ),
+                        Paragraph(_safe_text(cand.source_url), styles["MonoSmall"]),
+                    ]
+                )
+            cand_table = Table(
+                cand_rows,
+                colWidths=[1.15 * inch, 0.9 * inch, 2.45 * inch, 2.2 * inch],
+            )
+            cand_table.setStyle(
+                TableStyle(
+                    [
+                        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#F3F4F6")),
+                        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+                        ("FONTSIZE", (0, 0), (-1, -1), 7.8),
+                        ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#D1D5DB")),
+                        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                        ("LEFTPADDING", (0, 0), (-1, -1), 5),
+                        ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+                        ("TOPPADDING", (0, 0), (-1, -1), 4),
+                        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                    ]
+                )
+            )
+            story.append(cand_table)
+            story.append(Spacer(1, 6))
+
     # Mandatory Scope, Limitations & Non-Legal Disclosure
     story.append(HRFlowable(width="100%", thickness=0.6, color=colors.HexColor("#D1D5DB")))
-    story.append(Paragraph("4. Scope, Limitations & Non-Legal Notice", styles["SectionHeading"]))
+    story.append(
+        Paragraph(
+            f"{limitations_section_num}. Scope, Limitations & Non-Legal Notice",
+            styles["SectionHeading"],
+        )
+    )
     for lim in assessment.limitations:
         story.append(Paragraph(f"&bull; {_safe_text(lim)}", styles["Body"]))
 

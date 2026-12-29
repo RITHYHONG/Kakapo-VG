@@ -39,6 +39,8 @@ from kakapo_vg_engine.contracts.schemas import (
     ReportRecordDTO,
     RiskCategory,
     SceneDTO,
+    SourceCandidateDTO,
+    SourceVerificationStatus,
     VideoMatchesData,
     VideoMetadataDTO,
     VideoRecordDTO,
@@ -64,6 +66,7 @@ from kakapo_vg_engine.db.models import (
     Report,
     ScanJob,
     Scene,
+    SourceCandidate,
     Video,
     VideoAsset,
     VideoMetadata,
@@ -182,6 +185,7 @@ def _to_video_dto(
     matched_segment_count: int = 0,
     report_count: int = 0,
     latest_report_risk: RiskCategory | None = None,
+    source_candidate_count: int = 0,
     collections: list[CollectionRefDTO] | None = None,
 ) -> VideoRecordDTO:
     meta = video.video_metadata
@@ -229,6 +233,7 @@ def _to_video_dto(
         matched_segment_count=matched_segment_count,
         report_count=report_count,
         latest_report_risk=latest_report_risk,
+        source_candidate_count=source_candidate_count,
         collections=collections or [],
     )
 
@@ -265,12 +270,15 @@ class _VideoEnrichment:
     matched_segment_counts: dict[str, int]
     report_counts: dict[str, int]
     latest_report_risks: dict[str, RiskCategory]
+    source_candidate_counts: dict[str, int]
     collections_map: dict[str, list[CollectionRefDTO]]
 
 
 def _video_enrichment_maps(session: Session, video_ids: list[str]) -> _VideoEnrichment:
     if not video_ids:
-        return _VideoEnrichment(set(), set(), {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {})
+        return _VideoEnrichment(
+            set(), set(), {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}
+        )
     asset_rows = session.execute(
         select(VideoAsset.video_id, VideoAsset.asset_type).where(
             VideoAsset.video_id.in_(video_ids),
@@ -434,6 +442,15 @@ def _video_enrichment_maps(session: Session, video_ids: list[str]) -> _VideoEnri
         if vid_s not in latest_report_risks:
             latest_report_risks[vid_s] = RiskCategory(str(rep_risk))
 
+    source_candidate_counts = {
+        str(vid): int(cnt)
+        for vid, cnt in session.execute(
+            select(SourceCandidate.query_video_id, func.count(SourceCandidate.id))
+            .where(SourceCandidate.query_video_id.in_(video_ids))
+            .group_by(SourceCandidate.query_video_id)
+        ).all()
+    }
+
     return _VideoEnrichment(
         thumb_ids=thumb_ids,
         proxy_ids=proxy_ids,
@@ -449,6 +466,7 @@ def _video_enrichment_maps(session: Session, video_ids: list[str]) -> _VideoEnri
         matched_segment_counts=matched_seg_counts,
         report_counts=report_counts,
         latest_report_risks=latest_report_risks,
+        source_candidate_counts=source_candidate_counts,
         collections_map=collections_map,
     )
 
@@ -643,6 +661,7 @@ def list_videos(
             matched_segment_count=enr.matched_segment_counts.get(v.id, 0),
             report_count=enr.report_counts.get(v.id, 0),
             latest_report_risk=enr.latest_report_risks.get(v.id),
+            source_candidate_count=enr.source_candidate_counts.get(v.id, 0),
             collections=enr.collections_map.get(v.id, []),
         )
         for v in rows
@@ -683,6 +702,7 @@ def get_video(session: Session, video_id: str) -> VideoRecordDTO | None:
         matched_segment_count=enr.matched_segment_counts.get(video.id, 0),
         report_count=enr.report_counts.get(video.id, 0),
         latest_report_risk=enr.latest_report_risks.get(video.id),
+        source_candidate_count=enr.source_candidate_counts.get(video.id, 0),
         collections=enr.collections_map.get(video.id, []),
     )
 
@@ -2404,6 +2424,15 @@ def _to_report_dto(
     elif row.pdf_relative_path:
         has_pdf = True
 
+    source_cand_count = int(
+        session.scalar(
+            select(func.count(SourceCandidate.id)).where(
+                SourceCandidate.query_video_id == row.video_id
+            )
+        )
+        or 0
+    )
+
     return ReportRecordDTO(
         id=row.id,
         scan_job_id=row.scan_job_id,
@@ -2421,6 +2450,7 @@ def _to_report_dto(
         pdf_size_bytes=pdf_size,
         matched_reference_count=len(match_rows),
         matched_segment_count=seg_count,
+        source_candidate_count=source_cand_count,
         created_at=row.created_at,
     )
 
@@ -2538,3 +2568,183 @@ def delete_report(session: Session, report_id: str) -> tuple[bool, str | None]:
     session.delete(row)
     session.commit()
     return True, pdf_rel
+
+
+# ---------------------------------------------------------------------------
+# Optional Online Source Discovery Candidates (M9)
+# ---------------------------------------------------------------------------
+
+
+def _to_source_candidate_dto(row: SourceCandidate) -> SourceCandidateDTO:
+    return SourceCandidateDTO(
+        id=row.id,
+        scan_job_id=row.scan_job_id,
+        query_video_id=row.query_video_id,
+        provider=row.provider,
+        source_url=row.source_url,
+        title=row.title,
+        channel_or_author=row.channel_or_author,
+        published_at=row.published_at,
+        verification_status=SourceVerificationStatus(row.verification_status),
+        evidence_notes=row.evidence_notes,
+        created_at=row.created_at,
+    )
+
+
+def list_source_candidates(session: Session, query_video_id: str) -> list[SourceCandidateDTO]:
+    rows = list(
+        session.scalars(
+            select(SourceCandidate)
+            .where(SourceCandidate.query_video_id == query_video_id)
+            .order_by(SourceCandidate.created_at.desc())
+        ).all()
+    )
+    return [_to_source_candidate_dto(r) for r in rows]
+
+
+def has_online_discovery_activity(
+    session: Session, query_video_id: str
+) -> tuple[bool, list[str]]:
+    """Return whether online discovery ran or external candidates exist, plus provider labels."""
+    providers: set[str] = set()
+    cand_providers = list(
+        session.scalars(
+            select(SourceCandidate.provider)
+            .where(SourceCandidate.query_video_id == query_video_id)
+            .distinct()
+        ).all()
+    )
+    for p in cand_providers:
+        if p:
+            providers.add(str(p))
+
+    job_cfgs = session.scalars(
+        select(ScanJob.config_json).where(
+            ScanJob.video_id == query_video_id,
+            ScanJob.status == JobStatus.COMPLETED.value,
+        )
+    ).all()
+    network_ran = False
+    for raw_cfg in job_cfgs:
+        try:
+            cfg = json.loads(raw_cfg or "{}")
+        except json.JSONDecodeError:
+            continue
+        if isinstance(cfg, dict) and cfg.get("task") == "online_discovery":
+            prov = cfg.get("provider")
+            if isinstance(prov, str) and prov:
+                providers.add(prov)
+            if bool(cfg.get("network_called", False)):
+                network_ran = True
+
+    has_external_candidates = bool(cand_providers)
+    return (network_ran or has_external_candidates), sorted(providers)
+
+
+def upsert_source_candidate(
+    session: Session,
+    *,
+    scan_job_id: str,
+    query_video_id: str,
+    provider: str,
+    source_url: str,
+    title: str | None = None,
+    channel_or_author: str | None = None,
+    published_at: str | None = None,
+    evidence_notes: str | None = None,
+) -> tuple[SourceCandidateDTO, bool]:
+    """Persist or deduplicate a source candidate for (query_video_id, source_url)."""
+    existing = session.scalar(
+        select(SourceCandidate).where(
+            SourceCandidate.query_video_id == query_video_id,
+            SourceCandidate.source_url == source_url,
+        )
+    )
+    cleaned_notes = evidence_notes.strip() if evidence_notes else None
+    if existing is not None:
+        if title:
+            existing.title = title
+        if channel_or_author:
+            existing.channel_or_author = channel_or_author
+        if published_at:
+            existing.published_at = published_at
+        if cleaned_notes:
+            existing.evidence_notes = cleaned_notes
+        if existing.provider == "manual_url" and provider != "manual_url":
+            existing.provider = provider
+        session.commit()
+        return _to_source_candidate_dto(existing), True
+
+    row = SourceCandidate(
+        id=str(uuid.uuid4()),
+        scan_job_id=scan_job_id,
+        query_video_id=query_video_id,
+        provider=provider,
+        source_url=source_url,
+        title=title,
+        channel_or_author=channel_or_author,
+        published_at=published_at,
+        verification_status=SourceVerificationStatus.UNVERIFIED.value,
+        evidence_notes=cleaned_notes or None,
+        created_at=utc_now_iso(),
+    )
+    session.add(row)
+    session.commit()
+    return _to_source_candidate_dto(row), False
+
+
+def update_source_candidate(
+    session: Session,
+    candidate_id: str,
+    *,
+    verification_status: SourceVerificationStatus | None = None,
+    evidence_notes: str | None = None,
+    update_notes: bool = False,
+) -> SourceCandidateDTO | None:
+    row = session.get(SourceCandidate, candidate_id)
+    if row is None:
+        return None
+    if verification_status is not None:
+        row.verification_status = verification_status.value
+    if update_notes:
+        cleaned = evidence_notes.strip() if evidence_notes else None
+        row.evidence_notes = cleaned or None
+    session.commit()
+    return _to_source_candidate_dto(row)
+
+
+def delete_source_candidate(session: Session, candidate_id: str) -> bool:
+    row = session.get(SourceCandidate, candidate_id)
+    if row is None:
+        return False
+    session.delete(row)
+    session.commit()
+    return True
+
+
+def get_cached_encoded_audio_fingerprint(
+    session: Session, video_id: str
+) -> tuple[str | None, float | None, str | None]:
+    """Return (audio_fingerprint_id, duration_seconds, encoded_fingerprint) for Chromaprint."""
+    asset = session.scalar(select(AudioAsset).where(AudioAsset.video_id == video_id))
+    if asset is None:
+        return None, None, None
+    fp = session.scalar(
+        select(AudioFingerprint).where(
+            AudioFingerprint.audio_asset_id == asset.id,
+            AudioFingerprint.algorithm == ALGO_CHROMAPRINT_FPCALC,
+        )
+    )
+    if fp is None:
+        return None, asset.duration_seconds, None
+    return fp.id, fp.duration_seconds, fp.encoded_fingerprint
+
+
+def cache_encoded_audio_fingerprint(
+    session: Session, audio_fingerprint_id: str, encoded_fingerprint: str
+) -> None:
+    fp = session.get(AudioFingerprint, audio_fingerprint_id)
+    if fp is None:
+        return
+    fp.encoded_fingerprint = encoded_fingerprint
+    session.commit()

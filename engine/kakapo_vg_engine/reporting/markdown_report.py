@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 from kakapo_vg_engine import __version__
-from kakapo_vg_engine.contracts.schemas import PersistedMatchDTO, VideoRecordDTO
+from kakapo_vg_engine.contracts.schemas import (
+    PersistedMatchDTO,
+    SourceCandidateDTO,
+    VideoRecordDTO,
+)
 from kakapo_vg_engine.reporting.risk import RiskAssessmentResult
 
 
@@ -28,6 +32,7 @@ def render_investigation_markdown(
     video: VideoRecordDTO,
     assessment: RiskAssessmentResult,
     matches: list[PersistedMatchDTO],
+    source_candidates: list[SourceCandidateDTO] | None = None,
 ) -> str:
     """Render an explainable, archivable Markdown investigation report."""
     meta = video.metadata
@@ -216,9 +221,55 @@ def render_investigation_markdown(
                         )
                 lines.append("")
 
+    candidates = list(source_candidates or [])
+    show_sources = bool(candidates) or assessment.scan_scope == "local_and_online"
+    limitations_section_num = 5 if show_sources else 4
+
+    if show_sources:
+        lines.extend(
+            [
+                "## 4. External Source Candidates (Optional Online Discovery)",
+                "",
+            ]
+        )
+        if not candidates:
+            lines.append(
+                "_Explicit online discovery was run for this video, with no external source "
+                "candidates saved._"
+            )
+            lines.append("")
+        else:
+            lines.extend(
+                [
+                    "| Provider | Status | Title | Channel / Author | Published | URL |",
+                    "|---|---|---|---|---|---|",
+                ]
+            )
+            for cand in candidates:
+                lines.append(
+                    f"| `{_esc_cell(cand.provider)}` "
+                    f"| `{cand.verification_status.value}` "
+                    f"| {_esc_cell(cand.title)} "
+                    f"| {_esc_cell(cand.channel_or_author)} "
+                    f"| {_esc_cell(cand.published_at)} "
+                    f"| `{_esc_cell(cand.source_url)}` |"
+                )
+            lines.append("")
+            noted = [c for c in candidates if c.evidence_notes and c.evidence_notes.strip()]
+            if noted:
+                lines.append("### External Source Reviewer Notes")
+                lines.append("")
+                for cand in noted:
+                    label = _esc_cell(cand.title or cand.source_url)
+                    lines.append(
+                        f"- **{label}** (`{cand.verification_status.value}`): "
+                        f"{_esc_cell(cand.evidence_notes)}"
+                    )
+                lines.append("")
+
     lines.extend(
         [
-            "## 4. Scope, Limitations & Non-Legal Notice",
+            f"## {limitations_section_num}. Scope, Limitations & Non-Legal Notice",
             "",
         ]
     )

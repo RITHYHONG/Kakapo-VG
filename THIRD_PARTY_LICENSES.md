@@ -20,7 +20,10 @@ This document tracks licenses and redistribution obligations for all approved ru
 | OpenCV (`opencv-python-headless==4.14.0.94`, active M3) | Python | Apache-2.0 | Permitted | Non-free contrib modules excluded; GUI `opencv-python` excluded via `tool.uv.exclude-dependencies` |
 | PySceneDetect (`scenedetect==0.7.4`, active M3) | Python | BSD-3-Clause | Permitted | Installed in `engine/uv.lock`; retain copyright notice & disclaimer |
 | ONNX Runtime (`onnxruntime==1.32.0` / `onnxruntime-directml==1.24.4`, active M4) | Python / C++ | MIT | Permitted | Installed in `engine/uv.lock` with platform markers; telemetry disabled via `disable_telemetry_events()` |
-| HTTPX (`httpx`, active M4) | Python | BSD-3-Clause | Permitted | Runtime streaming HTTPS model downloads only (explicit user action, host allowlisted) |
+| HTTPX (`httpx`, active M4/M9) | Python | BSD-3-Clause | Permitted | Runtime streaming HTTPS model downloads & strictly opt-in M9 allowlisted discovery requests only |
+| `tauri-plugin-opener` (`2.7.3`, active M9) | Rust | MIT OR Apache-2.0 | Permitted | Validated HTTPS external browser launch and local keyframe folder reveal inside Rust commands only |
+| `keyring` (`3.6.3`, active M9) | Rust | MIT OR Apache-2.0 | Permitted | Native macOS Keychain (`apple-native`) and Windows Credential Manager (`windows-native`) secret storage for optional M9 API keys |
+| `url` (`2.x`, active M9) | Rust | MIT OR Apache-2.0 | Permitted | RFC 3986 external HTTPS URL parsing and private/loopback host rejection in `security.rs` |
 | USearch (`usearch==2.26.6`, `numkong==7.8.7`, active M5) | Python / C++ | Apache-2.0 | Permitted | Installed in `engine/uv.lock`; retain Apache 2.0 notice |
 | ReportLab (`reportlab==4.5.1`, active M8) | Python | BSD-3-Clause | Permitted | Installed in `engine/uv.lock`; pure-Python + Pillow offline PDF generator; zero native Chromium/Cairo/Pango dependencies; retain BSD-3-Clause notice |
 
@@ -42,7 +45,9 @@ This document tracks licenses and redistribution obligations for all approved ru
 |---|---|---|
 | **FFmpeg & FFprobe** | **LGPL v2.1+** (ONLY when built without `--enable-gpl` and `--enable-nonfree`) | **CRITICAL:** Dev host Homebrew FFmpeg `9.1_1` includes `--enable-gpl` (`libx264`/`libx265`) and MUST NEVER be bundled into releases. M10 installers MUST ship strictly LGPLv2.1+ binaries invoked as external subprocesses, include the LGPLv2.1 license text, allow user binary substitution, and host exact FFmpeg source archives + build flags. |
 | **Chromaprint (`libchromaprint` / `fpcalc`, active M6)** | **LGPL v2.1+** (portions MIT) | Verified locally with Homebrew `fpcalc 1.6.2` invoked strictly as an external subprocess on ephemeral PCM WAVs (zero direct linking; transparent pure-NumPy fallback `chroma_subfp_v1` when absent). For M10 releases, bundle only LGPL-compiled `fpcalc`, ship LGPL notices, and preserve user replaceability. |
-| **AcoustID Public Web Service (M9, Optional)** | Free for non-commercial; **commercial use requires AcoustID OÜ agreement** | Never required for core offline matching. Disabled by default; if enabled in a commercial build, require valid commercial API arrangement or user-provided personal key with terms notice. |
+| **YouTube Data API v3 (M9, Optional)** | Google APIs Terms of Service; user-supplied Google Cloud project key | Disabled by default. Default quota: `10,000 units/day` (`search.list` = `100 units` with separate Google daily cap; `videos.list` = `1 unit`). Searches public metadata only — never accesses Content ID. |
+| **YouTube & Vimeo Public oEmbed (M9, Optional)** | Public oEmbed JSON endpoints (no API key required) | Disabled by default. Parses text metadata (`title`, `author_name`, `upload_date`) only and discards raw iframe `html`. Arbitrary pages are never scraped. |
+| **AcoustID Public Web Service v2 (M9, Optional)** | Free strictly for **non-commercial use**; **commercial use requires AcoustID OÜ license**; rate limit `<= 3 req/s` | Never required for core offline matching. Disabled by default; user supplies own key stored in OS Keychain with prominent non-commercial license notice displayed in Settings and Analysis Results. |
 
 ---
 

@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::Method;
@@ -5,17 +6,22 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tauri::State;
 
+use crate::credentials::{CredentialProvider, CredentialStore, DiscoveryCredentialsStatus};
 use crate::error::{CommandErrorPayload, KakapoVgError};
 use crate::ipc::EngineClient;
 use crate::security::{
-    validate_local_audio_path, validate_local_export_path, validate_local_model_path,
-    validate_local_video_path,
+    validate_external_https_url, validate_local_audio_path, validate_local_export_path,
+    validate_local_frame_reveal_path, validate_local_model_path, validate_local_video_path,
 };
 use crate::sidecar::{SidecarManager, SidecarStatus};
+
+const YOUTUBE_KEY_HEADER: &str = "X-KakapoVG-YouTube-Key";
+const ACOUSTID_KEY_HEADER: &str = "X-KakapoVG-AcoustID-Key";
 
 pub struct AppState {
     pub sidecar: SidecarManager,
     pub client: EngineClient,
+    pub credentials: Arc<dyn CredentialStore>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -200,6 +206,56 @@ pub struct BatchScanArgs {
     pub include_pdf: Option<bool>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct SetCredentialArgs {
+    pub provider: String,
+    pub api_key: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SaveSourceCandidateArgs {
+    pub video_id: String,
+    pub scan_job_id: Option<String>,
+    pub provider: String,
+    pub source_url: String,
+    pub title: Option<String>,
+    pub channel_or_author: Option<String>,
+    pub published_at: Option<String>,
+    pub evidence_notes: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct InspectReferenceUrlArgs {
+    pub video_id: String,
+    pub url: String,
+    pub fetch_metadata: Option<bool>,
+    pub title: Option<String>,
+    pub channel_or_author: Option<String>,
+    pub evidence_notes: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateSourceCandidateArgs {
+    pub candidate_id: String,
+    pub verification_status: Option<String>,
+    pub evidence_notes: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct YouTubeSearchArgs {
+    pub video_id: String,
+    pub query: String,
+    pub max_results: Option<u32>,
+    pub published_before: Option<String>,
+    pub published_after: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AcoustIdLookupArgs {
+    pub video_id: String,
+    pub min_score: Option<f64>,
+}
+
 fn validate_identifier(id: &str, label: &str) -> Result<(), CommandErrorPayload> {
     if id.is_empty()
         || id.len() > 64
@@ -221,6 +277,17 @@ async fn forward_to_engine(
     body: Option<Value>,
     timeout: Duration,
 ) -> Result<Value, CommandErrorPayload> {
+    forward_to_engine_with_headers(state, method, path, body, timeout, &[]).await
+}
+
+async fn forward_to_engine_with_headers(
+    state: &State<'_, AppState>,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+    timeout: Duration,
+    extra_headers: &[(&str, &str)],
+) -> Result<Value, CommandErrorPayload> {
     let (port, token) = state
         .sidecar
         .ensure_running()
@@ -229,7 +296,7 @@ async fn forward_to_engine(
 
     state
         .client
-        .request_json(port, &token, method, path, body, timeout)
+        .request_json_with_headers(port, &token, method, path, body, timeout, extra_headers)
         .await
         .map_err(CommandErrorPayload::from)
 }
@@ -1532,4 +1599,332 @@ pub async fn start_batch_scan(
         Duration::from_secs(15),
     )
     .await
+}
+
+// ---------------------------------------------------------------------------
+// M9: OS Keychain Credentials, Online Source Discovery & Safe Native Opener
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn get_discovery_credentials_status(
+    state: State<'_, AppState>,
+) -> Result<DiscoveryCredentialsStatus, CommandErrorPayload> {
+    state
+        .credentials
+        .status()
+        .map_err(CommandErrorPayload::from)
+}
+
+#[tauri::command]
+pub async fn set_discovery_credential(
+    state: State<'_, AppState>,
+    args: SetCredentialArgs,
+) -> Result<DiscoveryCredentialsStatus, CommandErrorPayload> {
+    let provider = CredentialProvider::from_str_strict(&args.provider)
+        .map_err(CommandErrorPayload::from)?;
+    state
+        .credentials
+        .set(provider, &args.api_key)
+        .map_err(CommandErrorPayload::from)?;
+    state
+        .credentials
+        .status()
+        .map_err(CommandErrorPayload::from)
+}
+
+#[tauri::command]
+pub async fn delete_discovery_credential(
+    state: State<'_, AppState>,
+    provider: String,
+) -> Result<DiscoveryCredentialsStatus, CommandErrorPayload> {
+    let parsed =
+        CredentialProvider::from_str_strict(&provider).map_err(CommandErrorPayload::from)?;
+    state
+        .credentials
+        .delete(parsed)
+        .map_err(CommandErrorPayload::from)?;
+    state
+        .credentials
+        .status()
+        .map_err(CommandErrorPayload::from)
+}
+
+#[tauri::command]
+pub async fn list_source_candidates(
+    state: State<'_, AppState>,
+    video_id: String,
+) -> Result<Value, CommandErrorPayload> {
+    validate_identifier(&video_id, "video")?;
+    forward_to_engine(
+        &state,
+        Method::GET,
+        &format!("/v1/videos/{video_id}/source-candidates"),
+        None,
+        Duration::from_secs(10),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn save_source_candidate(
+    state: State<'_, AppState>,
+    args: SaveSourceCandidateArgs,
+) -> Result<Value, CommandErrorPayload> {
+    validate_identifier(&args.video_id, "video")?;
+    let safe_url =
+        validate_external_https_url(&args.source_url).map_err(CommandErrorPayload::from)?;
+    let mut body = serde_json::Map::new();
+    if let Some(job_id) = args.scan_job_id.filter(|v| !v.trim().is_empty()) {
+        validate_identifier(&job_id, "scan job")?;
+        body.insert("scan_job_id".to_string(), json!(job_id));
+    }
+    body.insert("provider".to_string(), json!(args.provider));
+    body.insert("source_url".to_string(), json!(safe_url));
+    if let Some(title) = args.title {
+        body.insert("title".to_string(), json!(title));
+    }
+    if let Some(author) = args.channel_or_author {
+        body.insert("channel_or_author".to_string(), json!(author));
+    }
+    if let Some(pub_at) = args.published_at {
+        body.insert("published_at".to_string(), json!(pub_at));
+    }
+    if let Some(notes) = args.evidence_notes {
+        body.insert("evidence_notes".to_string(), json!(notes));
+    }
+    forward_to_engine(
+        &state,
+        Method::POST,
+        &format!("/v1/videos/{}/source-candidates", args.video_id),
+        Some(Value::Object(body)),
+        Duration::from_secs(15),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn inspect_reference_url(
+    state: State<'_, AppState>,
+    args: InspectReferenceUrlArgs,
+) -> Result<Value, CommandErrorPayload> {
+    validate_identifier(&args.video_id, "video")?;
+    let safe_url = validate_external_https_url(&args.url).map_err(CommandErrorPayload::from)?;
+    let fetch_meta = args.fetch_metadata.unwrap_or(true);
+
+    let mut body = serde_json::Map::new();
+    body.insert("url".to_string(), json!(safe_url));
+    body.insert("fetch_metadata".to_string(), json!(fetch_meta));
+    if let Some(title) = args.title {
+        body.insert("title".to_string(), json!(title));
+    }
+    if let Some(author) = args.channel_or_author {
+        body.insert("channel_or_author".to_string(), json!(author));
+    }
+    if let Some(notes) = args.evidence_notes {
+        body.insert("evidence_notes".to_string(), json!(notes));
+    }
+
+    // Optional 1-unit YouTube videos.list publishedAt enrichment if a YouTube key is stored
+    let optional_yt_key = if fetch_meta {
+        state
+            .credentials
+            .get(CredentialProvider::YouTubeDataApi)
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+
+    let mut headers: Vec<(&str, &str)> = Vec::new();
+    if let Some(ref secret) = optional_yt_key {
+        headers.push((YOUTUBE_KEY_HEADER, secret.expose()));
+    }
+
+    forward_to_engine_with_headers(
+        &state,
+        Method::POST,
+        &format!("/v1/videos/{}/source-candidates/url", args.video_id),
+        Some(Value::Object(body)),
+        Duration::from_secs(20),
+        &headers,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn update_source_candidate(
+    state: State<'_, AppState>,
+    args: UpdateSourceCandidateArgs,
+) -> Result<Value, CommandErrorPayload> {
+    validate_identifier(&args.candidate_id, "source candidate")?;
+    let mut body = serde_json::Map::new();
+    if let Some(status) = args.verification_status {
+        if status != "unverified" && status != "user_confirmed" && status != "dismissed" {
+            return Err(CommandErrorPayload::from(KakapoVgError::InvalidPath(
+                "Invalid verification status.".to_string(),
+            )));
+        }
+        body.insert("verification_status".to_string(), json!(status));
+    }
+    if let Some(notes) = args.evidence_notes {
+        body.insert("evidence_notes".to_string(), json!(notes));
+    }
+    forward_to_engine(
+        &state,
+        Method::PATCH,
+        &format!("/v1/source-candidates/{}", args.candidate_id),
+        Some(Value::Object(body)),
+        Duration::from_secs(10),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn delete_source_candidate(
+    state: State<'_, AppState>,
+    candidate_id: String,
+) -> Result<Value, CommandErrorPayload> {
+    validate_identifier(&candidate_id, "source candidate")?;
+    forward_to_engine(
+        &state,
+        Method::DELETE,
+        &format!("/v1/source-candidates/{candidate_id}"),
+        None,
+        Duration::from_secs(10),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn search_youtube_discovery(
+    state: State<'_, AppState>,
+    args: YouTubeSearchArgs,
+) -> Result<Value, CommandErrorPayload> {
+    validate_identifier(&args.video_id, "video")?;
+    let secret = state
+        .credentials
+        .get(CredentialProvider::YouTubeDataApi)
+        .map_err(CommandErrorPayload::from)?;
+
+    let mut body = serde_json::Map::new();
+    body.insert("video_id".to_string(), json!(args.video_id));
+    body.insert("query".to_string(), json!(args.query));
+    if let Some(max_res) = args.max_results {
+        body.insert("max_results".to_string(), json!(max_res.clamp(1, 10)));
+    }
+    if let Some(before) = args.published_before.filter(|v| !v.trim().is_empty()) {
+        body.insert("published_before".to_string(), json!(before));
+    }
+    if let Some(after) = args.published_after.filter(|v| !v.trim().is_empty()) {
+        body.insert("published_after".to_string(), json!(after));
+    }
+
+    let mut headers: Vec<(&str, &str)> = Vec::new();
+    if let Some(ref key) = secret {
+        headers.push((YOUTUBE_KEY_HEADER, key.expose()));
+    }
+
+    forward_to_engine_with_headers(
+        &state,
+        Method::POST,
+        "/v1/discovery/youtube/search",
+        Some(Value::Object(body)),
+        Duration::from_secs(20),
+        &headers,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn lookup_acoustid_discovery(
+    state: State<'_, AppState>,
+    args: AcoustIdLookupArgs,
+) -> Result<Value, CommandErrorPayload> {
+    validate_identifier(&args.video_id, "video")?;
+    let secret = state
+        .credentials
+        .get(CredentialProvider::AcoustId)
+        .map_err(CommandErrorPayload::from)?;
+
+    let mut body = serde_json::Map::new();
+    body.insert("video_id".to_string(), json!(args.video_id));
+    if let Some(min_score) = args.min_score {
+        body.insert("min_score".to_string(), json!(min_score.clamp(0.0, 1.0)));
+    }
+
+    let mut headers: Vec<(&str, &str)> = Vec::new();
+    if let Some(ref key) = secret {
+        headers.push((ACOUSTID_KEY_HEADER, key.expose()));
+    }
+
+    forward_to_engine_with_headers(
+        &state,
+        Method::POST,
+        "/v1/discovery/acoustid/lookup",
+        Some(Value::Object(body)),
+        Duration::from_secs(60),
+        &headers,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn open_external_url(url: String) -> Result<Value, CommandErrorPayload> {
+    let safe_url = validate_external_https_url(&url).map_err(CommandErrorPayload::from)?;
+    tauri_plugin_opener::open_url(&safe_url, None::<&str>).map_err(|err| {
+        CommandErrorPayload::from(KakapoVgError::InvalidUrl(format!(
+            "Unable to open external browser: {err}"
+        )))
+    })?;
+    Ok(json!({ "opened": true, "url": safe_url }))
+}
+
+#[tauri::command]
+pub async fn reveal_frame_in_folder(
+    state: State<'_, AppState>,
+    frame_id: String,
+) -> Result<Value, CommandErrorPayload> {
+    validate_identifier(&frame_id, "frame")?;
+    let env = forward_to_engine(
+        &state,
+        Method::GET,
+        &format!("/v1/media/resolve?kind=frame&id={frame_id}"),
+        None,
+        Duration::from_secs(10),
+    )
+    .await?;
+
+    let ok = env.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    if !ok {
+        let msg = env
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .unwrap_or("Extracted keyframe could not be resolved.");
+        return Err(CommandErrorPayload::from(KakapoVgError::InvalidPath(
+            msg.to_string(),
+        )));
+    }
+
+    let file_path_str = env
+        .pointer("/data/file_path")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            CommandErrorPayload::from(KakapoVgError::InvalidPath(
+                "Engine did not return a local keyframe path.".to_string(),
+            ))
+        })?;
+
+    let canonical =
+        validate_local_frame_reveal_path(file_path_str).map_err(CommandErrorPayload::from)?;
+
+    tauri_plugin_opener::reveal_item_in_dir(&canonical).map_err(|err| {
+        CommandErrorPayload::from(KakapoVgError::InvalidPath(format!(
+            "Unable to reveal keyframe in folder: {err}"
+        )))
+    })?;
+
+    Ok(json!({
+        "revealed": true,
+        "frame_id": frame_id,
+    }))
 }

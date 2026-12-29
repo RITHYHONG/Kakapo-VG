@@ -3,6 +3,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Film,
+  FolderOpen,
   Images,
   Loader2,
   Maximize2,
@@ -88,6 +89,7 @@ export function FrameFilmstrip({
   const desktopRuntime = getBridge().isDesktopRuntime();
   const [selectedFrameId, setSelectedFrameId] = useState<string | null>(null);
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
+  const [revealError, setRevealError] = useState<string | null>(null);
 
   // Reset frame selection when switching videos
   useEffect(() => {
@@ -346,7 +348,22 @@ export function FrameFilmstrip({
                 <span className="font-mono-data text-[var(--text-muted)]">
                   SHA-256: {shortHash(lightboxFrame.sha256_checksum)}
                 </span>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    disabled={!desktopRuntime}
+                    onClick={() => {
+                      setRevealError(null);
+                      void getBridge()
+                        .revealFrameInFolder(lightboxFrame.id)
+                        .catch((err) => setRevealError(String(err)));
+                    }}
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                    Reveal in Folder
+                  </Button>
                   <Button
                     type="button"
                     variant="secondary"
@@ -375,6 +392,11 @@ export function FrameFilmstrip({
                   </Button>
                 </div>
               </div>
+              {revealError ? (
+                <p role="alert" className="text-xs text-[var(--status-error)]">
+                  {revealError}
+                </p>
+              ) : null}
             </div>
           ) : null}
         </DialogContent>

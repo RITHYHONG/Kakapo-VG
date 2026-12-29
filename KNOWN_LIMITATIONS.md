@@ -1,6 +1,6 @@
 # Kakapo VG — Known Limitations
 
-This document transparently lists both **structural product limitations** (inherent to any local copyright investigation tool) and **current milestone limitations** (capabilities not yet implemented or bounded as of M8).
+This document transparently lists both **structural product limitations** (inherent to any local copyright investigation tool) and **current milestone limitations** (capabilities not yet implemented or bounded as of M9).
 
 ---
 
@@ -12,7 +12,7 @@ This document transparently lists both **structural product limitations** (inher
 
 ---
 
-## 2. Current Milestone Limitations (M8 — Reporting)
+## 2. Current Milestone Limitations (M9 — Online Discovery)
 
 1. **Deterministic Risk Policy & Self-Reported Licensing Attestation:**
    - M8 uses fixed, transparent, conservative risk thresholds (`risk-policy-v1`); user-customizable threshold sliders in Settings are intentionally not exposed to avoid misconfigured classifications.
@@ -25,14 +25,20 @@ This document transparently lists both **structural product limitations** (inher
 3. **Local Audio Fingerprinting Scope & Speed-Change Bounds:**
    - Chromaprint (`chromaprint_fpcalc_v2`) and the pure-NumPy PCM fallback (`chroma_subfp_v1`) detect exact, re-encoded, gain-adjusted, and offset-embedded copies of the same recording; heavily pitch-shifted, time-stretched (`±15%+`), or heavily voice-over-masked music may reduce recall, and clips shorter than `~2.3 s` cannot form a 16-frame acoustic fingerprint patch.
    - Fingerprints generated under `chromaprint_fpcalc_v2` and `chroma_subfp_v1` are strictly isolated and never cross-matched. If `fpcalc` is installed later, previously indexed references should be re-analyzed to match under Chromaprint.
-   - No AcoustID cloud API queries occur by default (optional user-triggered external lookups arrive in M9).
+   - Optional AcoustID v2 cloud lookups are disabled by default and require both explicit opt-in and local Chromaprint `fpcalc` (when only `chroma_subfp_v1` is available, AcoustID lookup returns `FPCALC_REQUIRED_FOR_ACOUSTID` while offline audio matching stays unaffected).
 4. **ONNX Model Weights & Vector Index Behavior:**
    - No AI model weights are bundled in the source repo or downloaded automatically. Without an installed ONNX model and active vector index, `Search Reference Library` transparently falls back to local exact & perceptual frame hashing and discloses this in the result limitations.
    - Switching the active ONNX model in **Settings → Models** preserves prior-model indexes in `index_versions` and marks references indexed only under a different model as `stale` until indexed/rebuilt under the newly selected model.
    - Hardware acceleration (`CoreMLExecutionProvider` on Apple Silicon, `DmlExecutionProvider` on Windows) may fall back to `CPUExecutionProvider` for specific quantized INT8 ops; Kakapo VG handles this automatically and reports the active provider.
 5. **Non-Native Container Preview (MKV / AVI / Exotic Codecs):**
    - Embedded WKWebView (macOS) and WebView2 (Windows) cannot natively decode Matroska (`.mkv`), AVI (`.avi`), or certain non-standard codecs inside `<video>`. Kakapo VG detects these cleanly and provides an on-demand local preview proxy (fast remux when H.264/AAC, or 720p transcode) plus keyframe filmstrip browsing without touching original source files.
-6. **Online Source Discovery (M9):** Not implemented; strictly disabled by default.
+6. **Optional Online Source Discovery Bounds (M9):**
+   - Strictly disabled by default (`privacy.online_discovery_enabled = false`); zero outbound requests occur without explicit user initiation.
+   - Public oEmbed metadata lookup supports YouTube and Vimeo URLs only; arbitrary non-oEmbed websites are saved as manual reference links without scraping destination HTML.
+   - YouTube Data API v3 searches public text metadata only under the user's own Google Cloud project quota (`100 units` per `search.list` out of `10,000 units/day` default) and never queries YouTube Content ID.
+   - AcoustID public API v2 is free strictly for non-commercial use (commercial use requires a license from AcoustID OÜ), enforces a `3 req/s` limit, and transmits only a compact Chromaprint fingerprint + duration (never raw audio).
+   - Manual reverse-image search helpers reveal local keyframe files and open verified search engines in the user's browser without ever uploading frames automatically.
+   - External source candidates are documented separately in M8/M9 reports (`scan_scope = local_and_online`) and never automatically alter the deterministic local similarity risk category or prove legal ownership/licensing.
 7. **Cross-Platform Installers & LGPL Binary Bundling (M10):**
    - Local development relies on system-installed `ffmpeg`/`ffprobe`/`fpcalc` (Homebrew FFmpeg on this host uses `--enable-gpl`, which is unsuitable for commercial redistribution and will be replaced by an LGPLv2.1+ build at M10).
    - GitHub Actions CI validates Frontend (Ubuntu) and Python + Rust/Tauri (`windows-latest` + `macos-latest`), though free-tier `macos-latest` runners may occasionally queue/cancel under external GitHub capacity pressure.
