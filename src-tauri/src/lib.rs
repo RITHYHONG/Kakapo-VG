@@ -104,6 +104,13 @@ pub fn run() {
             commands::start_segment_matching,
             commands::list_video_matches,
             commands::clear_video_matches,
+            commands::update_match_review_notes,
+            commands::generate_video_report,
+            commands::list_reports,
+            commands::get_report,
+            commands::delete_report,
+            commands::export_report_file,
+            commands::start_batch_scan,
         ])
         .build(tauri::generate_context!())
         .expect("Failed to build Kakapo VG desktop application");

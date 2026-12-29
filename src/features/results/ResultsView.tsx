@@ -1,11 +1,13 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AudioWaveform, Check, Copy, Cpu, Film, Loader2, ShieldAlert } from "lucide-react";
+import { ComparisonTimeline } from "@/components/media/ComparisonTimeline";
 import { FrameFilmstrip } from "@/components/media/FrameFilmstrip";
 import { SceneTimeline } from "@/components/media/SceneTimeline";
 import { VideoPreviewPlayer, type SeekRequest } from "@/components/media/VideoPreviewPlayer";
 import { formatAudioAlgorithm } from "@/features/library/AudioLibraryTab";
 import { AudioMatchesPanel } from "@/features/results/AudioMatchesPanel";
+import { ReportExportPanel, riskBadgeMeta } from "@/features/results/ReportExportPanel";
 import { TemporalMatchesPanel } from "@/features/results/TemporalMatchesPanel";
 import { VisualComparisonPanel } from "@/features/results/VisualComparisonPanel";
 import { ErrorBanner } from "@/components/ui/ErrorBanner";
@@ -36,6 +38,8 @@ export function ResultsView() {
   const [sceneDetector, setSceneDetector] = useState<SceneDetectorType>("adaptive");
   const [sceneSensitivity, setSceneSensitivity] = useState<SceneSensitivity>("default");
   const [selectedSceneId, setSelectedSceneId] = useState<string | null>(null);
+  const [focusedMatchId, setFocusedMatchId] = useState<string | null>(null);
+  const [focusedSegmentId, setFocusedSegmentId] = useState<string | null>(null);
   const [seekRequest, setSeekRequest] = useState<SeekRequest | null>(null);
   const [trackedExtractJobId, setTrackedExtractJobId] = useState<string | null>(null);
   const [trackedProxyJobId, setTrackedProxyJobId] = useState<string | null>(null);
@@ -56,6 +60,8 @@ export function ResultsView() {
   useEffect(() => {
     setSeekRequest(null);
     setSelectedSceneId(null);
+    setFocusedMatchId(null);
+    setFocusedSegmentId(null);
     setTrackedExtractJobId(null);
     setTrackedProxyJobId(null);
     setExtractError(null);
@@ -82,6 +88,13 @@ export function ResultsView() {
   const framesQuery = useQuery({
     queryKey: ["video-frames", activeId],
     queryFn: () => getBridge().listVideoFrames(activeId!, { limit: 200 }),
+    enabled: Boolean(activeId),
+    retry: false,
+  });
+
+  const videoMatchesQuery = useQuery({
+    queryKey: ["video-matches", activeId],
+    queryFn: () => getBridge().listVideoMatches(activeId!),
     enabled: Boolean(activeId),
     retry: false,
   });
@@ -151,6 +164,8 @@ export function ResultsView() {
     void queryClient.invalidateQueries({ queryKey: ["video-scenes", activeId] });
     void queryClient.invalidateQueries({ queryKey: ["video-frames", activeId] });
     void queryClient.invalidateQueries({ queryKey: ["video-matches", activeId] });
+    void queryClient.invalidateQueries({ queryKey: ["video-reports", activeId] });
+    void queryClient.invalidateQueries({ queryKey: ["reports"] });
     void queryClient.invalidateQueries({ queryKey: ["video-detail", activeId] });
     void queryClient.invalidateQueries({ queryKey: ["videos"] });
     void queryClient.invalidateQueries({ queryKey: ["audio-assets"] });
@@ -379,6 +394,20 @@ export function ResultsView() {
               onCancelProxy={(jobId) => cancelMutation.mutate(jobId)}
             />
 
+            <ComparisonTimeline
+              durationSec={video.metadata?.duration_seconds ?? 0}
+              matches={videoMatchesQuery.data?.matches ?? []}
+              selectedSegmentId={focusedSegmentId}
+              onSelectSegment={(matchId, seg) => {
+                setFocusedMatchId(matchId);
+                setFocusedSegmentId(seg.id);
+                setSeekRequest((prev) => ({
+                  time: seg.query_start_sec,
+                  seq: (prev?.seq ?? 0) + 1,
+                }));
+              }}
+            />
+
             <SceneTimeline
               video={video}
               scenes={scenes}
@@ -424,9 +453,18 @@ export function ResultsView() {
               onClearSceneFilter={() => setSelectedSceneId(null)}
             />
 
+            <ReportExportPanel
+              queryVideo={video}
+              activeJob={extractJobQuery.data ?? discoveredExtractJob ?? null}
+              onJobStarted={(jobId) => setTrackedExtractJobId(jobId)}
+              onCancelJob={(jobId) => cancelMutation.mutate(jobId)}
+            />
+
             <TemporalMatchesPanel
               queryVideo={video}
               activeJob={extractJobQuery.data ?? discoveredExtractJob ?? null}
+              focusedMatchId={focusedMatchId}
+              focusedSegmentId={focusedSegmentId}
               onJobStarted={(jobId) => setTrackedExtractJobId(jobId)}
               onCancelJob={(jobId) => cancelMutation.mutate(jobId)}
               onSeekToTime={(seconds) =>
@@ -747,6 +785,19 @@ export function ResultsView() {
                       />
                     ) : (
                       <span className="text-[var(--text-muted)]">None recorded</span>
+                    )}
+                  </dd>
+                </div>
+                <div className="flex items-center justify-between gap-2 py-2.5">
+                  <dt className="text-[var(--text-secondary)]">Latest report</dt>
+                  <dd className="text-right">
+                    {video.latest_report_risk ? (
+                      <StatusDot
+                        tone={riskBadgeMeta(video.latest_report_risk).tone}
+                        label={riskBadgeMeta(video.latest_report_risk).label}
+                      />
+                    ) : (
+                      <span className="text-[var(--text-muted)]">Not generated</span>
                     )}
                   </dd>
                 </div>

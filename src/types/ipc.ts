@@ -99,6 +99,8 @@ export const VideoRecordSchema = z.object({
   audio_fingerprint_count: z.number().int().default(0),
   audio_algorithm: z.string().nullable().optional(),
   matched_segment_count: z.number().int().default(0),
+  report_count: z.number().int().default(0),
+  latest_report_risk: z.enum(["LOW", "MEDIUM", "HIGH", "REVIEW_REQUIRED"]).nullable().optional(),
   collections: z.array(CollectionRefSchema).default([]),
 });
 export type VideoRecord = z.infer<typeof VideoRecordSchema>;
@@ -299,6 +301,7 @@ export const StorageSummarySchema = z.object({
   previews_bytes: z.number().int(),
   embeddings_bytes: z.number().int().default(0),
   indexes_bytes: z.number().int().default(0),
+  reports_bytes: z.number().int().default(0),
   models_bytes: z.number().int().default(0),
   temp_bytes: z.number().int(),
   total_bytes: z.number().int(),
@@ -307,6 +310,7 @@ export const StorageSummarySchema = z.object({
   preview_proxy_count: z.number().int(),
   embedding_count: z.number().int().default(0),
   indexed_vector_count: z.number().int().default(0),
+  report_count: z.number().int().default(0),
   temp_entry_count: z.number().int(),
 });
 export type StorageSummary = z.infer<typeof StorageSummarySchema>;
@@ -720,6 +724,46 @@ export const ClearMatchesDataSchema = z.object({
   deleted_match_count: z.number().int().default(0),
 });
 export type ClearMatchesData = z.infer<typeof ClearMatchesDataSchema>;
+
+export const ReportRecordSchema = z.object({
+  id: z.string(),
+  scan_job_id: z.string(),
+  video_id: z.string(),
+  video_name: z.string().nullable().optional(),
+  overall_risk: RiskCategorySchema,
+  scan_scope: z.string(),
+  references_searched_count: z.number().int().default(0),
+  audio_checked: z.boolean().default(false),
+  licensing_verified: z.boolean().default(false),
+  summary_markdown: z.string(),
+  limitations: z.array(z.string()).default([]),
+  has_pdf: z.boolean().default(false),
+  pdf_relative_path: z.string().nullable().optional(),
+  pdf_size_bytes: z.number().int().default(0),
+  matched_reference_count: z.number().int().default(0),
+  matched_segment_count: z.number().int().default(0),
+  created_at: z.string(),
+});
+export type ReportRecord = z.infer<typeof ReportRecordSchema>;
+
+export const ReportListSchema = z.object({
+  items: z.array(ReportRecordSchema).default([]),
+  total: z.number().int().default(0),
+});
+export type ReportList = z.infer<typeof ReportListSchema>;
+
+export const DeleteReportResultSchema = z.object({
+  deleted_report_id: z.string(),
+  pdf_deleted: z.boolean().default(false),
+});
+export type DeleteReportResult = z.infer<typeof DeleteReportResultSchema>;
+
+export const ExportReportResultSchema = z.object({
+  exported_path: z.string(),
+  format: z.enum(["pdf", "markdown"]),
+  size_bytes: z.number().int().default(0),
+});
+export type ExportReportResult = z.infer<typeof ExportReportResultSchema>;
 
 export function envelopeSchema<T extends z.ZodTypeAny>(dataSchema: T) {
   return z.object({

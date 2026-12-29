@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowRight,
   Check,
@@ -8,10 +8,12 @@ import {
   Copy,
   Film,
   FolderOpen,
+  Layers,
   Loader2,
   StopCircle,
   X,
 } from "lucide-react";
+import { formatJobStatusLabel } from "@/components/layout/JobStatusBadge";
 import { EXTRACTION_MODE_OPTIONS } from "@/components/media/FrameFilmstrip";
 import { ErrorBanner } from "@/components/ui/ErrorBanner";
 import { StatusDot } from "@/components/ui/badge";
@@ -50,6 +52,7 @@ const PROFILE_OPTIONS = [
 export function ScannerView() {
   const queryClient = useQueryClient();
   const selectVideo = useAppStore((s) => s.selectVideo);
+  const selectJob = useAppStore((s) => s.selectJob);
   const consumeDroppedPaths = useAppStore((s) => s.consumeDroppedPaths);
   const desktopRuntime = getBridge().isDesktopRuntime();
 
@@ -57,6 +60,9 @@ export function ScannerView() {
   const [profile, setProfile] = useState<ProcessingProfile>("balanced");
   const [extractionMode, setExtractionMode] = useState<ExtractionMode>("scene");
   const [autoExtractFrames, setAutoExtractFrames] = useState(true);
+  const [fullBatchInvestigation, setFullBatchInvestigation] = useState(false);
+  const [batchCollectionScope, setBatchCollectionScope] = useState("all");
+  const [batchJob, setBatchJob] = useState<JobRecord | null>(null);
   const [queuedPaths, setQueuedPaths] = useState<string[]>([]);
   const [manualPath, setManualPath] = useState("");
   const [displayName, setDisplayName] = useState("");
@@ -110,6 +116,44 @@ export function ScannerView() {
       unlisten?.();
     };
   }, [addPaths]);
+
+  const collectionsQuery = useQuery({
+    queryKey: ["collections"],
+    queryFn: () => getBridge().listCollections(),
+    retry: false,
+  });
+
+  // Poll active backend batch_analyze job if started from Scanner
+  const batchActive = Boolean(batchJob && !TERMINAL_STATES.has(batchJob.status));
+  useEffect(() => {
+    if (!batchActive || !batchJob) return;
+    let cancelled = false;
+    const pollBatch = async () => {
+      try {
+        const latest = await getBridge().getJob(batchJob.id);
+        if (cancelled) return;
+        setBatchJob(latest);
+        if (TERMINAL_STATES.has(latest.status)) {
+          void queryClient.invalidateQueries({ queryKey: ["videos"] });
+          void queryClient.invalidateQueries({ queryKey: ["video-matches"] });
+          void queryClient.invalidateQueries({ queryKey: ["video-reports"] });
+          void queryClient.invalidateQueries({ queryKey: ["reports"] });
+          void queryClient.invalidateQueries({ queryKey: ["jobs"] });
+          void queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] });
+          void queryClient.invalidateQueries({ queryKey: ["storage-summary"] });
+        }
+      } catch {
+        // Retry on next interval
+      }
+    };
+    const timer = window.setInterval(() => {
+      void pollBatch();
+    }, 1000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [batchActive, batchJob, queryClient]);
 
   // Poll any active background frame-extraction jobs started from this Scanner session
   const hasActiveExtractions = results.some(
@@ -253,6 +297,9 @@ export function ScannerView() {
     setResults(initial);
 
     const updated = [...initial];
+    const runFullBatch = role === "query" && fullBatchInvestigation;
+    const importedIdsForBatch: string[] = [];
+
     for (let i = 0; i < pathsToRun.length; i += 1) {
       const currentPath = pathsToRun[i];
       updated[i] = { ...updated[i], status: "running" };
@@ -269,7 +316,9 @@ export function ScannerView() {
         });
 
         let extractionJob: JobRecord | null = null;
-        if (autoExtractFrames) {
+        if (runFullBatch) {
+          importedIdsForBatch.push(res.video.id);
+        } else if (autoExtractFrames) {
           try {
             extractionJob = await getBridge().extractVideoFrames({
               video_id: res.video.id,
@@ -291,6 +340,23 @@ export function ScannerView() {
         }
       }
       setResults([...updated]);
+    }
+
+    if (runFullBatch && importedIdsForBatch.length > 0) {
+      try {
+        const started = await getBridge().startBatchScan({
+          video_ids: importedIdsForBatch,
+          extraction_mode: extractionMode,
+          profile,
+          collection_id: batchCollectionScope === "all" ? undefined : batchCollectionScope,
+          include_audio: true,
+          generate_report: true,
+          include_pdf: true,
+        });
+        setBatchJob(started);
+      } catch (err) {
+        setRunError(err instanceof IpcClientError ? err.message : String(err));
+      }
     }
 
     setIsProcessing(false);
@@ -559,6 +625,52 @@ export function ScannerView() {
               />
             </div>
 
+            {role === "query" ? (
+              <div className="space-y-3 border-b border-[var(--border-subtle)] pb-3">
+                <div className="flex items-center justify-between gap-4">
+                  <div>
+                    <div className="text-xs font-medium text-[var(--text-primary)]">
+                      Full investigation batch scan (Match + PDF Report)
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                      Runs scenes, visual embeddings, audio analysis, temporal matching, and PDF
+                      report generation sequentially for every queued video.
+                    </div>
+                  </div>
+                  <Switch
+                    checked={fullBatchInvestigation}
+                    onCheckedChange={setFullBatchInvestigation}
+                    aria-label="Full investigation batch scan"
+                  />
+                </div>
+
+                {fullBatchInvestigation ? (
+                  <div className="max-w-xs">
+                    <label
+                      id="scanner-batch-col-label"
+                      htmlFor="scanner-batch-col"
+                      className="mb-1.5 block text-xs font-medium text-[var(--text-secondary)]"
+                    >
+                      Reference Collection Scope
+                    </label>
+                    <SelectField
+                      id="scanner-batch-col"
+                      ariaLabelledBy="scanner-batch-col-label"
+                      value={batchCollectionScope}
+                      onValueChange={setBatchCollectionScope}
+                      options={[
+                        { value: "all", label: "All Local References" },
+                        ...(collectionsQuery.data?.items ?? []).map((c) => ({
+                          value: c.id,
+                          label: c.name,
+                        })),
+                      ]}
+                    />
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+
             <div>
               <label
                 htmlFor="scanner-display-name"
@@ -615,6 +727,56 @@ export function ScannerView() {
 
       {/* Batch Status & Latest Result Summary */}
       <div aria-live="polite" className="space-y-4">
+        {batchJob ? (
+          <section className="space-y-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2">
+                {batchActive ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--text-secondary)]" aria-hidden="true" />
+                ) : (
+                  <Layers className="h-3.5 w-3.5 text-[var(--text-secondary)]" aria-hidden="true" />
+                )}
+                <span className="font-semibold text-[var(--text-primary)]">
+                  Full Investigation Batch Scan — {formatJobStatusLabel(batchJob.status)}
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="font-mono-data text-[var(--text-secondary)]">
+                  {Math.round(batchJob.progress_percent)}%
+                </span>
+                {batchActive ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    className="h-6 px-2 text-xs"
+                    onClick={() => void handleCancelExtraction(batchJob.id)}
+                  >
+                    <StopCircle className="h-3.5 w-3.5" aria-hidden="true" />
+                    Cancel
+                  </Button>
+                ) : null}
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="secondary"
+                  className="h-6 px-2.5 text-xs"
+                  onClick={() => selectJob(batchJob.id, true)}
+                >
+                  View in History
+                  <ArrowRight className="h-3 w-3" aria-hidden="true" />
+                </Button>
+              </div>
+            </div>
+            {batchJob.current_step_message ? (
+              <p className="text-xs text-[var(--text-secondary)]">
+                {batchJob.current_step_message}
+              </p>
+            ) : null}
+            <ProgressBar value={batchJob.progress_percent} />
+          </section>
+        ) : null}
+
         {results.length > 1 ? (
           <section className="overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
             <div className="border-b border-[var(--border-subtle)] px-4 py-2.5 text-xs font-medium text-[var(--text-secondary)]">

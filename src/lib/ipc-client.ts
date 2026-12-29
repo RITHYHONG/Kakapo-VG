@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { z } from "zod";
 import {
   AudioAssetListSchema,
@@ -15,7 +15,9 @@ import {
   CollectionSummarySchema,
   DashboardStatsSchema,
   DeleteAudioAssetSchema,
+  DeleteReportResultSchema,
   DiagnosticsSchema,
+  ExportReportResultSchema,
   ExtractedFrameListSchema,
   IndexBackupSchema,
   IndexStatusSchema,
@@ -27,6 +29,9 @@ import {
   ModelDeleteResultSchema,
   ModelListSchema,
   ModelVersionSchema,
+  PersistedMatchSchema,
+  ReportListSchema,
+  ReportRecordSchema,
   RetryJobResultSchema,
   SceneListSchema,
   SettingsDataSchema,
@@ -51,7 +56,9 @@ import {
   type CollectionSummary,
   type DashboardStats,
   type DeleteAudioAssetResult,
+  type DeleteReportResult,
   type DiagnosticsData,
+  type ExportReportResult,
   type ExtractedFrameList,
   type ExtractionMode,
   type IndexBackupResult,
@@ -64,8 +71,12 @@ import {
   type ModelDeleteResult,
   type ModelList,
   type ModelVersion,
+  type PersistedMatch,
   type ProcessingProfile,
+  type ReportList,
+  type ReportRecord,
   type RetryJobResult,
+  type RiskCategory,
   type SceneDetectorType,
   type SceneList,
   type SceneSensitivity,
@@ -194,6 +205,34 @@ export interface MatchSegmentsInput {
   max_references?: number;
 }
 
+export interface GenerateReportInput {
+  video_id: string;
+  include_pdf?: boolean;
+  licensing_verified?: boolean;
+  licensing_note?: string;
+  collection_id?: string;
+  profile?: ProcessingProfile;
+}
+
+export interface ExportReportInput {
+  report_id: string;
+  format: "pdf" | "markdown";
+  destination_path: string;
+}
+
+export interface BatchScanInput {
+  video_ids: string[];
+  extraction_mode?: ExtractionMode;
+  profile?: ProcessingProfile;
+  collection_id?: string;
+  enable_mirror?: boolean;
+  enable_crop?: boolean;
+  enable_border_trim?: boolean;
+  include_audio?: boolean;
+  generate_report?: boolean;
+  include_pdf?: boolean;
+}
+
 export interface FileDropHandlers {
   onHoverChange?: (active: boolean) => void;
   onDropPaths: (paths: string[]) => void;
@@ -204,6 +243,7 @@ export interface KakapoVgBridge {
   pickVideoFiles(): Promise<string[]>;
   pickAudioFiles(): Promise<string[]>;
   pickModelFile(): Promise<string | null>;
+  pickSaveReportPath(defaultFilename: string, format: "pdf" | "markdown"): Promise<string | null>;
   subscribeFileDrop(handlers: FileDropHandlers): Promise<() => void>;
   getSidecarStatus(): Promise<SidecarStatus>;
   restartSidecar(): Promise<SidecarStatus>;
@@ -280,6 +320,13 @@ export interface KakapoVgBridge {
   startSegmentMatching(input: MatchSegmentsInput): Promise<JobRecord>;
   listVideoMatches(videoId: string): Promise<VideoMatchesData>;
   clearVideoMatches(videoId: string): Promise<ClearMatchesData>;
+  updateMatchReviewNotes(matchId: string, reviewNotes: string | null): Promise<PersistedMatch>;
+  generateVideoReport(input: GenerateReportInput): Promise<JobRecord>;
+  listReports(params?: { video_id?: string; risk?: RiskCategory }): Promise<ReportList>;
+  getReport(reportId: string): Promise<ReportRecord>;
+  deleteReport(reportId: string): Promise<DeleteReportResult>;
+  exportReportFile(input: ExportReportInput): Promise<ExportReportResult>;
+  startBatchScan(input: BatchScanInput): Promise<JobRecord>;
 }
 
 function hasTauriRuntime(): boolean {
@@ -391,6 +438,24 @@ const defaultTauriBridge: KakapoVgBridge = {
     });
     if (!selected) return null;
     return Array.isArray(selected) ? (selected[0] ?? null) : selected;
+  },
+
+  async pickSaveReportPath(
+    defaultFilename: string,
+    format: "pdf" | "markdown",
+  ): Promise<string | null> {
+    if (!hasTauriRuntime()) return null;
+    const selected = await saveDialog({
+      title: format === "pdf" ? "Export PDF Investigation Report" : "Export Markdown Report",
+      defaultPath: defaultFilename,
+      filters: [
+        {
+          name: format === "pdf" ? "PDF Document" : "Markdown Document",
+          extensions: [format === "pdf" ? "pdf" : "md"],
+        },
+      ],
+    });
+    return selected ?? null;
   },
 
   async subscribeFileDrop(handlers: FileDropHandlers): Promise<() => void> {
@@ -563,6 +628,37 @@ const defaultTauriBridge: KakapoVgBridge = {
     invokeEnvelope("list_video_matches", VideoMatchesDataSchema, { videoId }),
   clearVideoMatches: (videoId) =>
     invokeEnvelope("clear_video_matches", ClearMatchesDataSchema, { videoId }),
+  updateMatchReviewNotes: (matchId, reviewNotes) =>
+    invokeEnvelope("update_match_review_notes", PersistedMatchSchema, {
+      args: { match_id: matchId, review_notes: reviewNotes },
+    }),
+  generateVideoReport: (input) =>
+    invokeEnvelope("generate_video_report", JobRecordSchema, { args: input }),
+  listReports: (params) =>
+    invokeEnvelope("list_reports", ReportListSchema, {
+      videoId: params?.video_id ?? null,
+      risk: params?.risk ?? null,
+    }),
+  getReport: (reportId) => invokeEnvelope("get_report", ReportRecordSchema, { reportId }),
+  deleteReport: (reportId) =>
+    invokeEnvelope("delete_report", DeleteReportResultSchema, { reportId }),
+  async exportReportFile(input: ExportReportInput): Promise<ExportReportResult> {
+    if (!hasTauriRuntime()) {
+      throw new IpcClientError(
+        "DESKTOP_HOST_REQUIRED",
+        "Report export requires the Kakapo VG desktop application.",
+        false,
+      );
+    }
+    try {
+      const raw = await invoke<unknown>("export_report_file", { args: input });
+      return ExportReportResultSchema.parse(raw);
+    } catch (err) {
+      throw normalizeError(err);
+    }
+  },
+  startBatchScan: (input) =>
+    invokeEnvelope("start_batch_scan", JobRecordSchema, { args: input }),
 };
 
 let activeBridge: KakapoVgBridge = defaultTauriBridge;

@@ -16,7 +16,7 @@ QUEUED
                                 └─▶ ANALYZING_AUDIO         [M6 — Active]
                                       └─▶ SEARCHING_REFERENCES    [M5/M7 — Active]
                                             └─▶ MATCHING_SEGMENTS       [M7 — Active]
-                                                  └─▶ GENERATING_REPORT       [M8]
+                                                  └─▶ GENERATING_REPORT       [M8 — Active]
                                                         └─▶ COMPLETED
 Any active state ──▶ CANCELLED (cooperative user cancel)
 Any active state ──▶ FAILED    (persisted error_code, error_message, recoverable flag)
@@ -85,14 +85,14 @@ Single matching frames are **never** sufficient to classify reused footage (`eng
 - **Iterative RANSAC + Monotonic DP Alignment:** Evaluates constant-offset (`1.0×` prior) and pairwise-slope (`0.65×–1.55×`) diagonal hypotheses, extracts optimal strictly monotonic chains via dynamic programming with gap splitting, enforces `>= 2` supporting keyframes per visual segment, refits least-squares speed factor and alignment residual, and emits separated `transformation_indicators` (`exact_file`, `exact_frame`, `mirrored`, `cropped`, `border_trimmed`, `resized`, `color_modified`, `speed_change`).
 - **Multimodal Fusion & Persistence:** Runs as a cancellable background `Match Segments` job (`QUEUED → INITIALIZING → SEARCHING_REFERENCES → MATCHING_SEGMENTS → COMPLETED`), fuses overlapping visual temporal segments with M6 aligned audio segments into `visual`, `audio`, or `multimodal` `match_segments`, attaches per-signal `match_evidence` rows (`exact_file`, `exact_frame`, `perceptual_frame`, `ai_visual`, `temporal_sequence`, `audio_fingerprint`) with linked frame IDs and algorithm versions, and commits atomically into SQLite (`matches`, `match_segments`, `match_evidence`).
 
-### Stage 7 — Explainable Risk & Evidence Aggregation (M8)
-Separate detection signals cleanly — never output an arbitrary ungrounded percentage:
-- **LOW:** No statistically significant temporal visual or audio matches found across the searched local references.
-- **MEDIUM:** Moderate visual similarity or short/ambiguous segments detected; requires manual review.
-- **HIGH:** Strong evidence across sustained temporal visual alignment, exact duplication, and/or high-confidence audio fingerprint match.
-- **REVIEW_REQUIRED:** Conflicting signals, partial/corrupted media, degraded transforms, or insufficient reference coverage.
-
-Every report explicitly lists: searched reference count, online discovery status (`local_only` vs. `local_and_online`), audio check status, licensing verification status (default `false`), algorithm/model versions, and formal limitations.
+### Stage 7 — Explainable Risk, Batch Orchestration & Offline PDF/Markdown Reporting (M8 — Active)
+Separate detection signals cleanly (`engine/kakapo_vg_engine/reporting/risk.py`, `markdown_report.py`, `pdf_exporter.py`) — never output an arbitrary ungrounded percentage:
+- **HIGH:** Exact binary file match (`exact_file`), OR any `multimodal` segment (independent visual + audio convergence), OR sustained strong visual alignment (`>= 4.0s`, `>= 3` supporting frames, `>= 85%` confidence), OR sustained strong audio alignment (`>= 4.0s`, `>= 88%` bit similarity).
+- **MEDIUM:** Moderate visual/audio overlap (`>= 72%` confidence or `>= 2.0s` duration below `HIGH` thresholds); manual side-by-side review recommended.
+- **REVIEW_REQUIRED:** Short/lower-confidence ambiguous segments, OR **zero** local references searched (`references_searched == 0`), OR incomplete media analysis (neither keyframes nor audio fingerprints present) — preventing false `LOW` reassurance.
+- **LOW:** At least `1` local reference searched, analysis inputs present, and zero significant temporal visual or audio matches detected.
+- **Offline Export & Review Provenance:** Persists structured Markdown in `reports.summary_markdown`, renders deterministic pure-Python **ReportLab** PDFs (`artifacts/reports/{report_id}/report.pdf`) with XML-escaped text and bounded side-by-side matched keyframe JPEG previews (up to 6 top pairs), incorporates saved `matches.review_notes` and self-reported `licensing_verified` attestation (default `false`), and exports safely via Rust's validated atomic Save-As command (`export_report_file`).
+- **Sequential Batch Pipeline (`POST /v1/scans/batch`):** Runs `batch_analyze` strictly one video at a time (8 GB RAM safe) through scenes/frames → perceptual hashes & optional ONNX embeddings → audio fingerprinting → temporal multimodal matching → report & PDF generation with per-video error isolation, cooperative cancellation, and retry.
 
 ---
 

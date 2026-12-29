@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -27,9 +28,11 @@ from kakapo_vg_engine.contracts.schemas import (
     ExtractionMode,
     JobStatus,
     ProcessingProfile,
+    ReportRecordDTO,
     SceneDetectorType,
     SceneSensitivity,
     VideoRole,
+    utc_now_iso,
 )
 from kakapo_vg_engine.db import repository
 from kakapo_vg_engine.db.models import FrameEmbedding, ScanJob, Video
@@ -47,6 +50,11 @@ from kakapo_vg_engine.media.hashing import OperationCancelledError
 from kakapo_vg_engine.media.scene_detect import (
     detect_video_scenes,
     plan_scene_keyframe_timestamps,
+)
+from kakapo_vg_engine.reporting import (
+    assess_video_risk,
+    export_investigation_pdf,
+    render_investigation_markdown,
 )
 from kakapo_vg_engine.security.paths import (
     PathSecurityError,
@@ -152,6 +160,18 @@ class BackgroundJobWorker:
             if self._closed:
                 return
             self._executor.submit(self._run_match_video_segments_job, job_id)
+
+    def enqueue_generate_report(self, job_id: str) -> None:
+        with self._shutdown_lock:
+            if self._closed:
+                return
+            self._executor.submit(self._run_generate_report_job, job_id)
+
+    def enqueue_batch_scan(self, job_id: str) -> None:
+        with self._shutdown_lock:
+            if self._closed:
+                return
+            self._executor.submit(self._run_batch_scan_job, job_id)
 
     def shutdown(self, *, wait: bool = True) -> None:
         with self._shutdown_lock:
@@ -2163,6 +2183,596 @@ class BackgroundJobWorker:
                     job_id,
                     code="SEGMENT_MATCHING_ERROR",
                     message="Unexpected error while aligning temporal video/audio segments.",
+                    recoverable=True,
+                )
+        finally:
+            self._job_manager.unregister_active_job(job_id)
+
+    def _generate_report_for_video(
+        self,
+        session: Session,
+        *,
+        scan_job_id: str,
+        video_id: str,
+        include_pdf: bool,
+        licensing_verified: bool,
+        licensing_note: str | None,
+        collection_id: str | None,
+        references_searched_video: int | None = None,
+        references_searched_audio: int | None = None,
+        collection_name: str | None = None,
+    ) -> ReportRecordDTO:
+        video_dto = repository.get_video(session, video_id)
+        if video_dto is None:
+            raise KeyError("VIDEO_NOT_FOUND")
+
+        matches_data = repository.list_video_matches(session, video_id)
+        if references_searched_video is None or references_searched_audio is None:
+            ref_v, ref_a, resolved_col = repository.count_scoped_references(
+                session, exclude_video_id=video_id, collection_id=collection_id
+            )
+            references_searched_video = ref_v
+            references_searched_audio = ref_a
+            collection_name = collection_name or resolved_col
+
+        audio_checked = bool(video_dto.audio_fingerprint_count > 0)
+        assessment = assess_video_risk(
+            video=video_dto,
+            matches=matches_data.matches,
+            references_searched_video=references_searched_video,
+            references_searched_audio=references_searched_audio,
+            collection_name=collection_name,
+            audio_checked=audio_checked,
+            licensing_verified=licensing_verified,
+            licensing_note=licensing_note,
+            scan_scope="local_only",
+        )
+
+        report_id = str(uuid.uuid4())
+        created_at = utc_now_iso()
+        markdown_text = render_investigation_markdown(
+            report_id=report_id,
+            created_at=created_at,
+            video=video_dto,
+            assessment=assessment,
+            matches=matches_data.matches,
+        )
+
+        pdf_rel_path: str | None = None
+        if include_pdf:
+            frame_ids: set[str] = set()
+            for match in matches_data.matches:
+                for seg in match.segments:
+                    for ev in seg.evidence:
+                        if ev.query_frame_id:
+                            frame_ids.add(ev.query_frame_id)
+                        if ev.reference_frame_id:
+                            frame_ids.add(ev.reference_frame_id)
+            rel_map = repository.get_frame_relative_paths(session, frame_ids)
+            pdf_info = export_investigation_pdf(
+                report_id=report_id,
+                created_at=created_at,
+                artifacts_dir=self._config.artifacts_dir,
+                video=video_dto,
+                assessment=assessment,
+                matches=matches_data.matches,
+                frame_rel_paths=rel_map,
+            )
+            pdf_rel_path = pdf_info.relative_path
+
+        return repository.create_report(
+            session,
+            report_id=report_id,
+            scan_job_id=scan_job_id,
+            video_id=video_id,
+            overall_risk=assessment.overall_risk,
+            scan_scope=assessment.scan_scope,
+            references_searched_count=assessment.references_searched_count,
+            audio_checked=assessment.audio_checked,
+            licensing_verified=assessment.licensing_verified,
+            summary_markdown=markdown_text,
+            limitations=assessment.limitations,
+            pdf_relative_path=pdf_rel_path,
+            created_at=created_at,
+            artifacts_dir_path=self._config.artifacts_dir,
+        )
+
+    def _run_generate_report_job(self, job_id: str) -> None:
+        cancel_flag = self._job_manager.register_active_job(job_id)
+        try:
+            with self._session_factory() as session:
+                job = session.get(ScanJob, job_id)
+                if job is None or JobStatus(job.status) in TERMINAL_JOB_STATUSES:
+                    return
+                cfg: dict[str, Any] = json.loads(job.config_json or "{}")
+                video_id = str(cfg.get("video_id") or job.video_id or "")
+                include_pdf = bool(cfg.get("include_pdf", True))
+                licensing_verified = bool(cfg.get("licensing_verified", False))
+                raw_lic_note = cfg.get("licensing_note")
+                licensing_note = str(raw_lic_note) if raw_lic_note is not None else None
+                raw_col = cfg.get("collection_id")
+                collection_id = str(raw_col) if raw_col else None
+
+                self._job_manager.transition(
+                    session,
+                    job_id,
+                    JobStatus.INITIALIZING,
+                    message="Preparing local investigation report assembly.",
+                    progress_percent=10.0,
+                )
+
+            if cancel_flag.is_set():
+                raise OperationCancelledError("Report generation cancelled by user.")
+
+            with self._session_factory() as session:
+                self._job_manager.transition(
+                    session,
+                    job_id,
+                    JobStatus.GENERATING_REPORT,
+                    message=(
+                        "Classifying risk evidence and rendering PDF + Markdown report…"
+                        if include_pdf
+                        else "Classifying risk evidence and rendering Markdown report…"
+                    ),
+                    progress_percent=45.0,
+                )
+                report_dto = self._generate_report_for_video(
+                    session,
+                    scan_job_id=job_id,
+                    video_id=video_id,
+                    include_pdf=include_pdf,
+                    licensing_verified=licensing_verified,
+                    licensing_note=licensing_note,
+                    collection_id=collection_id,
+                )
+                if cancel_flag.is_set():
+                    raise OperationCancelledError("Report generation cancelled by user.")
+
+                self._job_manager.transition(
+                    session,
+                    job_id,
+                    JobStatus.COMPLETED,
+                    message=(
+                        f"Generated investigation report ({report_dto.overall_risk.value}"
+                        + (", PDF ready)." if report_dto.has_pdf else ").")
+                    ),
+                    progress_percent=100.0,
+                    video_id=video_id,
+                    details={
+                        "report_id": report_dto.id,
+                        "overall_risk": report_dto.overall_risk.value,
+                        "has_pdf": report_dto.has_pdf,
+                        "references_searched_count": report_dto.references_searched_count,
+                    },
+                )
+        except OperationCancelledError as exc:
+            with self._session_factory() as session:
+                self._job_manager.cancel_job(session, job_id, reason=str(exc))
+        except KeyError as exc:
+            code = str(exc.args[0]) if exc.args else "NOT_FOUND"
+            with self._session_factory() as session:
+                self._fail_if_active(
+                    session,
+                    job_id,
+                    code=code,
+                    message="Requested video or collection no longer exists.",
+                    recoverable=False,
+                )
+        except PathSecurityError as exc:
+            with self._session_factory() as session:
+                self._fail_if_active(
+                    session, job_id, code=exc.code, message=exc.message, recoverable=False
+                )
+        except Exception:  # noqa: BLE001
+            with self._session_factory() as session:
+                self._fail_if_active(
+                    session,
+                    job_id,
+                    code="REPORT_GENERATION_ERROR",
+                    message="Unexpected error while generating local investigation report.",
+                    recoverable=True,
+                )
+        finally:
+            self._job_manager.unregister_active_job(job_id)
+
+    def _run_batch_scan_job(self, job_id: str) -> None:
+        cancel_flag = self._job_manager.register_active_job(job_id)
+        try:
+            with self._session_factory() as session:
+                job = session.get(ScanJob, job_id)
+                if job is None or JobStatus(job.status) in TERMINAL_JOB_STATUSES:
+                    return
+                cfg: dict[str, Any] = json.loads(job.config_json or "{}")
+                profile = ProcessingProfile(job.profile)
+                video_ids: list[str] = [str(v) for v in cfg.get("video_ids", []) if str(v).strip()]
+                extraction_mode = ExtractionMode(
+                    str(cfg.get("extraction_mode", ExtractionMode.SCENE.value))
+                )
+                raw_col = cfg.get("collection_id")
+                collection_id = str(raw_col) if raw_col else None
+                enable_mirror = cfg.get("enable_mirror")
+                enable_crop = cfg.get("enable_crop")
+                enable_border_trim = cfg.get("enable_border_trim")
+                include_audio = bool(cfg.get("include_audio", True))
+                generate_report = bool(cfg.get("generate_report", True))
+                include_pdf = bool(cfg.get("include_pdf", True))
+
+                if not video_ids:
+                    self._fail_if_active(
+                        session,
+                        job_id,
+                        code="EMPTY_BATCH",
+                        message="Batch scan requires at least one imported video.",
+                        recoverable=False,
+                    )
+                    return
+
+                self._job_manager.transition(
+                    session,
+                    job_id,
+                    JobStatus.INITIALIZING,
+                    message=(
+                        f"Starting sequential local batch investigation ({len(video_ids)} videos)."
+                    ),
+                    progress_percent=2.0,
+                    details={"total_videos": len(video_ids)},
+                )
+
+            (
+                max_threads,
+                auto_clean,
+                default_interval,
+                default_detector,
+                default_sensitivity,
+                default_min_scene,
+                hardware_accel,
+            ) = self._load_runtime_settings()
+
+            total_vids = len(video_ids)
+            batch_items: list[dict[str, Any]] = []
+            completed_count = 0
+            failed_count = 0
+
+            for idx_v, vid_id in enumerate(video_ids):
+                if cancel_flag.is_set():
+                    raise OperationCancelledError("Batch scan cancelled by user.")
+
+                base_pct = (idx_v / float(total_vids)) * 96.0
+                span_pct = 96.0 / float(total_vids)
+                clip_temp_dir: Path | None = None
+                clip_label = vid_id
+
+                try:
+                    with self._session_factory() as session:
+                        video_dto = repository.get_video(session, vid_id)
+                        if video_dto is None:
+                            raise MediaProcessingError(
+                                "VIDEO_NOT_FOUND",
+                                "Video record no longer exists.",
+                                retryable=False,
+                            )
+                        clip_label = video_dto.display_name
+                        canonical_source = validate_import_video_path(video_dto.source_path)
+                        duration_sec = (
+                            video_dto.metadata.duration_seconds
+                            if video_dto.metadata is not None
+                            else None
+                        )
+                        has_audio = bool(
+                            video_dto.metadata is not None and video_dto.metadata.has_audio
+                        )
+                        existing_frames = video_dto.extracted_frame_count
+                        existing_audio_fps = video_dto.audio_fingerprint_count
+
+                        if idx_v > 0:
+                            cur_job = session.get(ScanJob, job_id)
+                            if cur_job and JobStatus(cur_job.status) != JobStatus.INITIALIZING:
+                                self._job_manager.transition(
+                                    session,
+                                    job_id,
+                                    JobStatus.INITIALIZING,
+                                    message=(
+                                        f"[{idx_v + 1}/{total_vids}] Preparing {clip_label}…"
+                                    ),
+                                    progress_percent=round(base_pct + 1.0, 1),
+                                )
+
+                    clip_temp_dir = create_safe_job_temp_dir(
+                        self._config.temp_dir, f"{job_id}_{idx_v}"
+                    )
+
+                    # Stage A: Scenes & keyframes when not yet extracted
+                    if existing_frames == 0:
+                        if extraction_mode == ExtractionMode.SCENE:
+                            with self._session_factory() as session:
+                                self._job_manager.transition(
+                                    session,
+                                    job_id,
+                                    JobStatus.DETECTING_SCENES,
+                                    message=(
+                                        f"[{idx_v + 1}/{total_vids}] Detecting scenes for "
+                                        f"{clip_label}…"
+                                    ),
+                                    progress_percent=round(base_pct + span_pct * 0.12, 1),
+                                )
+                            scene_res = detect_video_scenes(
+                                source_path=canonical_source,
+                                detector=default_detector,
+                                sensitivity=default_sensitivity,
+                                min_scene_len_seconds=default_min_scene,
+                                profile=profile,
+                                duration_seconds=duration_sec,
+                                cancel_check=cancel_flag.is_set,
+                            )
+                            with self._session_factory() as session:
+                                persisted_scenes = repository.replace_scenes(
+                                    session, video_id=vid_id, scenes=scene_res.scenes
+                                )
+                                scene_tuples = [
+                                    (s.id, s.scene_index, s.start_time_sec, s.end_time_sec)
+                                    for s in persisted_scenes
+                                ]
+                                planned = plan_scene_keyframe_timestamps(
+                                    persisted_scenes=scene_tuples,
+                                    profile=profile,
+                                    duration_seconds=duration_sec or scene_res.duration_seconds,
+                                )
+                                self._job_manager.transition(
+                                    session,
+                                    job_id,
+                                    JobStatus.EXTRACTING_FRAMES,
+                                    message=(
+                                        f"[{idx_v + 1}/{total_vids}] Extracting scene keyframes "
+                                        f"for {clip_label}…"
+                                    ),
+                                    progress_percent=round(base_pct + span_pct * 0.25, 1),
+                                )
+                            frame_res = extract_scene_keyframes(
+                                source_path=canonical_source,
+                                video_id=vid_id,
+                                artifacts_dir=self._config.artifacts_dir,
+                                temp_dir=clip_temp_dir,
+                                planned_frames=[(p.scene_id, p.timestamp_sec) for p in planned],
+                                profile=profile,
+                                ffmpeg_bin=self._config.ffmpeg_bin,
+                                max_cpu_threads=max_threads,
+                                cancel_check=cancel_flag.is_set,
+                            )
+                        else:
+                            with self._session_factory() as session:
+                                self._job_manager.transition(
+                                    session,
+                                    job_id,
+                                    JobStatus.EXTRACTING_FRAMES,
+                                    message=(
+                                        f"[{idx_v + 1}/{total_vids}] Extracting keyframes for "
+                                        f"{clip_label}…"
+                                    ),
+                                    progress_percent=round(base_pct + span_pct * 0.20, 1),
+                                )
+                            frame_res = extract_video_frames(
+                                source_path=canonical_source,
+                                video_id=vid_id,
+                                artifacts_dir=self._config.artifacts_dir,
+                                temp_dir=clip_temp_dir,
+                                extraction_mode=extraction_mode,
+                                profile=profile,
+                                duration_seconds=duration_sec,
+                                interval_seconds=default_interval,
+                                ffmpeg_bin=self._config.ffmpeg_bin,
+                                max_cpu_threads=max_threads,
+                                cancel_check=cancel_flag.is_set,
+                            )
+                        with self._session_factory() as session:
+                            repository.replace_extracted_frames(
+                                session, video_id=vid_id, frames=frame_res.frames
+                            )
+
+                    if cancel_flag.is_set():
+                        raise OperationCancelledError("Batch scan cancelled by user.")
+
+                    # Stage B: Perceptual hashes & optional ONNX embeddings
+                    self._run_visual_analysis_stage(
+                        job_id=job_id,
+                        video_id=vid_id,
+                        profile=profile,
+                        max_threads=max_threads,
+                        hardware_acceleration=hardware_accel,
+                        cancel_flag=cancel_flag,
+                        base_progress=round(base_pct + span_pct * 0.42, 1),
+                        require_model=False,
+                    )
+
+                    if cancel_flag.is_set():
+                        raise OperationCancelledError("Batch scan cancelled by user.")
+
+                    # Stage C: Optional audio fingerprinting (non-fatal for silent videos)
+                    if include_audio and has_audio and existing_audio_fps == 0:
+                        self._run_audio_analysis_stage(
+                            job_id=job_id,
+                            video_id=vid_id,
+                            canonical_source=canonical_source,
+                            job_temp_dir=clip_temp_dir,
+                            duration_sec=duration_sec,
+                            max_threads=max_threads,
+                            cancel_flag=cancel_flag,
+                            base_progress=round(base_pct + span_pct * 0.56, 1),
+                            strict=False,
+                        )
+
+                    if cancel_flag.is_set():
+                        raise OperationCancelledError("Batch scan cancelled by user.")
+
+                    # Stage D: Multimodal temporal segment matching
+                    with self._session_factory() as session:
+                        self._job_manager.transition(
+                            session,
+                            job_id,
+                            JobStatus.SEARCHING_REFERENCES,
+                            message=(
+                                f"[{idx_v + 1}/{total_vids}] Searching local references for "
+                                f"{clip_label}…"
+                            ),
+                            progress_percent=round(base_pct + span_pct * 0.65, 1),
+                        )
+
+                    def _on_clip_matching(
+                        cand_count: int,
+                        _label: str = clip_label,
+                        _idx: int = idx_v,
+                        _base: float = base_pct,
+                        _span: float = span_pct,
+                    ) -> None:
+                        with self._session_factory() as st_session:
+                            self._job_manager.transition(
+                                st_session,
+                                job_id,
+                                JobStatus.MATCHING_SEGMENTS,
+                                message=(
+                                    f"[{_idx + 1}/{total_vids}] Aligning segments for "
+                                    f"{_label} ({cand_count} candidates)…"
+                                ),
+                                progress_percent=round(_base + _span * 0.78, 1),
+                            )
+
+                    with self._session_factory() as session:
+                        match_outcome = run_multimodal_library_matching(
+                            session,
+                            query_video_id=vid_id,
+                            artifacts_dir=self._config.artifacts_dir,
+                            index_manager=self._index_manager,
+                            model_manager=self._model_manager,
+                            embedder=self._embedder,
+                            profile=profile,
+                            hardware_acceleration=hardware_accel,
+                            max_cpu_threads=max_threads,
+                            fpcalc_bin=self._config.fpcalc_bin,
+                            collection_id=collection_id,
+                            enable_mirror=(
+                                bool(enable_mirror) if enable_mirror is not None else None
+                            ),
+                            enable_crop=bool(enable_crop) if enable_crop is not None else None,
+                            enable_border_trim=(
+                                bool(enable_border_trim)
+                                if enable_border_trim is not None
+                                else None
+                            ),
+                            include_audio=include_audio,
+                            cancel_check=cancel_flag.is_set,
+                            on_stage_matching=_on_clip_matching,
+                        )
+                        seg_total = repository.replace_video_matches(
+                            session,
+                            scan_job_id=job_id,
+                            query_video_id=vid_id,
+                            matches=match_outcome.matches,
+                        )
+
+                        report_id: str | None = None
+                        overall_risk: str | None = None
+                        if generate_report:
+                            self._job_manager.transition(
+                                session,
+                                job_id,
+                                JobStatus.GENERATING_REPORT,
+                                message=(
+                                    f"[{idx_v + 1}/{total_vids}] Generating report for "
+                                    f"{clip_label}…"
+                                ),
+                                progress_percent=round(base_pct + span_pct * 0.92, 1),
+                            )
+                            rep = self._generate_report_for_video(
+                                session,
+                                scan_job_id=job_id,
+                                video_id=vid_id,
+                                include_pdf=include_pdf,
+                                licensing_verified=False,
+                                licensing_note=None,
+                                collection_id=collection_id,
+                                references_searched_video=match_outcome.searched_video_references,
+                                references_searched_audio=match_outcome.searched_audio_references,
+                            )
+                            report_id = rep.id
+                            overall_risk = rep.overall_risk.value
+
+                    completed_count += 1
+                    batch_items.append(
+                        {
+                            "video_id": vid_id,
+                            "display_name": clip_label,
+                            "status": "completed",
+                            "report_id": report_id,
+                            "overall_risk": overall_risk,
+                            "matched_segment_count": seg_total,
+                            "error_message": None,
+                        }
+                    )
+
+                except OperationCancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    failed_count += 1
+                    err_text = str(exc) or "Unexpected error analyzing video."
+                    batch_items.append(
+                        {
+                            "video_id": vid_id,
+                            "display_name": clip_label,
+                            "status": "failed",
+                            "report_id": None,
+                            "overall_risk": None,
+                            "matched_segment_count": 0,
+                            "error_message": err_text[:300],
+                        }
+                    )
+                finally:
+                    if clip_temp_dir is not None and auto_clean:
+                        cleanup_temp_dir(clip_temp_dir, self._config.temp_dir)
+
+            with self._session_factory() as session:
+                if completed_count == 0 and failed_count > 0:
+                    self._fail_if_active(
+                        session,
+                        job_id,
+                        code="BATCH_ALL_ITEMS_FAILED",
+                        message=f"All {failed_count} videos in the batch scan failed.",
+                        recoverable=True,
+                        details={
+                            "total_videos": total_vids,
+                            "completed_videos": completed_count,
+                            "failed_videos": failed_count,
+                            "items": batch_items,
+                        },
+                    )
+                else:
+                    msg = (
+                        f"Batch scan finished: {completed_count}/{total_vids} "
+                        f"{'video' if total_vids == 1 else 'videos'} completed"
+                        + (f" ({failed_count} failed)." if failed_count > 0 else ".")
+                    )
+                    self._job_manager.transition(
+                        session,
+                        job_id,
+                        JobStatus.COMPLETED,
+                        message=msg,
+                        progress_percent=100.0,
+                        details={
+                            "total_videos": total_vids,
+                            "completed_videos": completed_count,
+                            "failed_videos": failed_count,
+                            "items": batch_items,
+                        },
+                    )
+
+        except OperationCancelledError as exc:
+            with self._session_factory() as session:
+                self._job_manager.cancel_job(session, job_id, reason=str(exc))
+        except Exception:  # noqa: BLE001
+            with self._session_factory() as session:
+                self._fail_if_active(
+                    session,
+                    job_id,
+                    code="BATCH_SCAN_ERROR",
+                    message="Unexpected error while running local batch video scan.",
                     recoverable=True,
                 )
         finally:

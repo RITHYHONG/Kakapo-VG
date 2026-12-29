@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import mimetypes
 import os
+import re
+import shutil
 import threading
 import uuid
 from pathlib import Path
@@ -39,6 +41,7 @@ from kakapo_vg_engine.contracts.schemas import (
     AudioReferenceMatchDTO,
     AudioSearchData,
     BackupData,
+    BatchScanRequest,
     ClearMatchesData,
     CollectionAudioMembershipData,
     CollectionAudioRequest,
@@ -52,6 +55,7 @@ from kakapo_vg_engine.contracts.schemas import (
     CreateCollectionRequest,
     DashboardStatsData,
     DeleteAudioAssetData,
+    DeleteReportData,
     DeleteVideoData,
     DetectScenesRequest,
     DiagnosticsData,
@@ -60,6 +64,7 @@ from kakapo_vg_engine.contracts.schemas import (
     ExtractedFrameListData,
     ExtractFramesRequest,
     FrameMatchPairDTO,
+    GenerateReportRequest,
     HealthData,
     IndexBackupData,
     IndexStatusData,
@@ -81,8 +86,12 @@ from kakapo_vg_engine.contracts.schemas import (
     ModelVersionDTO,
     ProcessingProfile,
     RebuildIndexRequest,
+    ReportListData,
+    ReportRecordDTO,
     ResolvedMediaData,
+    ResolvedReportPdfData,
     RetryJobData,
+    RiskCategory,
     SceneListData,
     SearchVideoAudioRequest,
     SettingsData,
@@ -92,6 +101,7 @@ from kakapo_vg_engine.contracts.schemas import (
     StorageCleanupRequest,
     StorageSummaryData,
     UpdateCollectionRequest,
+    UpdateMatchReviewNotesRequest,
     VideoComparisonData,
     VideoImportData,
     VideoImportRequest,
@@ -1927,6 +1937,267 @@ def create_router(
             ClearMatchesData(query_video_id=video_id, deleted_match_count=deleted),
         )
 
+    @router.patch("/matches/{match_id}/review-notes")
+    def update_match_review_notes(
+        request: Request,
+        match_id: str,
+        payload: UpdateMatchReviewNotesRequest,
+    ) -> Any:
+        with session_factory() as session:
+            updated = repository.update_match_review_notes(
+                session, match_id=match_id, review_notes=payload.review_notes
+            )
+        if updated is None:
+            return _fail(
+                request,
+                "match.update_review_notes",
+                status_code=404,
+                code="MATCH_NOT_FOUND",
+                message="Requested match record does not exist.",
+            )
+        return _ok(request, "match.update_review_notes", updated)
+
+    @router.post("/videos/{video_id}/reports")
+    def generate_video_report(
+        request: Request,
+        video_id: str,
+        payload: GenerateReportRequest | None = None,
+    ) -> Any:
+        _, corr_id = _request_ids(request)
+        req = payload or GenerateReportRequest()
+
+        with session_factory() as session:
+            video = session.get(Video, video_id)
+            if video is None:
+                return _fail(
+                    request,
+                    "report.generate",
+                    status_code=404,
+                    code="VIDEO_NOT_FOUND",
+                    message="Requested video record does not exist.",
+                )
+            if req.collection_id is not None:
+                col = session.get(ReferenceCollection, req.collection_id)
+                if col is None:
+                    return _fail(
+                        request,
+                        "report.generate",
+                        status_code=404,
+                        code="COLLECTION_NOT_FOUND",
+                        message="Requested reference collection does not exist.",
+                    )
+            settings, _ = repository.get_settings(session)
+            profile = req.profile or ProcessingProfile(
+                str(settings.get("processing.profile", ProcessingProfile.BALANCED.value))
+            )
+            job = job_manager.create_job(
+                session,
+                job_type=JobType.ANALYZE_VIDEO,
+                profile=profile,
+                correlation_id=corr_id,
+                video_id=video_id,
+                config={
+                    "task": "generate_report",
+                    "video_id": video_id,
+                    "include_pdf": req.include_pdf,
+                    "licensing_verified": req.licensing_verified,
+                    "licensing_note": req.licensing_note,
+                    "collection_id": req.collection_id,
+                },
+                initial_message="Queued local investigation report generation.",
+            )
+            job_dto = repository.get_job_with_events(session, job.id)
+            assert job_dto is not None
+
+        job_worker.enqueue_generate_report(job_dto.id)
+        return _ok(request, "report.generate", job_dto)
+
+    @router.get("/reports")
+    def list_reports(
+        request: Request,
+        video_id: Annotated[str | None, Query(max_length=64)] = None,
+        risk: Annotated[RiskCategory | None, Query()] = None,
+        limit: Annotated[int, Query(ge=1, le=500)] = 100,
+        offset: Annotated[int, Query(ge=0)] = 0,
+    ) -> dict[str, Any]:
+        with session_factory() as session:
+            data: ReportListData = repository.list_reports(
+                session,
+                video_id=video_id,
+                risk=risk,
+                limit=limit,
+                offset=offset,
+                artifacts_dir_path=config.artifacts_dir,
+            )
+        return _ok(request, "report.list", data)
+
+    @router.get("/reports/{report_id}")
+    def get_report(request: Request, report_id: str) -> Any:
+        with session_factory() as session:
+            dto: ReportRecordDTO | None = repository.get_report(
+                session, report_id, artifacts_dir_path=config.artifacts_dir
+            )
+        if dto is None:
+            return _fail(
+                request,
+                "report.get",
+                status_code=404,
+                code="REPORT_NOT_FOUND",
+                message="Requested investigation report does not exist.",
+            )
+        return _ok(request, "report.get", dto)
+
+    @router.get("/reports/{report_id}/resolve-pdf")
+    def resolve_report_pdf(request: Request, report_id: str) -> Any:
+        """Authenticated local PDF path descriptor for Rust Save-As export."""
+        with session_factory() as session:
+            dto = repository.get_report(
+                session, report_id, artifacts_dir_path=config.artifacts_dir
+            )
+        if dto is None:
+            return _fail(
+                request,
+                "report.resolve_pdf",
+                status_code=404,
+                code="REPORT_NOT_FOUND",
+                message="Requested investigation report does not exist.",
+            )
+        if not dto.pdf_relative_path:
+            return _fail(
+                request,
+                "report.resolve_pdf",
+                status_code=404,
+                code="REPORT_PDF_NOT_AVAILABLE",
+                message="This report does not have an exported PDF artifact.",
+            )
+        try:
+            resolved = resolve_confined_artifact_path(
+                config.artifacts_dir, dto.pdf_relative_path, must_exist=True
+            )
+        except PathSecurityError as exc:
+            status = 404 if exc.code == "FILE_NOT_FOUND" else 400
+            return _fail(
+                request,
+                "report.resolve_pdf",
+                status_code=status,
+                code=exc.code,
+                message=exc.message,
+            )
+        safe_stem = re.sub(r"[^a-zA-Z0-9._-]+", "_", dto.video_name or "kakapo_report").strip(
+            "._"
+        ) or "kakapo_report"
+        return _ok(
+            request,
+            "report.resolve_pdf",
+            ResolvedReportPdfData(
+                report_id=dto.id,
+                file_path=str(resolved),
+                file_size_bytes=resolved.stat().st_size,
+                suggested_filename=f"kakapo-vg-report-{safe_stem[:48]}.pdf",
+            ),
+        )
+
+    @router.delete("/reports/{report_id}")
+    def delete_report(request: Request, report_id: str) -> Any:
+        with session_factory() as session:
+            deleted, pdf_rel = repository.delete_report(session, report_id)
+        if not deleted:
+            return _fail(
+                request,
+                "report.delete",
+                status_code=404,
+                code="REPORT_NOT_FOUND",
+                message="Requested investigation report does not exist.",
+            )
+        pdf_deleted = False
+        if pdf_rel:
+            try:
+                resolved = resolve_confined_artifact_path(
+                    config.artifacts_dir, pdf_rel, must_exist=False
+                )
+                if resolved.exists():
+                    resolved.unlink(missing_ok=True)
+                    pdf_deleted = True
+                if resolved.parent.is_dir() and resolved.parent.name == report_id:
+                    shutil.rmtree(resolved.parent, ignore_errors=True)
+            except PathSecurityError:
+                pass
+        return _ok(
+            request,
+            "report.delete",
+            DeleteReportData(deleted_report_id=report_id, pdf_deleted=pdf_deleted),
+        )
+
+    @router.post("/scans/batch")
+    def start_batch_scan(request: Request, payload: BatchScanRequest) -> Any:
+        _, corr_id = _request_ids(request)
+        unique_ids = list(dict.fromkeys(v.strip() for v in payload.video_ids if v.strip()))
+        if not unique_ids:
+            return _fail(
+                request,
+                "scan.batch",
+                status_code=400,
+                code="EMPTY_BATCH",
+                message="Select at least one imported video to run a batch investigation scan.",
+            )
+
+        with session_factory() as session:
+            if (
+                payload.collection_id is not None
+                and session.get(ReferenceCollection, payload.collection_id) is None
+            ):
+                return _fail(
+                    request,
+                    "scan.batch",
+                    status_code=404,
+                    code="COLLECTION_NOT_FOUND",
+                    message="Requested reference collection does not exist.",
+                )
+            found_ids = set(
+                session.scalars(select(Video.id).where(Video.id.in_(unique_ids))).all()
+            )
+            missing = [vid for vid in unique_ids if vid not in found_ids]
+            if missing:
+                return _fail(
+                    request,
+                    "scan.batch",
+                    status_code=404,
+                    code="VIDEO_NOT_FOUND",
+                    message=f"One or more selected videos do not exist ({len(missing)} missing).",
+                )
+            settings, _ = repository.get_settings(session)
+            profile = payload.profile or ProcessingProfile(
+                str(settings.get("processing.profile", ProcessingProfile.BALANCED.value))
+            )
+            job = job_manager.create_job(
+                session,
+                job_type=JobType.BATCH_ANALYZE,
+                profile=profile,
+                correlation_id=corr_id,
+                video_id=unique_ids[0] if len(unique_ids) == 1 else None,
+                config={
+                    "task": "batch_analyze",
+                    "video_ids": unique_ids,
+                    "extraction_mode": payload.extraction_mode.value,
+                    "collection_id": payload.collection_id,
+                    "enable_mirror": payload.enable_mirror,
+                    "enable_crop": payload.enable_crop,
+                    "enable_border_trim": payload.enable_border_trim,
+                    "include_audio": payload.include_audio,
+                    "generate_report": payload.generate_report,
+                    "include_pdf": payload.include_pdf,
+                },
+                initial_message=(
+                    f"Queued local sequential batch investigation ({len(unique_ids)} "
+                    f"{'video' if len(unique_ids) == 1 else 'videos'})."
+                ),
+            )
+            job_dto = repository.get_job_with_events(session, job.id)
+            assert job_dto is not None
+
+        job_worker.enqueue_batch_scan(job_dto.id)
+        return _ok(request, "scan.batch", job_dto)
+
     @router.get("/index/status")
     def get_index_status(request: Request) -> dict[str, Any]:
         with session_factory() as session:
@@ -2427,6 +2698,22 @@ def create_router(
                 job_worker.enqueue_rebuild_index(new_job_dto.id)
                 return _ok(request, "job.retry", RetryJobData(job=new_job_dto, video=None))
 
+            if task == "batch_analyze":
+                new_job = job_manager.create_job(
+                    session,
+                    job_type=JobType.BATCH_ANALYZE,
+                    profile=profile,
+                    correlation_id=corr_id,
+                    video_id=original.video_id,
+                    config=cfg,
+                    retry_of_job_id=job_id,
+                    initial_message="Retrying local sequential batch investigation scan.",
+                )
+                new_job_dto = repository.get_job_with_events(session, new_job.id)
+                assert new_job_dto is not None
+                job_worker.enqueue_batch_scan(new_job_dto.id)
+                return _ok(request, "job.retry", RetryJobData(job=new_job_dto, video=None))
+
             if task == "import_audio":
                 audio_source = cfg.get("source_path")
                 if not audio_source:
@@ -2472,6 +2759,7 @@ def create_router(
                 "index_reference",
                 "analyze_video_audio",
                 "match_segments",
+                "generate_report",
             }:
                 video_id = str(cfg.get("video_id") or original.video_id or "")
                 video_dto = repository.get_video(session, video_id) if video_id else None
@@ -2491,6 +2779,7 @@ def create_router(
                     "index_reference": "Retrying local reference video indexing.",
                     "analyze_video_audio": "Retrying local video audio fingerprinting.",
                     "match_segments": "Retrying local temporal segment matching.",
+                    "generate_report": "Retrying local investigation report generation.",
                 }
                 retry_msg = retry_msg_map[task]
                 new_job = job_manager.create_job(
@@ -2518,6 +2807,8 @@ def create_router(
                     job_worker.enqueue_analyze_video_audio(new_job_dto.id)
                 elif task == "match_segments":
                     job_worker.enqueue_match_video_segments(new_job_dto.id)
+                elif task == "generate_report":
+                    job_worker.enqueue_generate_report(new_job_dto.id)
                 else:
                     job_worker.enqueue_preview_proxy(new_job_dto.id)
 

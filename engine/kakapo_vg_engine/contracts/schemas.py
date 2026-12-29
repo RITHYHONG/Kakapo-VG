@@ -194,6 +194,8 @@ class VideoRecordDTO(BaseModel):
     audio_fingerprint_count: int = 0
     audio_algorithm: str | None = None
     matched_segment_count: int = 0
+    report_count: int = 0
+    latest_report_risk: RiskCategory | None = None
     collections: list[CollectionRefDTO] = Field(default_factory=list)
 
 
@@ -368,6 +370,7 @@ class StorageSummaryData(BaseModel):
     previews_bytes: int
     embeddings_bytes: int = 0
     indexes_bytes: int = 0
+    reports_bytes: int = 0
     models_bytes: int = 0
     temp_bytes: int
     total_bytes: int
@@ -376,6 +379,7 @@ class StorageSummaryData(BaseModel):
     preview_proxy_count: int
     embedding_count: int = 0
     indexed_vector_count: int = 0
+    report_count: int = 0
     temp_entry_count: int
 
 
@@ -876,6 +880,74 @@ class VideoMatchesData(BaseModel):
 class ClearMatchesData(BaseModel):
     query_video_id: str
     deleted_match_count: int = 0
+
+
+class UpdateMatchReviewNotesRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    review_notes: str | None = Field(default=None, max_length=4000)
+
+
+class GenerateReportRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    include_pdf: bool = True
+    licensing_verified: bool = False
+    licensing_note: str | None = Field(default=None, max_length=500)
+    collection_id: str | None = Field(default=None, max_length=64)
+    profile: ProcessingProfile | None = None
+
+
+class ReportRecordDTO(BaseModel):
+    id: str
+    scan_job_id: str
+    video_id: str
+    video_name: str | None = None
+    overall_risk: RiskCategory
+    scan_scope: str
+    references_searched_count: int = 0
+    audio_checked: bool = False
+    licensing_verified: bool = False
+    summary_markdown: str
+    limitations: list[str] = Field(default_factory=list)
+    has_pdf: bool = False
+    pdf_relative_path: str | None = None
+    pdf_size_bytes: int = 0
+    matched_reference_count: int = 0
+    matched_segment_count: int = 0
+    created_at: str
+
+
+class ReportListData(BaseModel):
+    items: list[ReportRecordDTO] = Field(default_factory=list)
+    total: int = 0
+
+
+class DeleteReportData(BaseModel):
+    deleted_report_id: str
+    pdf_deleted: bool = False
+
+
+class ResolvedReportPdfData(BaseModel):
+    report_id: str
+    file_path: str
+    file_size_bytes: int
+    suggested_filename: str
+
+
+class BatchScanRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    video_ids: list[str] = Field(min_length=1, max_length=50)
+    extraction_mode: ExtractionMode = ExtractionMode.SCENE
+    profile: ProcessingProfile | None = None
+    collection_id: str | None = Field(default=None, max_length=64)
+    enable_mirror: bool | None = None
+    enable_crop: bool | None = None
+    enable_border_trim: bool | None = None
+    include_audio: bool = True
+    generate_report: bool = True
+    include_pdf: bool = True
 
 
 VideoImportData.model_rebuild()

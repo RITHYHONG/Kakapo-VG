@@ -25,9 +25,12 @@ ALLOWED_TRANSITIONS: dict[JobStatus, frozenset[JobStatus]] = {
     JobStatus.INITIALIZING: frozenset(
         {
             JobStatus.EXTRACTING_METADATA,
+            JobStatus.EXTRACTING_FRAMES,
+            JobStatus.DETECTING_SCENES,
             JobStatus.GENERATING_EMBEDDINGS,
             JobStatus.ANALYZING_AUDIO,
             JobStatus.SEARCHING_REFERENCES,
+            JobStatus.GENERATING_REPORT,
             JobStatus.CANCELLED,
             JobStatus.FAILED,
         }
@@ -47,6 +50,8 @@ ALLOWED_TRANSITIONS: dict[JobStatus, frozenset[JobStatus]] = {
             JobStatus.DETECTING_SCENES,
             JobStatus.GENERATING_EMBEDDINGS,
             JobStatus.ANALYZING_AUDIO,
+            JobStatus.SEARCHING_REFERENCES,
+            JobStatus.GENERATING_REPORT,
             JobStatus.COMPLETED,
             JobStatus.CANCELLED,
             JobStatus.FAILED,
@@ -57,6 +62,8 @@ ALLOWED_TRANSITIONS: dict[JobStatus, frozenset[JobStatus]] = {
             JobStatus.EXTRACTING_FRAMES,
             JobStatus.GENERATING_EMBEDDINGS,
             JobStatus.ANALYZING_AUDIO,
+            JobStatus.SEARCHING_REFERENCES,
+            JobStatus.GENERATING_REPORT,
             JobStatus.COMPLETED,
             JobStatus.CANCELLED,
             JobStatus.FAILED,
@@ -66,6 +73,7 @@ ALLOWED_TRANSITIONS: dict[JobStatus, frozenset[JobStatus]] = {
         {
             JobStatus.ANALYZING_AUDIO,
             JobStatus.SEARCHING_REFERENCES,
+            JobStatus.GENERATING_REPORT,
             JobStatus.COMPLETED,
             JobStatus.CANCELLED,
             JobStatus.FAILED,
@@ -75,6 +83,7 @@ ALLOWED_TRANSITIONS: dict[JobStatus, frozenset[JobStatus]] = {
         {
             JobStatus.SEARCHING_REFERENCES,
             JobStatus.MATCHING_SEGMENTS,
+            JobStatus.GENERATING_REPORT,
             JobStatus.COMPLETED,
             JobStatus.CANCELLED,
             JobStatus.FAILED,
@@ -92,13 +101,19 @@ ALLOWED_TRANSITIONS: dict[JobStatus, frozenset[JobStatus]] = {
     JobStatus.MATCHING_SEGMENTS: frozenset(
         {
             JobStatus.GENERATING_REPORT,
+            JobStatus.INITIALIZING,
             JobStatus.COMPLETED,
             JobStatus.CANCELLED,
             JobStatus.FAILED,
         }
     ),
     JobStatus.GENERATING_REPORT: frozenset(
-        {JobStatus.COMPLETED, JobStatus.CANCELLED, JobStatus.FAILED}
+        {
+            JobStatus.INITIALIZING,
+            JobStatus.COMPLETED,
+            JobStatus.CANCELLED,
+            JobStatus.FAILED,
+        }
     ),
     JobStatus.COMPLETED: frozenset(),
     JobStatus.FAILED: frozenset(),

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  Check,
   ChevronDown,
   ChevronRight,
   GitCompareArrows,
@@ -14,7 +15,7 @@ import { formatJobStatusLabel } from "@/components/layout/JobStatusBadge";
 import { ErrorBanner } from "@/components/ui/ErrorBanner";
 import { StatusDot, type StatusTone } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { SelectField } from "@/components/ui/input";
+import { SelectField, Textarea } from "@/components/ui/input";
 import { ProgressBar } from "@/components/ui/primitives";
 import { getBridge, IpcClientError } from "@/lib/ipc-client";
 import { buildFrameImageUrl } from "@/lib/media-url";
@@ -31,6 +32,8 @@ import type {
 interface TemporalMatchesPanelProps {
   queryVideo: VideoRecord;
   activeJob: JobRecord | null;
+  focusedMatchId?: string | null;
+  focusedSegmentId?: string | null;
   onJobStarted: (jobId: string) => void;
   onCancelJob: (jobId: string) => void;
   onSeekToTime?: (seconds: number) => void;
@@ -107,6 +110,8 @@ function deriveMatchModality(match: PersistedMatch): string {
 export function TemporalMatchesPanel({
   queryVideo,
   activeJob,
+  focusedMatchId = null,
+  focusedSegmentId = null,
   onJobStarted,
   onCancelJob,
   onSeekToTime,
@@ -158,6 +163,15 @@ export function TemporalMatchesPanel({
     setExpandedEvidenceSegmentId(null);
     setActionError(null);
   }, [queryVideo.id]);
+
+  useEffect(() => {
+    if (focusedMatchId) {
+      setExpandedMatchId(focusedMatchId);
+    }
+    if (focusedSegmentId) {
+      setExpandedEvidenceSegmentId(focusedSegmentId);
+    }
+  }, [focusedMatchId, focusedSegmentId]);
 
   const persistedMatches = matchesQuery.data?.matches ?? [];
   const firstMatchId = persistedMatches[0]?.id ?? null;
@@ -389,9 +403,11 @@ export function TemporalMatchesPanel({
               <PersistedMatchRow
                 key={match.id}
                 match={match}
+                queryVideoId={queryVideo.id}
                 desktopRuntime={desktopRuntime}
                 expanded={expandedMatchId === match.id}
                 expandedEvidenceSegmentId={expandedEvidenceSegmentId}
+                focusedSegmentId={focusedSegmentId}
                 onToggle={() =>
                   setExpandedMatchId((prev) => (prev === match.id ? null : match.id))
                 }
@@ -447,23 +463,50 @@ function ToggleChip({
 
 function PersistedMatchRow({
   match,
+  queryVideoId,
   desktopRuntime,
   expanded,
   expandedEvidenceSegmentId,
+  focusedSegmentId,
   onToggle,
   onToggleSegmentEvidence,
   onSeekToTime,
   onOpenVideo,
 }: {
   match: PersistedMatch;
+  queryVideoId: string;
   desktopRuntime: boolean;
   expanded: boolean;
   expandedEvidenceSegmentId: string | null;
+  focusedSegmentId: string | null;
   onToggle: () => void;
   onToggleSegmentEvidence: (segmentId: string) => void;
   onSeekToTime?: (seconds: number) => void;
   onOpenVideo: (videoId: string) => void;
 }) {
+  const queryClient = useQueryClient();
+  const [noteDraft, setNoteDraft] = useState(match.review_notes ?? "");
+  const [noteSaved, setNoteSaved] = useState(false);
+  const [noteError, setNoteError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setNoteDraft(match.review_notes ?? "");
+  }, [match.id, match.review_notes]);
+
+  const saveNoteMutation = useMutation({
+    mutationFn: () =>
+      getBridge().updateMatchReviewNotes(match.id, noteDraft.trim() || null),
+    onSuccess: () => {
+      setNoteError(null);
+      setNoteSaved(true);
+      setTimeout(() => setNoteSaved(false), 1800);
+      void queryClient.invalidateQueries({ queryKey: ["video-matches", queryVideoId] });
+    },
+    onError: (err) => {
+      setNoteError(err instanceof IpcClientError ? err.message : String(err));
+    },
+  });
+
   const tier = riskTierMeta(match.risk_category);
   const modality = deriveMatchModality(match);
   const refName =
@@ -521,6 +564,7 @@ function PersistedMatchRow({
                   key={seg.id}
                   segment={seg}
                   desktopRuntime={desktopRuntime}
+                  focused={focusedSegmentId === seg.id}
                   evidenceExpanded={expandedEvidenceSegmentId === seg.id}
                   onToggleEvidence={() => onToggleSegmentEvidence(seg.id)}
                   onSeekToTime={onSeekToTime}
@@ -528,6 +572,53 @@ function PersistedMatchRow({
               ))}
             </ul>
           ) : null}
+
+          {/* Manual Review Notes (Persisted to SQLite & Included in Exported Reports) */}
+          <div className="space-y-2 border-t border-[var(--border-subtle)] pt-3">
+            <div className="flex items-center justify-between gap-2">
+              <label
+                htmlFor={`review-note-${match.id}`}
+                className="text-[11px] font-medium text-[var(--text-secondary)]"
+              >
+                Manual Review Notes
+              </label>
+              <div className="flex items-center gap-2">
+                {noteSaved ? (
+                  <span className="inline-flex items-center gap-1 text-[11px] text-[var(--status-ok)]">
+                    <Check className="h-3 w-3" aria-hidden="true" />
+                    Saved
+                  </span>
+                ) : null}
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="secondary"
+                  className="h-6 px-2.5 text-[11px]"
+                  disabled={
+                    !desktopRuntime ||
+                    saveNoteMutation.isPending ||
+                    noteDraft.trim() === (match.review_notes ?? "").trim()
+                  }
+                  onClick={() => saveNoteMutation.mutate()}
+                >
+                  {saveNoteMutation.isPending ? "Saving…" : "Save Note"}
+                </Button>
+              </div>
+            </div>
+            <Textarea
+              id={`review-note-${match.id}`}
+              rows={2}
+              placeholder="Document ownership context, license reference, or fair-use review notes…"
+              className="min-h-[56px] text-xs"
+              value={noteDraft}
+              onChange={(e) => setNoteDraft(e.target.value)}
+            />
+            {noteError ? (
+              <p role="alert" className="text-[11px] text-[var(--status-error)]">
+                {noteError}
+              </p>
+            ) : null}
+          </div>
         </div>
       ) : null}
     </li>
@@ -537,18 +628,25 @@ function PersistedMatchRow({
 function SegmentRow({
   segment,
   desktopRuntime,
+  focused,
   evidenceExpanded,
   onToggleEvidence,
   onSeekToTime,
 }: {
   segment: MatchSegment;
   desktopRuntime: boolean;
+  focused: boolean;
   evidenceExpanded: boolean;
   onToggleEvidence: () => void;
   onSeekToTime?: (seconds: number) => void;
 }) {
   return (
-    <li className="px-3 py-2.5 text-xs">
+    <li
+      className={cn(
+        "px-3 py-2.5 text-xs transition-colors",
+        focused ? "bg-[var(--nav-active-bg)]/60" : "",
+      )}
+    >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <button
           type="button"

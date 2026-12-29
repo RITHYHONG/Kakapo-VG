@@ -14,6 +14,7 @@ from kakapo_vg_engine.db.models import (
     ExtractedFrame,
     FrameEmbedding,
     IndexVersion,
+    Report,
     Video,
     VideoAsset,
 )
@@ -44,6 +45,7 @@ def compute_storage_summary(config: EngineConfig, session: Session) -> StorageSu
     previews_bytes, _ = _dir_usage(config.artifacts_dir / "previews")
     embeddings_bytes, _ = _dir_usage(config.artifacts_dir / "embeddings")
     indexes_bytes, _ = _dir_usage(config.artifacts_dir / "indexes")
+    reports_bytes, _ = _dir_usage(config.artifacts_dir / "reports")
     models_bytes, _ = _dir_usage(config.models_dir)
     temp_bytes, temp_entry_count = _dir_usage(config.temp_dir)
 
@@ -70,6 +72,7 @@ def compute_storage_summary(config: EngineConfig, session: Session) -> StorageSu
         )
         or 0
     )
+    report_count = int(session.scalar(select(func.count(Report.id))) or 0)
 
     total_bytes = (
         db_bytes
@@ -78,6 +81,7 @@ def compute_storage_summary(config: EngineConfig, session: Session) -> StorageSu
         + previews_bytes
         + embeddings_bytes
         + indexes_bytes
+        + reports_bytes
         + models_bytes
         + temp_bytes
     )
@@ -89,6 +93,7 @@ def compute_storage_summary(config: EngineConfig, session: Session) -> StorageSu
         previews_bytes=previews_bytes,
         embeddings_bytes=embeddings_bytes,
         indexes_bytes=indexes_bytes,
+        reports_bytes=reports_bytes,
         models_bytes=models_bytes,
         temp_bytes=temp_bytes,
         total_bytes=total_bytes,
@@ -97,6 +102,7 @@ def compute_storage_summary(config: EngineConfig, session: Session) -> StorageSu
         preview_proxy_count=preview_proxy_count,
         embedding_count=embedding_count,
         indexed_vector_count=indexed_vector_count,
+        report_count=report_count,
         temp_entry_count=temp_entry_count,
     )
 
@@ -157,6 +163,20 @@ def cleanup_storage(
                 continue
             for child in list(cat_dir.iterdir()):
                 if child.is_dir() and not child.is_symlink() and child.name not in known_video_ids:
+                    b, c = _dir_usage(child)
+                    shutil.rmtree(child, ignore_errors=True)
+                    freed_bytes += b
+                    removed_files += c
+
+        known_report_ids = set(session.scalars(select(Report.id)).all())
+        reports_dir = config.artifacts_dir / "reports"
+        if reports_dir.is_dir():
+            for child in list(reports_dir.iterdir()):
+                if (
+                    child.is_dir()
+                    and not child.is_symlink()
+                    and child.name not in known_report_ids
+                ):
                     b, c = _dir_usage(child)
                     shutil.rmtree(child, ignore_errors=True)
                     freed_bytes += b

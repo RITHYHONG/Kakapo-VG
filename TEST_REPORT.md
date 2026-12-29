@@ -324,5 +324,44 @@ Reference clip: 18.0 s synthetic asymmetric multi-scene 640×360 @ 24 fps video 
 
 ## M7 Acceptance Gate Summary
 
-- **Status:** **VERIFIED** (59 / 59 automated tests passing across Python, TypeScript, and Rust; 0 ruff/mypy/tsc/clippy warnings; 14/14 ground-truth transformation benchmarks verified with `0.000` FPR and `0.871–0.986` temporal IoU).
-- **Next Gate:** Cross-platform GitHub Actions CI verification on PR #6 (`feat/m7-advanced-matching`), then plan **M8 — Reporting**.
+- **Status:** **VERIFIED & MERGED** (`dcdd18e`, PR #6; 59 / 59 local tests + 5 / 5 cross-platform GitHub Actions CI checks green across macOS & Windows).
+
+---
+
+## Milestone M8 — Reporting Test Results (2026-12-29)
+
+### Unified Gate (`./scripts/verify_m1.sh`)
+- **Result:** **PASS (exit code `0`, total duration `1m 45s`, 65 / 65 automated tests)**
+
+### 1. Python 3.12 Local Engine (`engine/`)
+
+| Check | Command | Result | Details |
+|---|---|---|---|
+| Linter | `uv run ruff check kakapo_vg_engine tests` | **PASS** | 0 errors across 44 engine modules and test suites |
+| Static Typing | `uv run mypy kakapo_vg_engine` | **PASS** | `mypy --strict`: 0 issues across 44 source files |
+| Full M1–M8 Suite | `uv run pytest -v` | **PASS (44/44)** | All 41 M1–M7 tests + 3 new offline deterministic M8 suites in `tests/test_reporting_and_batch.py` (`76.38s` total; M8 suite runs in `10.77s` offline) |
+| M8 Risk Policy Matrix & Zero-Ref Guard | `test_risk_policy_matrix_covers_all_tiers_and_zero_reference_guard` | **PASS** | Verified deterministic `HIGH` (exact file, multimodal, sustained visual/audio), `MEDIUM`, `REVIEW_REQUIRED` (`0` searched refs, unextracted media, short ambiguous match), and `LOW` (`>= 1` ref, 0 matches), self-reported licensing attestation without suppressing `HIGH`, and zero `"100% copyright-free"` claims |
+| M8 Review Notes, ReportLab PDF, Markdown & Cleanup | `test_review_notes_report_generation_pdf_markdown_and_delete` | **PASS** | Verified `PATCH /v1/matches/{id}/review-notes` with XML special chars (`< & >`), `POST /v1/videos/{id}/reports` traversing `GENERATING_REPORT → COMPLETED`, real ReportLab PDF (`%PDF-` + `%%EOF`, `> 2000` bytes with embedded matched JPEG frame previews), confined `artifacts/reports/{id}/report.pdf` resolution, live `report_count`/`latest_report_risk`/`storage/summary` updates, and `DELETE /v1/reports/{id}` artifact cleanup preserving video & matches |
+| M8 Sequential Batch Scan (`batch_analyze`) & Retry | `test_batch_scan_end_to_end_sequential_reports_and_retry` | **PASS** | Verified `POST /v1/scans/batch` sequentially extracting frames, analyzing audio, matching segments, and generating `HIGH` + `LOW` PDF reports across matching and clean draft clips, `GET /v1/reports?risk=...` filtering, and `POST /v1/jobs/{id}/retry` on a cancelled `batch_analyze` job |
+
+### 2. Frontend React / TypeScript Desktop UI (`src/`)
+
+| Check | Command | Result | Details |
+|---|---|---|---|
+| TypeScript Check | `npm run typecheck` (`tsc --noEmit`) | **PASS** | 0 errors under `strict: true` |
+| Unit & Component Tests | `npm test` (`CI=true vitest run`) | **PASS (13/13)** | Added 2 M8 test suites verifying `ComparisonTimeline` click-to-focus, inline `Manual Review Notes` save, `ReportExportPanel` licensing attestation + `Regenerate Report` + `Export PDF`/`Export Markdown` Save-As flow, `ScannerView` `Full Investigation Batch Scan` (`startBatchScan`), and `HistoryView` `Generated Reports` tab listing & safe delete modal (`4.57s`) |
+| Production Bundle | `npm run build` (`vite build`) | **PASS** | Clean production bundle into `dist/` (`1.66s`) |
+
+### 3. Tauri 2 Rust Host (`src-tauri/`)
+
+| Check | Command | Result | Details |
+|---|---|---|---|
+| Rust Linter | `cd src-tauri && cargo clippy --all-targets -- -D warnings` | **PASS** | 0 warnings across 7 new M8 IPC commands (`update_match_review_notes`, `generate_video_report`, `list_reports`, `get_report`, `delete_report`, `export_report_file`, `start_batch_scan`) and existing targets |
+| Rust Unit & Sidecar Tests | `cd src-tauri && cargo test` | **PASS (8/8)** | Added `security::tests::validates_local_report_export_paths` verifying `.pdf`/`.md` extension enforcement, parent directory validation, and rejection of wrong extensions/relative/null-byte paths alongside existing media protocol & live Rust↔Python sidecar handshake (`2.45s`) |
+
+---
+
+## M8 Acceptance Gate Summary
+
+- **Status:** **VERIFIED** (65 / 65 automated tests passing across Python, TypeScript, and Rust; 0 ruff/mypy/tsc/clippy warnings; pure-Python ReportLab `4.5.1` offline PDF generation verified locally).
+- **Next Gate:** Cross-platform GitHub Actions CI verification on PR #7 (`feat/m8-reporting`), then plan **M9 — Online Discovery**.

@@ -35,6 +35,8 @@ from kakapo_vg_engine.contracts.schemas import (
     ModelVersionDTO,
     PersistedMatchDTO,
     ProcessingProfile,
+    ReportListData,
+    ReportRecordDTO,
     RiskCategory,
     SceneDTO,
     VideoMatchesData,
@@ -59,6 +61,7 @@ from kakapo_vg_engine.db.models import (
     ModelRegistry,
     ModelVersion,
     ReferenceCollection,
+    Report,
     ScanJob,
     Scene,
     Video,
@@ -177,6 +180,8 @@ def _to_video_dto(
     audio_fingerprint_count: int = 0,
     audio_algorithm: str | None = None,
     matched_segment_count: int = 0,
+    report_count: int = 0,
+    latest_report_risk: RiskCategory | None = None,
     collections: list[CollectionRefDTO] | None = None,
 ) -> VideoRecordDTO:
     meta = video.video_metadata
@@ -222,6 +227,8 @@ def _to_video_dto(
         audio_fingerprint_count=audio_fingerprint_count,
         audio_algorithm=audio_algorithm,
         matched_segment_count=matched_segment_count,
+        report_count=report_count,
+        latest_report_risk=latest_report_risk,
         collections=collections or [],
     )
 
@@ -256,12 +263,14 @@ class _VideoEnrichment:
     audio_fp_counts: dict[str, int]
     audio_algorithms: dict[str, str]
     matched_segment_counts: dict[str, int]
+    report_counts: dict[str, int]
+    latest_report_risks: dict[str, RiskCategory]
     collections_map: dict[str, list[CollectionRefDTO]]
 
 
 def _video_enrichment_maps(session: Session, video_ids: list[str]) -> _VideoEnrichment:
     if not video_ids:
-        return _VideoEnrichment(set(), set(), {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {})
+        return _VideoEnrichment(set(), set(), {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {})
     asset_rows = session.execute(
         select(VideoAsset.video_id, VideoAsset.asset_type).where(
             VideoAsset.video_id.in_(video_ids),
@@ -412,6 +421,19 @@ def _video_enrichment_maps(session: Session, video_ids: list[str]) -> _VideoEnri
         ).all()
     }
 
+    report_counts: dict[str, int] = {}
+    latest_report_risks: dict[str, RiskCategory] = {}
+    rep_rows = session.execute(
+        select(Report.video_id, Report.overall_risk)
+        .where(Report.video_id.in_(video_ids))
+        .order_by(Report.created_at.desc())
+    ).all()
+    for rep_vid, rep_risk in rep_rows:
+        vid_s = str(rep_vid)
+        report_counts[vid_s] = report_counts.get(vid_s, 0) + 1
+        if vid_s not in latest_report_risks:
+            latest_report_risks[vid_s] = RiskCategory(str(rep_risk))
+
     return _VideoEnrichment(
         thumb_ids=thumb_ids,
         proxy_ids=proxy_ids,
@@ -425,6 +447,8 @@ def _video_enrichment_maps(session: Session, video_ids: list[str]) -> _VideoEnri
         audio_fp_counts=audio_fp_counts,
         audio_algorithms=audio_algorithms,
         matched_segment_counts=matched_seg_counts,
+        report_counts=report_counts,
+        latest_report_risks=latest_report_risks,
         collections_map=collections_map,
     )
 
@@ -617,6 +641,8 @@ def list_videos(
             audio_fingerprint_count=enr.audio_fp_counts.get(v.id, 0),
             audio_algorithm=enr.audio_algorithms.get(v.id),
             matched_segment_count=enr.matched_segment_counts.get(v.id, 0),
+            report_count=enr.report_counts.get(v.id, 0),
+            latest_report_risk=enr.latest_report_risks.get(v.id),
             collections=enr.collections_map.get(v.id, []),
         )
         for v in rows
@@ -655,6 +681,8 @@ def get_video(session: Session, video_id: str) -> VideoRecordDTO | None:
         audio_fingerprint_count=enr.audio_fp_counts.get(video.id, 0),
         audio_algorithm=enr.audio_algorithms.get(video.id),
         matched_segment_count=enr.matched_segment_counts.get(video.id, 0),
+        report_count=enr.report_counts.get(video.id, 0),
+        latest_report_risk=enr.latest_report_risks.get(video.id),
         collections=enr.collections_map.get(video.id, []),
     )
 
@@ -2263,3 +2291,250 @@ def list_video_matches(session: Session, query_video_id: str) -> VideoMatchesDat
             "or legal clearance — manual review is required.",
         ],
     )
+
+
+def update_match_review_notes(
+    session: Session,
+    *,
+    match_id: str,
+    review_notes: str | None,
+) -> PersistedMatchDTO | None:
+    """Persist manual reviewer notes on a saved match row."""
+    row = session.get(Match, match_id)
+    if row is None:
+        return None
+    cleaned = review_notes.strip() if review_notes else None
+    row.review_notes = cleaned or None
+    session.commit()
+    matches_data = list_video_matches(session, row.query_video_id)
+    return next((m for m in matches_data.matches if m.id == match_id), None)
+
+
+def get_frame_relative_paths(session: Session, frame_ids: set[str]) -> dict[str, str]:
+    """Resolve frame_id -> artifacts relative_path for PDF thumbnail embedding."""
+    if not frame_ids:
+        return {}
+    return {
+        str(fid): str(rel)
+        for fid, rel in session.execute(
+            select(ExtractedFrame.id, ExtractedFrame.relative_path).where(
+                ExtractedFrame.id.in_(list(frame_ids))
+            )
+        ).all()
+    }
+
+
+def count_scoped_references(
+    session: Session,
+    *,
+    exclude_video_id: str,
+    collection_id: str | None = None,
+) -> tuple[int, int, str | None]:
+    """Count reference videos and fingerprinted reference audio assets in scope."""
+    collection_name: str | None = None
+    vid_stmt = select(func.count(Video.id)).where(
+        Video.role == VideoRole.REFERENCE.value,
+        Video.id != exclude_video_id,
+    )
+    aud_stmt = (
+        select(func.count(AudioAsset.id.distinct()))
+        .join(AudioFingerprint, AudioFingerprint.audio_asset_id == AudioAsset.id)
+        .where(
+            AudioAsset.role == VideoRole.REFERENCE.value,
+            (AudioAsset.video_id.is_(None)) | (AudioAsset.video_id != exclude_video_id),
+        )
+    )
+    if collection_id:
+        col = session.get(ReferenceCollection, collection_id)
+        if col is None:
+            raise KeyError("COLLECTION_NOT_FOUND")
+        collection_name = col.name
+        vid_subq = select(CollectionVideo.video_id).where(
+            CollectionVideo.collection_id == collection_id
+        )
+        aud_subq = select(CollectionAudioAsset.audio_asset_id).where(
+            CollectionAudioAsset.collection_id == collection_id
+        )
+        vid_stmt = vid_stmt.where(Video.id.in_(vid_subq))
+        aud_stmt = aud_stmt.where(
+            AudioAsset.id.in_(aud_subq) | AudioAsset.video_id.in_(vid_subq)
+        )
+
+    ref_videos = int(session.scalar(vid_stmt) or 0)
+    ref_audio = int(session.scalar(aud_stmt) or 0)
+    return ref_videos, ref_audio, collection_name
+
+
+# ---------------------------------------------------------------------------
+# Persisted Investigation Reports (M8)
+# ---------------------------------------------------------------------------
+
+
+def _to_report_dto(
+    session: Session,
+    row: Report,
+    *,
+    video_name: str | None = None,
+    artifacts_dir_path: Any | None = None,
+) -> ReportRecordDTO:
+    try:
+        limitations = [str(x) for x in json.loads(row.limitations_json or "[]")]
+    except json.JSONDecodeError:
+        limitations = []
+
+    match_rows = list(
+        session.scalars(select(Match.id).where(Match.query_video_id == row.video_id)).all()
+    )
+    seg_count = 0
+    if match_rows:
+        seg_count = int(
+            session.scalar(
+                select(func.count(MatchSegment.id)).where(MatchSegment.match_id.in_(match_rows))
+            )
+            or 0
+        )
+
+    pdf_size = 0
+    has_pdf = False
+    if row.pdf_relative_path and artifacts_dir_path is not None:
+        pdf_path = artifacts_dir_path / row.pdf_relative_path
+        if pdf_path.is_file() and not pdf_path.is_symlink():
+            has_pdf = True
+            pdf_size = pdf_path.stat().st_size
+    elif row.pdf_relative_path:
+        has_pdf = True
+
+    return ReportRecordDTO(
+        id=row.id,
+        scan_job_id=row.scan_job_id,
+        video_id=row.video_id,
+        video_name=video_name,
+        overall_risk=RiskCategory(row.overall_risk),
+        scan_scope=row.scan_scope,
+        references_searched_count=row.references_searched_count,
+        audio_checked=bool(row.audio_checked),
+        licensing_verified=bool(row.licensing_verified),
+        summary_markdown=row.summary_markdown,
+        limitations=limitations,
+        has_pdf=has_pdf,
+        pdf_relative_path=row.pdf_relative_path,
+        pdf_size_bytes=pdf_size,
+        matched_reference_count=len(match_rows),
+        matched_segment_count=seg_count,
+        created_at=row.created_at,
+    )
+
+
+def create_report(
+    session: Session,
+    *,
+    report_id: str,
+    scan_job_id: str,
+    video_id: str,
+    overall_risk: RiskCategory,
+    scan_scope: str,
+    references_searched_count: int,
+    audio_checked: bool,
+    licensing_verified: bool,
+    summary_markdown: str,
+    limitations: list[str],
+    pdf_relative_path: str | None,
+    created_at: str,
+    artifacts_dir_path: Any | None = None,
+) -> ReportRecordDTO:
+    row = Report(
+        id=report_id,
+        scan_job_id=scan_job_id,
+        video_id=video_id,
+        overall_risk=overall_risk.value,
+        scan_scope=scan_scope,
+        references_searched_count=references_searched_count,
+        audio_checked=1 if audio_checked else 0,
+        licensing_verified=1 if licensing_verified else 0,
+        summary_markdown=summary_markdown,
+        limitations_json=json.dumps(limitations),
+        pdf_relative_path=pdf_relative_path,
+        created_at=created_at,
+    )
+    session.add(row)
+    session.commit()
+    video = session.get(Video, video_id)
+    return _to_report_dto(
+        session,
+        row,
+        video_name=video.display_name if video else None,
+        artifacts_dir_path=artifacts_dir_path,
+    )
+
+
+def list_reports(
+    session: Session,
+    *,
+    video_id: str | None = None,
+    risk: RiskCategory | None = None,
+    limit: int = 100,
+    offset: int = 0,
+    artifacts_dir_path: Any | None = None,
+) -> ReportListData:
+    stmt = select(Report)
+    count_stmt = select(func.count(Report.id))
+    if video_id:
+        stmt = stmt.where(Report.video_id == video_id)
+        count_stmt = count_stmt.where(Report.video_id == video_id)
+    if risk is not None:
+        stmt = stmt.where(Report.overall_risk == risk.value)
+        count_stmt = count_stmt.where(Report.overall_risk == risk.value)
+
+    total = int(session.scalar(count_stmt) or 0)
+    rows = list(
+        session.scalars(
+            stmt.order_by(Report.created_at.desc()).offset(offset).limit(limit)
+        ).all()
+    )
+    vids = list({r.video_id for r in rows})
+    names: dict[str, str] = {}
+    if vids:
+        names = {
+            str(vid): str(name)
+            for vid, name in session.execute(
+                select(Video.id, Video.display_name).where(Video.id.in_(vids))
+            ).all()
+        }
+    items = [
+        _to_report_dto(
+            session,
+            r,
+            video_name=names.get(r.video_id),
+            artifacts_dir_path=artifacts_dir_path,
+        )
+        for r in rows
+    ]
+    return ReportListData(items=items, total=total)
+
+
+def get_report(
+    session: Session,
+    report_id: str,
+    *,
+    artifacts_dir_path: Any | None = None,
+) -> ReportRecordDTO | None:
+    row = session.get(Report, report_id)
+    if row is None:
+        return None
+    video = session.get(Video, row.video_id)
+    return _to_report_dto(
+        session,
+        row,
+        video_name=video.display_name if video else None,
+        artifacts_dir_path=artifacts_dir_path,
+    )
+
+
+def delete_report(session: Session, report_id: str) -> tuple[bool, str | None]:
+    row = session.get(Report, report_id)
+    if row is None:
+        return False, None
+    pdf_rel = row.pdf_relative_path
+    session.delete(row)
+    session.commit()
+    return True, pdf_rel

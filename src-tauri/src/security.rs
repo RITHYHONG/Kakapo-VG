@@ -182,6 +182,69 @@ pub fn validate_local_model_path(raw: &str) -> Result<PathBuf, KakapoVgError> {
     Ok(canonical)
 }
 
+/// Validate a user-chosen local Save-As destination path for PDF or Markdown report export.
+pub fn validate_local_export_path(raw: &str, expected_ext: &str) -> Result<PathBuf, KakapoVgError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(KakapoVgError::InvalidPath(
+            "Export destination path cannot be empty.".to_string(),
+        ));
+    }
+    if trimmed.contains('\0') || trimmed.chars().any(|c| (c as u32) < 32) {
+        return Err(KakapoVgError::InvalidPath(
+            "Export destination path contains disallowed control characters.".to_string(),
+        ));
+    }
+
+    let path = Path::new(trimmed);
+    if !path.is_absolute() {
+        return Err(KakapoVgError::InvalidPath(
+            "Export destination must be an absolute local file path.".to_string(),
+        ));
+    }
+
+    let file_name = path.file_name().ok_or_else(|| {
+        KakapoVgError::InvalidPath("Export destination must include a filename.".to_string())
+    })?;
+
+    let ext_matches = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case(expected_ext))
+        .unwrap_or(false);
+    if !ext_matches {
+        return Err(KakapoVgError::InvalidPath(format!(
+            "Export destination must end with .{expected_ext}."
+        )));
+    }
+
+    let parent = path.parent().ok_or_else(|| {
+        KakapoVgError::InvalidPath("Export destination has no parent directory.".to_string())
+    })?;
+    let canonical_parent = std::fs::canonicalize(parent).map_err(|_| {
+        KakapoVgError::InvalidPath("Export parent directory does not exist.".to_string())
+    })?;
+    let parent_meta = std::fs::metadata(&canonical_parent).map_err(|_| {
+        KakapoVgError::InvalidPath("Unable to inspect export parent directory.".to_string())
+    })?;
+    if !parent_meta.is_dir() {
+        return Err(KakapoVgError::InvalidPath(
+            "Export parent path is not a directory.".to_string(),
+        ));
+    }
+
+    let final_path = canonical_parent.join(file_name);
+    if let Ok(existing_meta) = std::fs::symlink_metadata(&final_path) {
+        if existing_meta.file_type().is_symlink() || existing_meta.is_dir() {
+            return Err(KakapoVgError::InvalidPath(
+                "Export destination cannot overwrite a directory or symbolic link.".to_string(),
+            ));
+        }
+    }
+
+    Ok(final_path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,5 +290,25 @@ mod tests {
         assert!(validate_local_model_path(&txt_file.to_string_lossy()).is_err());
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn validates_local_report_export_paths() {
+        let dir = std::env::temp_dir().join(format!(
+            "kakapo-vg-export-path-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+
+        let pdf_dest = dir.join("report.pdf");
+        let md_dest = dir.join("report.md");
+        assert!(validate_local_export_path(pdf_dest.to_str().unwrap(), "pdf").is_ok());
+        assert!(validate_local_export_path(md_dest.to_str().unwrap(), "md").is_ok());
+        assert!(validate_local_export_path(md_dest.to_str().unwrap(), "pdf").is_err());
+        assert!(validate_local_export_path("relative/report.pdf", "pdf").is_err());
+        assert!(validate_local_export_path("/nonexistent_dir_xyz_99/report.pdf", "pdf").is_err());
+        assert!(validate_local_export_path("/tmp/bad\0report.pdf", "pdf").is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
