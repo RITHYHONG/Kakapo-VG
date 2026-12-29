@@ -24,6 +24,8 @@ This document tracks licenses and redistribution obligations for all approved ru
 | `tauri-plugin-opener` (`2.7.3`, active M9) | Rust | MIT OR Apache-2.0 | Permitted | Validated HTTPS external browser launch and local keyframe folder reveal inside Rust commands only |
 | `keyring` (`3.6.3`, active M9) | Rust | MIT OR Apache-2.0 | Permitted | Native macOS Keychain (`apple-native`) and Windows Credential Manager (`windows-native`) secret storage for optional M9 API keys |
 | `url` (`2.x`, active M9) | Rust | MIT OR Apache-2.0 | Permitted | RFC 3986 external HTTPS URL parsing and private/loopback host rejection in `security.rs` |
+| `windows-sys` (`0.59`, Windows target only, active M10) | Rust | MIT OR Apache-2.0 | Permitted | Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) orphan-process protection on Windows |
+| PyInstaller (`6.22.3`, packaging extra only, active M10) | Python | GPL-2.0 with PyInstaller Bootloader Exception | Permitted | Build-time `--onedir` freezer; official bootloader exception permits commercial & Apache-2.0 distribution of bundled applications |
 | USearch (`usearch==2.26.6`, `numkong==7.8.7`, active M5) | Python / C++ | Apache-2.0 | Permitted | Installed in `engine/uv.lock`; retain Apache 2.0 notice |
 | ReportLab (`reportlab==4.5.1`, active M8) | Python | BSD-3-Clause | Permitted | Installed in `engine/uv.lock`; pure-Python + Pillow offline PDF generator; zero native Chromium/Cairo/Pango dependencies; retain BSD-3-Clause notice |
 
@@ -51,8 +53,9 @@ This document tracks licenses and redistribution obligations for all approved ru
 
 ---
 
-## 4. SBOM & Release Notices Plan (M10)
+## 4. SBOM & Release Notices (Active in M10 / `v1.0.0`)
 
-Prior to M10 release builds, automated scripts will generate:
-- CycloneDX / SPDX Software Bill of Materials (SBOM) covering npm, Cargo, and Python wheels.
-- Consolidated `THIRD_PARTY_NOTICES.txt` embedded in the macOS `.app` / Windows installer and viewable inside the Settings → About dialog.
+`scripts/generate_sbom_and_notices.py` deterministically generates and embeds into every release package (`src-tauri/resources/licenses/`):
+- **CycloneDX 1.5 SBOM** (`SBOM-cyclonedx.json`, covering npm, Cargo, Python wheels, bundled LGPL CLI tools, and optional AI models — **653 components** verified for `v1.0.0`).
+- Consolidated **`THIRD_PARTY_NOTICES.txt`** embedded inside the macOS `.app` and Windows installers and viewable offline in **Settings → Engine & Backup → About & Third-Party Notices**.
+- **`LICENSE-APACHE-2.0.txt`**, **`LICENSE-LGPL-2.1.txt`** (copied from upstream staged FFmpeg), **`LGPL-2.1-COMPLIANCE.md`**, and build-time **`LGPL_SOURCE_PROVENANCE.txt`** with exact upstream archive URLs and SHA-256 checksums.

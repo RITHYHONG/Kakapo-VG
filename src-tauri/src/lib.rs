@@ -41,8 +41,9 @@ pub fn run() {
                 .app_data_dir()
                 .unwrap_or_else(|_| std::env::temp_dir().join("kakapo-vg-data"));
             let engine_dir = resolve_workspace_engine_dir();
+            let resource_dir = app.path().resource_dir().ok();
 
-            let sidecar = SidecarManager::new(data_dir, engine_dir);
+            let sidecar = SidecarManager::new(data_dir, engine_dir, resource_dir.clone());
             let client = EngineClient::new().expect("Failed to initialize loopback HTTP client");
 
             let startup_sidecar = sidecar.clone();
@@ -56,6 +57,7 @@ pub fn run() {
                 sidecar,
                 client,
                 credentials: Arc::new(OsKeyringStore),
+                resource_dir,
             });
             Ok(())
         })
@@ -132,6 +134,7 @@ pub fn run() {
             commands::lookup_acoustid_discovery,
             commands::open_external_url,
             commands::reveal_frame_in_folder,
+            commands::get_release_notices,
         ])
         .build(tauri::generate_context!())
         .expect("Failed to build Kakapo VG desktop application");

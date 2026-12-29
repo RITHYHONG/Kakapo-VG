@@ -7,11 +7,18 @@ import os
 import platform
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import psutil
+
+_TOOL_ENV_OVERRIDES: dict[str, str] = {
+    "ffmpeg": "KAKAPO_VG_FFMPEG_BIN",
+    "ffprobe": "KAKAPO_VG_FFPROBE_BIN",
+    "fpcalc": "KAKAPO_VG_FPCALC_BIN",
+}
 
 SUPPORTED_VIDEO_EXTENSIONS: frozenset[str] = frozenset(
     {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v"}
@@ -153,10 +160,69 @@ class EngineConfig:
                     os.chmod(directory, 0o700)
 
 
+def resolve_tool_binary(
+    binary_name: str,
+    override: str | None = None,
+) -> tuple[str | None, str]:
+    """Resolve an external media/audio CLI binary and report its provenance source.
+
+    Precedence (ADR-006 LGPL user-replaceability):
+    1. User environment variable override (`KAKAPO_VG_FFMPEG_BIN`, etc.) if regular file.
+    2. Explicit path supplied by the host bootstrap payload if regular file.
+    3. Bundled `bin/` sibling relative to a frozen PyInstaller executable.
+    4. System `PATH` lookup via `shutil.which`.
+    """
+    exe_suffix = ".exe" if os.name == "nt" else ""
+    env_var = _TOOL_ENV_OVERRIDES.get(binary_name)
+    if env_var:
+        env_raw = os.environ.get(env_var, "").strip()
+        if env_raw:
+            env_path = Path(env_raw).expanduser()
+            if env_path.is_file():
+                return str(env_path.resolve()), "user_override"
+
+    if override:
+        explicit_path = Path(override).expanduser()
+        if explicit_path.is_file():
+            resolved_explicit = explicit_path.resolve()
+            parts_lower = {p.lower() for p in resolved_explicit.parts}
+            source = "bundled" if "bin" in parts_lower or "resources" in parts_lower else "explicit"
+            return str(resolved_explicit), source
+        which_override = shutil.which(override)
+        if which_override:
+            return which_override, "explicit"
+        return None, "unavailable"
+
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        # Layout: <resources>/sidecar/kakapo-vg-engine/kakapo-vg-engine -> <resources>/bin/<tool>
+        for candidate in (
+            exe_dir / "bin" / f"{binary_name}{exe_suffix}",
+            exe_dir.parent / "bin" / f"{binary_name}{exe_suffix}",
+            exe_dir.parent.parent / "bin" / f"{binary_name}{exe_suffix}",
+        ):
+            if candidate.is_file():
+                return str(candidate.resolve()), "bundled"
+
+    found = shutil.which(binary_name)
+    if found:
+        return found, "system_path"
+
+    return None, "unavailable"
+
+
 def _probe_binary_version(binary_name: str, override: str | None = None) -> dict[str, Any]:
-    resolved = override or shutil.which(binary_name)
+    resolved, source = resolve_tool_binary(binary_name, override)
     if not resolved:
-        return {"available": False, "path": None, "version": None, "gpl_enabled": None}
+        return {
+            "available": False,
+            "path": None,
+            "version": None,
+            "gpl_enabled": None,
+            "nonfree_enabled": None,
+            "lgpl_compliant": None,
+            "source": source,
+        }
 
     try:
         proc = subprocess.run(  # noqa: S603
@@ -167,16 +233,40 @@ def _probe_binary_version(binary_name: str, override: str | None = None) -> dict
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
-        return {"available": False, "path": resolved, "version": None, "gpl_enabled": None}
+        return {
+            "available": False,
+            "path": resolved,
+            "version": None,
+            "gpl_enabled": None,
+            "nonfree_enabled": None,
+            "lgpl_compliant": None,
+            "source": source,
+        }
 
     output = proc.stdout or proc.stderr or ""
     first_line = output.splitlines()[0].strip() if output.splitlines() else None
-    gpl_enabled = "--enable-gpl" in output if output else None
+    available = proc.returncode == 0
+    if binary_name in {"ffmpeg", "ffprobe"}:
+        gpl_enabled: bool | None = "--enable-gpl" in output if output else None
+        nonfree_enabled: bool | None = "--enable-nonfree" in output if output else None
+        lgpl_compliant: bool | None = (
+            available and gpl_enabled is False and nonfree_enabled is False
+            if gpl_enabled is not None and nonfree_enabled is not None
+            else None
+        )
+    else:
+        gpl_enabled = None
+        nonfree_enabled = None
+        lgpl_compliant = available if available else None
+
     return {
-        "available": proc.returncode == 0,
+        "available": available,
         "path": resolved,
         "version": first_line,
         "gpl_enabled": gpl_enabled,
+        "nonfree_enabled": nonfree_enabled,
+        "lgpl_compliant": lgpl_compliant,
+        "source": source,
     }
 
 
@@ -235,6 +325,7 @@ def detect_hardware(
         "recommended_profile": recommended_profile,
         "onnxruntime_installed": onnxruntime_installed,
         "available_execution_providers": execution_providers,
+        "bundled_mode": bool(getattr(sys, "frozen", False)),
         "ffmpeg": ffmpeg_info,
         "ffprobe": ffprobe_info,
         "fpcalc": fpcalc_info,

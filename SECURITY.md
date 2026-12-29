@@ -40,7 +40,10 @@ Kakapo VG is engineered as a **local-first, zero-trust-IPC desktop application**
 ## 4. Dependency & Supply Chain Security
 
 - Pin frontend (`package-lock.json`), Rust (`Cargo.lock`), and Python (`uv.lock`) dependency lockfiles.
-- Audit dependencies periodically (`npm audit`, `cargo audit`, `pip-audit`) prior to each release milestone.
+- Generate a deterministic **CycloneDX 1.5 SBOM** (`SBOM-cyclonedx.json`) and consolidated **`THIRD_PARTY_NOTICES.txt`** on every release via `scripts/generate_sbom_and_notices.py`, embedding notices inside the desktop package (`Settings → Engine & Backup → About & Third-Party Notices`).
+- Enforce SHA-256 verification on all downloaded release binaries (`ffmpeg-7.1.1.tar.xz`, BtbN `checksums.sha256`, Chromaprint `1.6.2`) and run the automated LGPL/non-GPL gate (`scripts/verify_lgpl_binaries.py`) before building installers.
+- Use minimal least-privilege GitHub Actions permissions (`contents: read` on build jobs; `contents: write` restricted to the final tag-triggered release publisher) and conditional signing secrets (see [PACKAGING.md](PACKAGING.md)).
+- Protect against orphaned sidecar processes on Windows via Win32 Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) and on macOS/Windows via `RunEvent::Exit` shutdown + Python parent-PID watchdog.
 - Inspect every binary redistribution license (see [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)).
 
 ---

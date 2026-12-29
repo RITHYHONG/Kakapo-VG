@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,6 +23,7 @@ pub struct AppState {
     pub sidecar: SidecarManager,
     pub client: EngineClient,
     pub credentials: Arc<dyn CredentialStore>,
+    pub resource_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1927,4 +1929,107 @@ pub async fn reveal_frame_in_folder(
         "revealed": true,
         "frame_id": frame_id,
     }))
+}
+
+const MAX_NOTICES_BYTES: usize = 512 * 1024;
+
+pub fn load_release_notices(resource_dir: Option<&Path>) -> Value {
+    let mut candidates: Vec<(PathBuf, &'static str)> = Vec::new();
+    if let Some(res) = resource_dir {
+        candidates.push((
+            res.join("licenses").join("THIRD_PARTY_NOTICES.txt"),
+            "bundled",
+        ));
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        for dir in [Some(cwd.as_path()), cwd.parent()].into_iter().flatten() {
+            candidates.push((
+                dir.join("src-tauri")
+                    .join("resources")
+                    .join("licenses")
+                    .join("THIRD_PARTY_NOTICES.txt"),
+                "workspace_staged",
+            ));
+            candidates.push((dir.join("THIRD_PARTY_LICENSES.md"), "workspace_doc"));
+        }
+    }
+
+    let sbom_available = resource_dir
+        .map(|res| res.join("licenses").join("SBOM-cyclonedx.json").is_file())
+        .unwrap_or(false);
+
+    for (path, source) in candidates {
+        if path.is_file() {
+            if let Ok(bytes) = std::fs::read(&path) {
+                let slice = if bytes.len() > MAX_NOTICES_BYTES {
+                    &bytes[..MAX_NOTICES_BYTES]
+                } else {
+                    &bytes[..]
+                };
+                let text = String::from_utf8_lossy(slice).to_string();
+                return json!({
+                    "app_version": env!("CARGO_PKG_VERSION"),
+                    "license": "Apache-2.0",
+                    "notices_text": text,
+                    "notices_source": source,
+                    "sbom_available": sbom_available,
+                });
+            }
+        }
+    }
+
+    json!({
+        "app_version": env!("CARGO_PKG_VERSION"),
+        "license": "Apache-2.0",
+        "notices_text": "Kakapo VG — Apache License 2.0.\nIncludes open-source components under MIT, Apache-2.0, BSD-3-Clause, and LGPLv2.1+ (FFmpeg, FFprobe, Chromaprint invoked strictly as external subprocesses). See THIRD_PARTY_LICENSES.md in the source repository for complete notices and LGPL source links.",
+        "notices_source": "fallback",
+        "sbom_available": sbom_available,
+    })
+}
+
+#[tauri::command]
+pub async fn get_release_notices(state: State<'_, AppState>) -> Result<Value, CommandErrorPayload> {
+    Ok(load_release_notices(state.resource_dir.as_deref()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loads_bundled_release_notices_and_sbom_flag() {
+        let base = std::env::temp_dir().join(format!(
+            "kakapo-vg-notices-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let lic_dir = base.join("licenses");
+        std::fs::create_dir_all(&lic_dir).expect("create licenses dir");
+        std::fs::write(
+            lic_dir.join("THIRD_PARTY_NOTICES.txt"),
+            "Kakapo VG v1.0.0 Notices — LGPLv2.1+ FFmpeg & Chromaprint",
+        )
+        .expect("write notices");
+        std::fs::write(lic_dir.join("SBOM-cyclonedx.json"), "{}").expect("write sbom");
+
+        let payload = load_release_notices(Some(&base));
+        assert_eq!(
+            payload.get("app_version").and_then(Value::as_str),
+            Some("1.0.0")
+        );
+        assert_eq!(
+            payload.get("notices_source").and_then(Value::as_str),
+            Some("bundled")
+        );
+        assert_eq!(
+            payload.get("sbom_available").and_then(Value::as_bool),
+            Some(true)
+        );
+        assert!(payload
+            .get("notices_text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .contains("LGPLv2.1+"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

@@ -406,5 +406,49 @@ Reference clip: 18.0 s synthetic asymmetric multi-scene 640×360 @ 24 fps video 
 
 ## M9 Acceptance Gate Summary
 
-- **Status:** **VERIFIED** (78 / 78 automated tests passing across Python, TypeScript, and Rust; 0 Ruff/Mypy/TSC/Clippy warnings; zero outbound network traffic by default; zero automatic video/frame uploads).
-- **Next Gate:** Cross-platform GitHub Actions CI verification on PR for `feat/m9-online-discovery`, then plan **M10 — Production Release**.
+- **Status:** **VERIFIED & MERGED** (`c405cb1`, PR #8; followed by UI polish `c7de9e3`, PR #9; 78 / 78 automated tests + 5 / 5 cross-platform GitHub Actions CI checks + full live browser UI audit green).
+
+---
+
+## Milestone M10 — Production Release (`v1.0.0`) Test Results (2026-12-29)
+
+### Cross-Stack Verification Summary
+- **Result:** **PASS — 87 / 87 automated tests passing + 5 / 5 frozen PyInstaller `--onedir` sidecar E2E & crash-recovery smoke checks passing** (`0` Ruff, strict Mypy, TypeScript, or Clippy errors/warnings).
+
+### 1. Python 3.12 Local Engine (`engine/`)
+
+| Check | Command | Result | Details |
+|---|---|---|---|
+| Linter | `cd engine && uv run --offline ruff check kakapo_vg_engine tests` | **PASS** | 0 errors across 47 engine modules and test suites |
+| Static Typing | `cd engine && uv run --offline mypy kakapo_vg_engine` | **PASS** | `mypy --strict`: 0 issues across 47 source files |
+| Full M1–M10 Suite | `uv run --offline pytest -v` | **PASS (55/55)** | All 50 M1–M9 tests + 5 new M10 suites in `tests/test_release_readiness.py` (`test_resolve_alembic_dir_handles_dev_and_frozen_meipass`, `test_resolve_tool_binary_precedence_and_user_override`, `test_detect_hardware_exposes_lgpl_and_bundled_fields`, `test_lgpl_compliance_gate_accepts_lgpl_and_rejects_gpl_and_homebrew`, `test_sbom_and_third_party_notices_generation`) + live loopback `test_sidecar_e2e.py` (`3.48s`) |
+
+### 2. Frontend React / TypeScript Desktop UI (`src/`)
+
+| Check | Command | Result | Details |
+|---|---|---|---|
+| TypeScript Check | `npm run typecheck` (`tsc --noEmit`) | **PASS** | 0 errors under `strict: true` |
+| Unit & Component Tests | `npm test` (`CI=true vitest run`) | **PASS (16/16)** | Added M10 test verifying `v1.0.0 (Bundled)`, `Ready · LGPLv2.1+ verified · Bundled`, `About & Third-Party Notices`, and opening the scrollable `THIRD_PARTY_NOTICES.txt` + CycloneDX SBOM dialog in **Settings → Engine & Backup** (`6.16s`) |
+| Production Bundle | `npm run build` (`vite build`) | **PASS** | Clean production bundle (`dist/`, `7.34s`) |
+
+### 3. Tauri 2 Rust Host (`src-tauri/`)
+
+| Check | Command | Result | Details |
+|---|---|---|---|
+| Rust Linter | `cd src-tauri && cargo clippy --offline --all-targets -- -D warnings` | **PASS** | 0 warnings across `sidecar.rs` (bundled `--onedir` resolution, `KAKAPO_VG_*_BIN` tool discovery, Win32 `WindowsJobGuard`), `commands.rs` (`get_release_notices`), and `lib.rs` |
+| Rust Unit & Sidecar Tests | `cd src-tauri && CARGO_INCREMENTAL=0 cargo test --offline -- --nocapture` | **PASS (16/16)** | Added 3 M10 tests (`sidecar::tests::resolves_bundled_onedir_sidecar_before_workspace_venv`, `sidecar::tests::resolves_bundled_lgpl_tools_from_resource_dir`, `commands::tests::loads_bundled_release_notices_and_sbom_flag`; plus `#[cfg(windows)] windows_job_object_initializes_cleanly` verified on Windows CI) alongside live Rust↔Python sidecar handshake (`2.59s`) |
+
+### 4. SBOM, Notices, Frozen PyInstaller `--onedir` Sidecar & Crash-Recovery Smoke Test
+
+| Check | Command | Result | Details |
+|---|---|---|---|
+| CycloneDX 1.5 SBOM & Notices | `engine/.venv/bin/python scripts/generate_sbom_and_notices.py --output-dir src-tauri/resources/licenses` | **PASS** | Generated `SBOM-cyclonedx.json` (**653 components** across npm, Cargo, PyPI, LGPL CLI tools, AI models) + consolidated `THIRD_PARTY_NOTICES.txt` + `LICENSE-APACHE-2.0.txt` + `LGPL-2.1-COMPLIANCE.md` |
+| PyInstaller `--onedir` Freeze (macOS arm64) | `engine/.venv/bin/python scripts/build_sidecar.py --skip-sync` | **PASS** | Built self-contained `kakapo-vg-engine` (`270.4 MiB`, `41s`) using `PYINSTALLER_CONFIG_DIR` inside `engine/build/pyinstaller/config` with bundled `alembic/` migrations |
+| Frozen Sidecar E2E & Crash-Recovery Smoke Test | `engine/.venv/bin/python scripts/smoke_test_bundle.py --sidecar src-tauri/resources/sidecar/kakapo-vg-engine/kakapo-vg-engine` | **PASS (5/5)** | `[1/5]` Frozen v1.0.0 handshake (`127.0.0.1:52298`, Alembic `0002_collection_audio_assets` from `sys._MEIPASS`), `[2/5]` unauthenticated `401` guard + `bundled_mode=True` diagnostics, `[3/5]` synthetic MP4 import + ReportLab `5,047`-byte `%PDF-` report, `[4/5]` `SIGKILL` crash recovery (`recovered_jobs=1`, `PRAGMA integrity_check == ok`), `[5/5]` graceful `/v1/system/shutdown` exit `0` with zero orphans |
+
+---
+
+## M10 Acceptance Gate Summary
+
+- **Status:** **VERIFIED (`v1.0.0`)** — 87 / 87 cross-stack automated tests + 5 / 5 frozen PyInstaller sidecar smoke checks passing locally; dual-platform macOS `.dmg` (source-built LGPL FFmpeg `7.1.1`) and Windows `.msi`/`.exe` (BtbN LGPL-shared FFmpeg) installers + conditional signing wired in `.github/workflows/release.yml`.
+- **Next Gate:** Cross-platform GitHub Actions CI (`ci.yml`) on PR #10 for `feat/m10-production-release`, followed by optional `release.yml` (`workflow_dispatch`, `dry_run=true`) installer build verification and tagging `v1.0.0`.

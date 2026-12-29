@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import functools
 import math
-import shutil
 import subprocess
 import time
 import wave
@@ -20,6 +19,7 @@ from kakapo_vg_engine.audio.extractor import (
     NORMALIZED_SAMPLE_RATE,
     AudioProcessingError,
 )
+from kakapo_vg_engine.config import resolve_tool_binary
 from kakapo_vg_engine.media.hashing import OperationCancelledError
 
 AUDIO_SAMPLE_RATE = NORMALIZED_SAMPLE_RATE  # 11,025 Hz
@@ -52,10 +52,9 @@ class ComputedAudioFingerprint:
 
 
 def resolve_fpcalc_binary(fpcalc_bin: str | None = None) -> str | None:
-    """Locate the Chromaprint fpcalc binary when available on the host system."""
-    if fpcalc_bin:
-        return fpcalc_bin if Path(fpcalc_bin).is_file() else shutil.which(fpcalc_bin)
-    return shutil.which("fpcalc")
+    """Locate the Chromaprint fpcalc binary when available via override, bundle, or PATH."""
+    resolved, _ = resolve_tool_binary("fpcalc", fpcalc_bin)
+    return resolved
 
 
 def active_audio_algorithm(fpcalc_bin: str | None = None) -> tuple[str, str | None]:

@@ -5,7 +5,6 @@ from __future__ import annotations
 import contextlib
 import functools
 import os
-import shutil
 import subprocess
 import threading
 import time
@@ -16,7 +15,7 @@ from typing import Any
 
 from PIL import Image, ImageChops, ImageStat
 
-from kakapo_vg_engine.config import RESOURCE_PROFILES
+from kakapo_vg_engine.config import RESOURCE_PROFILES, resolve_tool_binary
 from kakapo_vg_engine.contracts.schemas import ExtractionMode, ProcessingProfile
 from kakapo_vg_engine.media.hashing import OperationCancelledError, compute_file_sha256
 from kakapo_vg_engine.security.paths import ensure_confined_artifact_dir
@@ -83,7 +82,7 @@ class FrameExtractionResult:
 
 
 def resolve_ffmpeg_binary(ffmpeg_bin: str | None = None) -> str:
-    resolved = ffmpeg_bin or shutil.which("ffmpeg")
+    resolved, _ = resolve_tool_binary("ffmpeg", ffmpeg_bin)
     if not resolved:
         raise MediaProcessingError(
             "FFMPEG_NOT_FOUND",
