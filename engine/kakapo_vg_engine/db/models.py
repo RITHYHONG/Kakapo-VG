@@ -328,7 +328,10 @@ class AudioAsset(Base):
 
 class AudioFingerprint(Base):
     __tablename__ = "audio_fingerprints"
-    __table_args__ = (Index("ix_audio_fingerprints_asset_id", "audio_asset_id"),)
+    __table_args__ = (
+        Index("ix_audio_fingerprints_asset_id", "audio_asset_id"),
+        UniqueConstraint("audio_asset_id", "algorithm", name="ux_audio_fingerprints_asset_algo"),
+    )
 
     id: Mapped[str] = mapped_column(Text, primary_key=True)
     audio_asset_id: Mapped[str] = mapped_column(
@@ -360,6 +363,19 @@ class CollectionVideo(Base):
     )
     video_id: Mapped[str] = mapped_column(
         Text, ForeignKey("videos.id", ondelete="CASCADE"), primary_key=True
+    )
+    added_at: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class CollectionAudioAsset(Base):
+    __tablename__ = "collection_audio_assets"
+    __table_args__ = (Index("ix_collection_audio_assets_asset_id", "audio_asset_id"),)
+
+    collection_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("reference_collections.id", ondelete="CASCADE"), primary_key=True
+    )
+    audio_asset_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("audio_assets.id", ondelete="CASCADE"), primary_key=True
     )
     added_at: Mapped[str] = mapped_column(Text, nullable=False)
 

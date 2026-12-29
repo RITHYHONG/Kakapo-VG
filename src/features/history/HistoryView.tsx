@@ -22,6 +22,7 @@ const STATUS_FILTER_OPTIONS = [
   { value: "DETECTING_SCENES", label: "Detecting Scenes" },
   { value: "EXTRACTING_FRAMES", label: "Sampling Frames" },
   { value: "GENERATING_EMBEDDINGS", label: "Analyzing Visuals" },
+  { value: "ANALYZING_AUDIO", label: "Analyzing Audio" },
   { value: "SEARCHING_REFERENCES", label: "Searching Library" },
 ];
 

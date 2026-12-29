@@ -12,6 +12,14 @@ import psutil
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
+from kakapo_vg_engine.audio.extractor import (
+    AudioProcessingError,
+    extract_normalized_mono_wav,
+)
+from kakapo_vg_engine.audio.fingerprint import (
+    active_audio_algorithm,
+    fingerprint_normalized_wav,
+)
 from kakapo_vg_engine.config import EngineConfig
 from kakapo_vg_engine.contracts.schemas import (
     TERMINAL_JOB_STATUSES,
@@ -131,6 +139,12 @@ class BackgroundJobWorker:
             if self._closed:
                 return
             self._executor.submit(self._run_rebuild_index_job, job_id)
+
+    def enqueue_analyze_video_audio(self, job_id: str) -> None:
+        with self._shutdown_lock:
+            if self._closed:
+                return
+            self._executor.submit(self._run_analyze_video_audio_job, job_id)
 
     def shutdown(self, *, wait: bool = True) -> None:
         with self._shutdown_lock:
@@ -341,6 +355,161 @@ class BackgroundJobWorker:
             "total_index_entries": total_index_entries,
         }
 
+    def _run_audio_analysis_stage(
+        self,
+        *,
+        job_id: str,
+        video_id: str,
+        canonical_source: Path,
+        job_temp_dir: Path,
+        duration_sec: float | None,
+        max_threads: int | None,
+        cancel_flag: threading.Event,
+        base_progress: float = 92.0,
+        force: bool = False,
+        strict: bool = False,
+        already_in_audio_state: bool = False,
+    ) -> dict[str, Any]:
+        """Extract ephemeral 11,025 Hz mono PCM audio and persist local audio fingerprint."""
+        active_algo, _ = active_audio_algorithm(self._config.fpcalc_bin)
+        with self._session_factory() as session:
+            video = session.get(Video, video_id)
+            if video is None:
+                if strict:
+                    raise AudioProcessingError(
+                        "VIDEO_NOT_FOUND",
+                        "Target video record no longer exists.",
+                        retryable=False,
+                    )
+                return {"audio_fingerprinted": False, "audio_skipped_reason": "video_not_found"}
+
+            meta = video.video_metadata
+            has_audio = bool(meta.has_audio) if meta is not None else False
+            video_sha = video.sha256_checksum
+            if not has_audio:
+                if strict:
+                    raise AudioProcessingError(
+                        "NO_AUDIO_STREAM",
+                        "This video does not contain an audio stream.",
+                        retryable=False,
+                    )
+                return {"audio_fingerprinted": False, "audio_skipped_reason": "no_audio_stream"}
+
+            if not force:
+                existing = repository.get_video_audio_fingerprint(
+                    session, video_id, preferred_algorithm=active_algo
+                )
+                if (
+                    existing is not None
+                    and existing[0].sha256_checksum == video_sha
+                    and existing[1].algorithm == active_algo
+                    and existing[1].subfingerprint_count > 0
+                ):
+                    return {
+                        "audio_fingerprinted": True,
+                        "audio_reused": True,
+                        "audio_asset_id": existing[0].id,
+                        "audio_algorithm": existing[1].algorithm,
+                        "audio_subfingerprint_count": existing[1].subfingerprint_count,
+                    }
+
+        if not already_in_audio_state:
+            with self._session_factory() as session:
+                self._job_manager.transition(
+                    session,
+                    job_id,
+                    JobStatus.ANALYZING_AUDIO,
+                    message=f"Extracting and fingerprinting audio locally ({active_algo})…",
+                    progress_percent=base_progress,
+                    details={"audio_algorithm": active_algo},
+                )
+        else:
+            with self._session_factory() as prog_session:
+                self._job_manager.update_progress(
+                    prog_session,
+                    job_id,
+                    progress_percent=base_progress,
+                    message=f"Extracting and fingerprinting audio locally ({active_algo})…",
+                )
+
+        temp_wav = job_temp_dir / "audio_11025_mono.wav"
+        stderr_log = job_temp_dir / "ffmpeg_audio_extract.log"
+
+        def _on_audio_extract_progress(pct: float) -> None:
+            mapped = base_progress + (pct / 100.0) * min(5.0, max(1.0, 97.0 - base_progress))
+            with self._session_factory() as prog_session:
+                self._job_manager.update_progress(
+                    prog_session,
+                    job_id,
+                    progress_percent=mapped,
+                    message=f"Normalizing mono audio ({int(pct)}%)…",
+                )
+
+        try:
+            decoded_dur = extract_normalized_mono_wav(
+                canonical_source,
+                temp_wav,
+                stderr_log_path=stderr_log,
+                duration_seconds=duration_sec,
+                ffmpeg_bin=self._config.ffmpeg_bin,
+                max_cpu_threads=max_threads,
+                cancel_check=cancel_flag.is_set,
+                progress_callback=_on_audio_extract_progress,
+            )
+
+            if cancel_flag.is_set():
+                raise OperationCancelledError("Audio fingerprinting cancelled by user.")
+
+            with self._session_factory() as prog_session:
+                self._job_manager.update_progress(
+                    prog_session,
+                    job_id,
+                    progress_percent=min(98.0, base_progress + 5.0),
+                    message=f"Computing acoustic sub-fingerprints ({active_algo})…",
+                )
+
+            computed = fingerprint_normalized_wav(
+                temp_wav,
+                fpcalc_bin=self._config.fpcalc_bin,
+                cancel_check=cancel_flag.is_set,
+            )
+
+            if cancel_flag.is_set():
+                raise OperationCancelledError("Audio fingerprinting cancelled before persistence.")
+
+            with self._session_factory() as session:
+                asset_dto = repository.upsert_video_audio_fingerprint(
+                    session,
+                    video_id=video_id,
+                    duration_seconds=decoded_dur,
+                    sha256_checksum=video_sha,
+                    fingerprint=computed,
+                )
+                repository.sync_audio_index_version(session, active_algorithm=computed.algorithm)
+
+            return {
+                "audio_fingerprinted": True,
+                "audio_reused": False,
+                "audio_asset_id": asset_dto.id,
+                "audio_algorithm": computed.algorithm,
+                "audio_subfingerprint_count": computed.subfingerprint_count,
+                "audio_duration_seconds": computed.duration_seconds,
+            }
+        except AudioProcessingError as exc:
+            if not strict and exc.code in {
+                "AUDIO_TOO_SHORT",
+                "NO_AUDIO_SAMPLES",
+                "NO_AUDIO_STREAM",
+            }:
+                return {
+                    "audio_fingerprinted": False,
+                    "audio_skipped_reason": exc.code,
+                }
+            raise
+        finally:
+            if temp_wav.exists():
+                temp_wav.unlink(missing_ok=True)
+
     def _ensure_poster_thumbnail(
         self,
         *,
@@ -532,15 +701,31 @@ class BackgroundJobWorker:
             max_threads=max_threads,
             hardware_acceleration=hardware_acceleration,
             cancel_flag=cancel_flag,
-            base_progress=85.0,
+            base_progress=82.0,
+        )
+
+        audio_details = self._run_audio_analysis_stage(
+            job_id=job_id,
+            video_id=video_id,
+            canonical_source=canonical_source,
+            job_temp_dir=job_temp_dir,
+            duration_sec=duration_sec,
+            max_threads=max_threads,
+            cancel_flag=cancel_flag,
+            base_progress=92.0,
+            force=False,
+            strict=False,
         )
 
         emb_count = int(visual_details.get("embedding_count", 0))
+        audio_ok = bool(audio_details.get("audio_fingerprinted", False))
         summary_suffix = (
             f" and generated {emb_count} AI visual embeddings"
             if emb_count > 0
             else " with perceptual hashes"
         )
+        if audio_ok:
+            summary_suffix += " + audio fingerprint"
 
         with self._session_factory() as session:
             self._job_manager.transition(
@@ -564,6 +749,7 @@ class BackgroundJobWorker:
                     "pruned_duplicate_count": frame_result.pruned_duplicate_count,
                     "extraction_mode": ExtractionMode.SCENE.value,
                     **visual_details,
+                    **audio_details,
                 },
             )
 
@@ -695,7 +881,7 @@ class BackgroundJobWorker:
                     message=exc.message,
                     recoverable=exc.retryable,
                 )
-        except MediaProcessingError as exc:
+        except (MediaProcessingError, AudioProcessingError) as exc:
             with self._session_factory() as session:
                 self._fail_if_active(
                     session,
@@ -887,15 +1073,31 @@ class BackgroundJobWorker:
                 max_threads=max_threads,
                 hardware_acceleration=hardware_accel,
                 cancel_flag=cancel_flag,
-                base_progress=82.0,
+                base_progress=80.0,
+            )
+
+            audio_details = self._run_audio_analysis_stage(
+                job_id=job_id,
+                video_id=video_id,
+                canonical_source=canonical_source,
+                job_temp_dir=job_temp_dir,
+                duration_sec=duration_sec,
+                max_threads=max_threads,
+                cancel_flag=cancel_flag,
+                base_progress=92.0,
+                force=False,
+                strict=False,
             )
 
             emb_count = int(visual_details.get("embedding_count", 0))
+            audio_ok = bool(audio_details.get("audio_fingerprinted", False))
             visual_note = (
                 f" and {emb_count} AI visual embeddings"
                 if emb_count > 0
                 else " with perceptual hashes"
             )
+            if audio_ok:
+                visual_note += " + audio fingerprint"
 
             with self._session_factory() as session:
                 self._job_manager.transition(
@@ -918,6 +1120,7 @@ class BackgroundJobWorker:
                         "effective_interval_seconds": result.effective_interval_seconds,
                         "interval_clamped": result.interval_clamped,
                         **visual_details,
+                        **audio_details,
                     },
                 )
 
@@ -952,7 +1155,7 @@ class BackgroundJobWorker:
                     message=exc.message,
                     recoverable=exc.retryable,
                 )
-        except MediaProcessingError as exc:
+        except (MediaProcessingError, AudioProcessingError) as exc:
             with self._session_factory() as session:
                 self._fail_if_active(
                     session,
@@ -1088,7 +1291,7 @@ class BackgroundJobWorker:
                     message=exc.message,
                     recoverable=False,
                 )
-        except MediaProcessingError as exc:
+        except (MediaProcessingError, AudioProcessingError) as exc:
             with self._session_factory() as session:
                 self._fail_if_active(
                     session,
@@ -1401,6 +1604,21 @@ class BackgroundJobWorker:
                 already_in_embedding_state=True,
             )
 
+            canonical_source = validate_import_video_path(source_path_str)
+            job_temp_dir = create_safe_job_temp_dir(self._config.temp_dir, job_id)
+            audio_details = self._run_audio_analysis_stage(
+                job_id=job_id,
+                video_id=video_id,
+                canonical_source=canonical_source,
+                job_temp_dir=job_temp_dir,
+                duration_sec=duration_sec,
+                max_threads=max_threads,
+                cancel_flag=cancel_flag,
+                base_progress=92.0,
+                force=force,
+                strict=False,
+            )
+
             with self._session_factory() as session:
                 self._job_manager.transition(
                     session,
@@ -1412,7 +1630,7 @@ class BackgroundJobWorker:
                     ),
                     progress_percent=100.0,
                     video_id=video_id,
-                    details={**visual_details, "skipped_unchanged": False},
+                    details={**visual_details, **audio_details, "skipped_unchanged": False},
                 )
 
         except OperationCancelledError as exc:
@@ -1424,7 +1642,12 @@ class BackgroundJobWorker:
                 self._fail_if_active(
                     session, job_id, code=exc.code, message=exc.message, recoverable=False
                 )
-        except (EmbeddingError, IndexManagerError, MediaProcessingError) as exc:
+        except (
+            EmbeddingError,
+            IndexManagerError,
+            MediaProcessingError,
+            AudioProcessingError,
+        ) as exc:
             with self._session_factory() as session:
                 self._fail_if_active(
                     session,
@@ -1640,6 +1863,125 @@ class BackgroundJobWorker:
                     recoverable=True,
                 )
         finally:
+            self._job_manager.unregister_active_job(job_id)
+
+    def _run_analyze_video_audio_job(self, job_id: str) -> None:
+        cancel_flag = self._job_manager.register_active_job(job_id)
+        job_temp_dir: Path | None = None
+        auto_clean = True
+        cancelled = False
+
+        try:
+            with self._session_factory() as session:
+                job = session.get(ScanJob, job_id)
+                if job is None or JobStatus(job.status) in TERMINAL_JOB_STATUSES:
+                    return
+                cfg: dict[str, Any] = json.loads(job.config_json or "{}")
+                video_id = str(cfg.get("video_id") or job.video_id or "")
+                force = bool(cfg.get("force", False))
+
+                self._job_manager.transition(
+                    session,
+                    job_id,
+                    JobStatus.INITIALIZING,
+                    message="Preparing local audio extraction and fingerprinting.",
+                    progress_percent=5.0,
+                )
+
+            max_threads, auto_clean, _, _, _, _, _ = self._load_runtime_settings()
+
+            with self._session_factory() as session:
+                video = session.get(Video, video_id)
+                if video is None:
+                    raise AudioProcessingError(
+                        "VIDEO_NOT_FOUND",
+                        "Target video record no longer exists.",
+                        retryable=False,
+                    )
+                source_path_str = video.source_path
+                meta = video.video_metadata
+                duration_sec = meta.duration_seconds if meta else None
+
+            canonical_source = validate_import_video_path(source_path_str)
+            job_temp_dir = create_safe_job_temp_dir(self._config.temp_dir, job_id)
+
+            if cancel_flag.is_set():
+                raise OperationCancelledError("Audio analysis cancelled before start.")
+
+            with self._session_factory() as session:
+                self._job_manager.transition(
+                    session,
+                    job_id,
+                    JobStatus.ANALYZING_AUDIO,
+                    message="Extracting mono audio and computing local fingerprint…",
+                    progress_percent=15.0,
+                )
+
+            audio_details = self._run_audio_analysis_stage(
+                job_id=job_id,
+                video_id=video_id,
+                canonical_source=canonical_source,
+                job_temp_dir=job_temp_dir,
+                duration_sec=duration_sec,
+                max_threads=max_threads,
+                cancel_flag=cancel_flag,
+                base_progress=20.0,
+                force=force,
+                strict=True,
+                already_in_audio_state=True,
+            )
+
+            sub_count = int(audio_details.get("audio_subfingerprint_count", 0))
+            algo = str(audio_details.get("audio_algorithm") or "local")
+            reused = bool(audio_details.get("audio_reused", False))
+            msg = (
+                f"Audio fingerprint is already up to date ({algo}, {sub_count} sub-fingerprints)."
+                if reused
+                else f"Generated local audio fingerprint ({algo}, {sub_count} sub-fingerprints)."
+            )
+
+            with self._session_factory() as session:
+                self._job_manager.transition(
+                    session,
+                    job_id,
+                    JobStatus.COMPLETED,
+                    message=msg,
+                    progress_percent=100.0,
+                    video_id=video_id,
+                    details=audio_details,
+                )
+
+        except OperationCancelledError as exc:
+            cancelled = True
+            with self._session_factory() as session:
+                self._job_manager.cancel_job(session, job_id, reason=str(exc))
+        except PathSecurityError as exc:
+            with self._session_factory() as session:
+                self._fail_if_active(
+                    session, job_id, code=exc.code, message=exc.message, recoverable=False
+                )
+        except AudioProcessingError as exc:
+            with self._session_factory() as session:
+                self._fail_if_active(
+                    session,
+                    job_id,
+                    code=exc.code,
+                    message=exc.message,
+                    recoverable=exc.retryable,
+                    details=exc.details,
+                )
+        except Exception:  # noqa: BLE001
+            with self._session_factory() as session:
+                self._fail_if_active(
+                    session,
+                    job_id,
+                    code="AUDIO_ANALYSIS_ERROR",
+                    message="Unexpected error while analyzing video audio locally.",
+                    recoverable=True,
+                )
+        finally:
+            if job_temp_dir is not None and (auto_clean or cancelled):
+                cleanup_temp_dir(job_temp_dir, self._config.temp_dir)
             self._job_manager.unregister_active_job(job_id)
 
     def _fail_if_active(

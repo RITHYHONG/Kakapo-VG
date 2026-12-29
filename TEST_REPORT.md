@@ -10,10 +10,10 @@ This document records **actual observed test executions only**.
 - **Node / npm:** Node `v22.23.5`, npm `10.9.9`
 - **Python / uv:** `uv 0.12.5`, CPython `3.12.14` (locked in `engine/.venv`)
 - **Rust / Cargo:** `rustc 1.101.0 (4fe83d837 2026-12-22) (Homebrew)`, `cargo 1.101.0 (6b5fa4792 2026-12-16) (Homebrew)`
-- **FFmpeg / FFprobe:** `9.0.1` (`/opt/homebrew/bin`, compiled with `--enable-gpl` — dev subprocess only)
+- **FFmpeg / FFprobe:** `9.1_1` (`/opt/homebrew/bin`, compiled with `--enable-gpl` — dev subprocess only)
 - **SQLite:** `3.51.0`
 - **Xcode CLT:** `/Applications/Xcode.app/Contents/Developer` (`clang`, `xcodebuild`)
-- **Chromaprint (`fpcalc`):** Not installed yet (required starting at M6)
+- **Chromaprint (`fpcalc`):** `1.6.2` (`/opt/homebrew/bin/fpcalc`, installed for M6 verification; transparent pure-NumPy fallback `chroma_subfp_v1` also tested when absent)
 
 ---
 
@@ -217,5 +217,47 @@ This document records **actual observed test executions only**.
 
 ## M5 Acceptance Gate Summary
 
-- **Status:** **VERIFIED** (45 / 45 automated tests passing across Python, TypeScript, and Rust; 0 ruff/mypy/tsc/clippy warnings; 100% offline deterministic CI coverage).
-- **Next Gate:** Cross-platform GitHub Actions CI verification on PR `feat/m5-reference-library`, then plan **M6 — Audio Intelligence**.
+- **Status:** **VERIFIED & MERGED** (`3bf9e24`, PR #4; 45 / 45 local tests + green Ubuntu Frontend & Windows Python/Rust CI).
+
+---
+
+## Milestone M6 — Audio Intelligence Test Results (2026-12-29)
+
+### Unified Gate (`./scripts/verify_m1.sh`)
+- **Result:** **PASS (exit code `0`, total duration `58s`, 52 / 52 automated tests)**
+
+### 1. Python 3.12 Local Engine (`engine/`)
+
+| Check | Command | Result | Details |
+|---|---|---|---|
+| Linter | `uv run ruff check kakapo_vg_engine tests` | **PASS** | 0 errors across 36 engine modules and test suites |
+| Static Typing | `uv run mypy kakapo_vg_engine` | **PASS** | `mypy --strict`: 0 issues across 36 source files |
+| Full M1–M6 Suite | `uv run pytest -v` | **PASS (35/35)** | All 29 M1–M5 tests + 6 new offline deterministic M6 tests in `tests/test_audio_intelligence.py` (`33.07s` total; `test_audio_intelligence.py` runs in `5.86s` completely offline) |
+| M6 Migration Preservation | `test_alembic_upgrade_from_0001_to_0002_preserves_existing_data` | **PASS** | Created a real `0001_initial_schema` SQLite DB with pre-existing video & collection rows, upgraded to `0002_collection_audio_assets`, confirmed `collection_audio_assets` created and all prior rows intact |
+| M6 Standalone Audio Import & Cleanup | `test_standalone_audio_import_collections_ephemeral_cleanup_and_delete` | **PASS** | Rejected spoofed `.mp3` text file (`422`), imported `.wav` directly into a collection, verified `audio_subfingerprint` `index_versions` row, verified zero leftover temp `.wav` files, verified collection audio membership CRUD (`audio_count == 1`), and verified delete preserves original file on disk |
+| M6 Pure-NumPy PCM Fallback Accuracy | `test_chroma_subfp_v1_exact_embedded_reencoded_and_negative_controls` | **PASS** | Verified `chroma_subfp_v1` exact copy (`exact_recording_match`, sim `>= 0.95`), lossy AAC 96k copy (`>= 0.80`), embedded 8s clip at `[6.0..14.0]` inside 18s composite track, and zero false matches on unrelated melody or pure silence |
+| M6 Real Chromaprint (`fpcalc 1.6.2`) Accuracy | `test_fpcalc_chromaprint_v2_exact_embedded_reencoded_and_negative_controls` | **PASS** | Verified `chromaprint_fpcalc_v2` via real `fpcalc 1.6.2` on exact copy, lossy AAC 96k copy, embedded 8s clip at `[6.0..14.0]`, and zero false matches on unrelated melody or pure silence (validating silence-patch masking + acoustic entropy guard) |
+| M6 Algorithm Isolation | `test_algorithm_isolation_blocks_cross_algorithm_matching` | **PASS** | Verified `chromaprint_fpcalc_v2` query never cross-matches `chroma_subfp_v1` reference even with identical raw bytes and increments `skipped_incompatible_algorithm_count == 1` |
+| M6 E2E Video Auto-Audio & Search | `test_end_to_end_video_auto_audio_analysis_and_library_search` | **PASS** | Verified automatic `ANALYZING_AUDIO` during video analysis on audio clips, graceful skip on silent video (`audio_fingerprint_count == 0`), `409 AUDIO_LINKED_TO_VIDEO` guard, manual `analyze-audio` refresh, and `POST /v1/videos/{id}/search-audio` locating embedded standalone Track A at `[~6.0..~14.0]` across mixed standalone + video references |
+
+### 2. Frontend React / TypeScript Desktop UI (`src/`)
+
+| Check | Command | Result | Details |
+|---|---|---|---|
+| TypeScript Check | `npm run typecheck` (`tsc --noEmit`) | **PASS** | 0 errors under `strict: true` |
+| Unit & Component Tests | `npm test` (`CI=true vitest run`) | **PASS (10/10)** | Added M6 verification covering Reference Library `Audio Tracks` tab (`Chromaprint (fpcalc)` status, `Import Audio Track`, safe non-destructive delete modal), Analysis Results live `Audio fingerprinting` signal (`Chromaprint (142)`), `Refresh Audio`, `Audio Fingerprint Matches` search (`Exact recording match`, `94.6% sim (BER 0.054)`), Dashboard audio ref subtext, and Settings `Audio Fingerprinter` diagnostics (`3.47s`) |
+| Production Bundle | `npm run build` (`vite build`) | **PASS** | Clean production bundle into `dist/` (`1.75s`) |
+
+### 3. Tauri 2 Rust Host (`src-tauri/`)
+
+| Check | Command | Result | Details |
+|---|---|---|---|
+| Rust Linter | `cd src-tauri && cargo clippy --all-targets -- -D warnings` | **PASS** | 0 warnings across 7 new M6 IPC commands (`import_audio_reference`, `list_audio_assets`, `delete_audio_asset`, `add_audio_to_collection`, `remove_audio_from_collection`, `analyze_video_audio`, `search_video_audio`) and existing targets |
+| Rust Unit & Sidecar Tests | `cd src-tauri && cargo test` | **PASS (7/7)** | Added `validate_local_audio_path` unit assertions alongside media protocol and live Rust↔Python sidecar handshake verified on schema `0002_collection_audio_assets` (`2.15s`) |
+
+---
+
+## M6 Acceptance Gate Summary
+
+- **Status:** **VERIFIED** (52 / 52 automated tests passing across Python, TypeScript, and Rust; 0 ruff/mypy/tsc/clippy warnings; verified locally with both `fpcalc 1.6.2` and `chroma_subfp_v1`).
+- **Next Gate:** Cross-platform GitHub Actions CI verification on PR #5 (`feat/m6-audio-intelligence`), then plan **M7 — Advanced Matching**.

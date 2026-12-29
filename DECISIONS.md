@@ -51,10 +51,10 @@ All major architectural, model, runtime, licensing, and storage decisions are re
 
 ---
 
-## ADR-005: Offline-First Local Chromaprint Matching (Decoupled from AcoustID Cloud API)
-- **Status:** Accepted
-- **Context:** AcoustID's public web service API prohibits uncontracted commercial use and requires internet connectivity.
-- **Decision:** Build local audio fingerprinting around **Chromaprint** raw 32-bit sub-fingerprints stored in SQLite (`audio_fingerprints`) and indexed in a local sub-fingerprint inverted index with offset-delta histogram alignment. Keep AcoustID external lookup strictly optional, disabled by default, and gated behind user-supplied credentials and terms notice.
+## ADR-005: Offline-First Dual-Engine Local Audio Fingerprinting (Chromaprint Primary + PCM Chromagram Fallback)
+- **Status:** Accepted (Updated M6, 2026-12-29)
+- **Context:** AcoustID's public web service API prohibits uncontracted commercial use and requires internet connectivity. Additionally, end-user machines (or fresh CI/dev environments) may not always have `fpcalc` installed on `PATH`.
+- **Decision:** Build local audio fingerprinting around **Chromaprint (`fpcalc -algorithm 2 -raw -json -length 0`, `chromaprint_fpcalc_v2`) as primary** invoked as an external subprocess on engine-controlled ephemeral `11,025 Hz` mono PCM WAVs, paired with a **transparent pure-FFmpeg/NumPy PCM chromagram fallback (`chroma_subfp_v1`)** when `fpcalc` is absent. Store raw 32-bit sub-fingerprints in SQLite (`audio_fingerprints`) with strict per-algorithm isolation (`algorithm` column — cross-algorithm comparison is blocked and reported transparently), mask silent patches (`rms < 1.5e-3`) to zero to prevent Chromaprint silence bias-hash collisions, and match locally via a 3-band 16-bit inverted index + offset-delta histogramming + vectorized sliding-window Hamming BER verification. Keep AcoustID external lookup strictly optional, disabled by default (M9).
 
 ---
 

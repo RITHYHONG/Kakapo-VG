@@ -50,14 +50,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install FFmpeg (macOS)
+      - name: Install FFmpeg & Chromaprint (macOS)
         if: runner.os == 'macOS'
-        run: brew install ffmpeg
+        run: brew install ffmpeg chromaprint
 
-      - name: Install FFmpeg (Windows)
+      - name: Install FFmpeg & Chromaprint (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: choco install ffmpeg -y --no-progress
+        run: |
+          choco install ffmpeg -y --no-progress
+          choco install chromaprint -y --no-progress || Write-Warning "Chromaprint optional install skipped; fallback engine remains covered."
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v5

@@ -78,11 +78,20 @@ export function DashboardView() {
             subtext={
               stats.index_health === "corrupted"
                 ? "Index corrupted — rebuild in Library"
-                : stats.total_reference_videos === 0
-                  ? "Add clips to compare against"
-                  : stats.indexed_reference_count > 0
-                    ? `${stats.indexed_reference_count} indexed · ${stats.indexed_vector_count} vectors`
-                    : "Ready for local indexing"
+                : stats.total_reference_videos === 0 && stats.total_reference_audio === 0
+                  ? "Add clips or audio to compare against"
+                  : [
+                      stats.indexed_reference_count > 0
+                        ? `${stats.indexed_reference_count} indexed · ${stats.indexed_vector_count} vectors`
+                        : stats.total_reference_videos > 0
+                          ? "Ready for local indexing"
+                          : null,
+                      stats.indexed_audio_count > 0
+                        ? `${stats.indexed_audio_count} audio ${stats.indexed_audio_count === 1 ? "ref" : "refs"}`
+                        : null,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")
             }
           />
           <SummaryCell

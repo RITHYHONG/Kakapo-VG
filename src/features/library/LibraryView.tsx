@@ -8,10 +8,12 @@ import {
   FolderOpen,
   LayoutGrid,
   List,
+  Music,
   RefreshCw,
   Search,
   Trash2,
 } from "lucide-react";
+import { AudioLibraryTab } from "@/features/library/AudioLibraryTab";
 import { CollectionsDialog } from "@/features/library/CollectionsDialog";
 import { IndexHealthBar } from "@/features/library/IndexHealthBar";
 import { ErrorBanner } from "@/components/ui/ErrorBanner";
@@ -134,6 +136,8 @@ export function LibraryView() {
   const desktopRuntime = getBridge().isDesktopRuntime();
   const setActiveSection = useAppStore((s) => s.setActiveSection);
   const selectVideo = useAppStore((s) => s.selectVideo);
+  const libraryTab = useAppStore((s) => s.libraryTab);
+  const setLibraryTab = useAppStore((s) => s.setLibraryTab);
   const viewMode = useAppStore((s) => s.libraryViewMode);
   const setViewMode = useAppStore((s) => s.setLibraryViewMode);
   const search = useAppStore((s) => s.librarySearch);
@@ -257,7 +261,54 @@ export function LibraryView() {
 
   return (
     <div className="space-y-5">
-      <IndexHealthBar onOpenModelSettings={() => setActiveSection("settings")} />
+      {/* Videos | Audio Tracks Tab Switcher */}
+      <div
+        role="tablist"
+        aria-label="Reference library media type"
+        className="inline-flex items-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5 select-none"
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected={libraryTab === "videos"}
+          onClick={() => setLibraryTab("videos")}
+          className={cn(
+            "inline-flex items-center gap-1.5 rounded px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer",
+            libraryTab === "videos"
+              ? "bg-[var(--nav-active-bg)] text-[var(--text-primary)]"
+              : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]",
+          )}
+        >
+          <Film className="h-3.5 w-3.5" aria-hidden="true" />
+          Videos
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={libraryTab === "audio"}
+          onClick={() => setLibraryTab("audio")}
+          className={cn(
+            "inline-flex items-center gap-1.5 rounded px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer",
+            libraryTab === "audio"
+              ? "bg-[var(--nav-active-bg)] text-[var(--text-primary)]"
+              : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]",
+          )}
+        >
+          <Music className="h-3.5 w-3.5" aria-hidden="true" />
+          Audio Tracks
+        </button>
+      </div>
+
+      {libraryTab === "audio" ? (
+        <AudioLibraryTab
+          collections={collections}
+          desktopRuntime={desktopRuntime}
+          onOpenCollections={() => setCollectionsOpen(true)}
+          onOpenVideo={(vid) => selectVideo(vid, true)}
+        />
+      ) : (
+        <>
+          <IndexHealthBar onOpenModelSettings={() => setActiveSection("settings")} />
 
       {/* Flat Inline Filter Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -629,6 +680,8 @@ export function LibraryView() {
             );
           })}
         </div>
+      )}
+        </>
       )}
 
       {/* Collections Manager Dialog */}

@@ -3,12 +3,17 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { z } from "zod";
 import {
+  AudioAssetListSchema,
+  AudioImportResultSchema,
+  AudioSearchSchema,
   BackupDataSchema,
+  CollectionAudioMembershipSchema,
   CollectionDeleteResultSchema,
   CollectionListSchema,
   CollectionMembershipSchema,
   CollectionSummarySchema,
   DashboardStatsSchema,
+  DeleteAudioAssetSchema,
   DiagnosticsSchema,
   ExtractedFrameListSchema,
   IndexBackupSchema,
@@ -32,12 +37,17 @@ import {
   VideoListSchema,
   VideoRecordSchema,
   envelopeSchema,
+  type AudioAssetList,
+  type AudioImportResult,
+  type AudioSearchResult,
   type BackupData,
+  type CollectionAudioMembership,
   type CollectionDeleteResult,
   type CollectionList,
   type CollectionMembership,
   type CollectionSummary,
   type DashboardStats,
+  type DeleteAudioAssetResult,
   type DiagnosticsData,
   type ExtractedFrameList,
   type ExtractionMode,
@@ -148,6 +158,27 @@ export interface LibrarySearchInput {
   max_pairs_per_video?: number;
 }
 
+export interface ImportAudioInput {
+  source_path: string;
+  display_name?: string;
+  collection_id?: string;
+  profile?: ProcessingProfile;
+}
+
+export interface AnalyzeVideoAudioInput {
+  video_id: string;
+  profile?: ProcessingProfile;
+  force?: boolean;
+}
+
+export interface SearchVideoAudioInput {
+  video_id: string;
+  collection_id?: string;
+  source_kind?: "all" | "standalone" | "video";
+  min_segment_seconds?: number;
+  max_results?: number;
+}
+
 export interface FileDropHandlers {
   onHoverChange?: (active: boolean) => void;
   onDropPaths: (paths: string[]) => void;
@@ -156,6 +187,7 @@ export interface FileDropHandlers {
 export interface KakapoVgBridge {
   isDesktopRuntime(): boolean;
   pickVideoFiles(): Promise<string[]>;
+  pickAudioFiles(): Promise<string[]>;
   pickModelFile(): Promise<string | null>;
   subscribeFileDrop(handlers: FileDropHandlers): Promise<() => void>;
   getSidecarStatus(): Promise<SidecarStatus>;
@@ -212,6 +244,24 @@ export interface KakapoVgBridge {
   rebuildIndex(input?: RebuildIndexInput): Promise<JobRecord>;
   indexReferenceVideo(input: IndexReferenceInput): Promise<JobRecord>;
   searchReferenceLibrary(input: LibrarySearchInput): Promise<LibrarySearchResult>;
+  importAudioReference(input: ImportAudioInput): Promise<AudioImportResult>;
+  listAudioAssets(params?: {
+    role?: VideoRole;
+    source_kind?: "all" | "standalone" | "video";
+    collection_id?: string;
+    search?: string;
+  }): Promise<AudioAssetList>;
+  deleteAudioAsset(audioAssetId: string): Promise<DeleteAudioAssetResult>;
+  addAudioToCollection(
+    collectionId: string,
+    audioAssetId: string,
+  ): Promise<CollectionAudioMembership>;
+  removeAudioFromCollection(
+    collectionId: string,
+    audioAssetId: string,
+  ): Promise<CollectionAudioMembership>;
+  analyzeVideoAudio(input: AnalyzeVideoAudioInput): Promise<JobRecord>;
+  searchVideoAudio(input: SearchVideoAudioInput): Promise<AudioSearchResult>;
 }
 
 function hasTauriRuntime(): boolean {
@@ -284,6 +334,23 @@ const defaultTauriBridge: KakapoVgBridge = {
         {
           name: "Video Files",
           extensions: ["mp4", "mov", "avi", "mkv", "webm", "m4v"],
+        },
+      ],
+    });
+    if (!selected) return [];
+    return Array.isArray(selected) ? selected : [selected];
+  },
+
+  async pickAudioFiles(): Promise<string[]> {
+    if (!hasTauriRuntime()) return [];
+    const selected = await openDialog({
+      multiple: true,
+      directory: false,
+      title: "Select Local Audio Reference Files",
+      filters: [
+        {
+          name: "Audio Files",
+          extensions: ["mp3", "wav", "flac", "m4a", "ogg", "aac", "opus", "wma"],
         },
       ],
     });
@@ -449,6 +516,29 @@ const defaultTauriBridge: KakapoVgBridge = {
     invokeEnvelope("index_reference_video", JobRecordSchema, { args: input }),
   searchReferenceLibrary: (input) =>
     invokeEnvelope("search_reference_library", LibrarySearchSchema, { args: input }),
+  importAudioReference: (input) =>
+    invokeEnvelope("import_audio_reference", AudioImportResultSchema, { args: input }),
+  listAudioAssets: (params) =>
+    invokeEnvelope("list_audio_assets", AudioAssetListSchema, {
+      role: params?.role ?? null,
+      sourceKind: params?.source_kind ?? null,
+      collectionId: params?.collection_id ?? null,
+      search: params?.search ?? null,
+    }),
+  deleteAudioAsset: (audioAssetId) =>
+    invokeEnvelope("delete_audio_asset", DeleteAudioAssetSchema, { audioAssetId }),
+  addAudioToCollection: (collectionId, audioAssetId) =>
+    invokeEnvelope("add_audio_to_collection", CollectionAudioMembershipSchema, {
+      args: { collection_id: collectionId, audio_asset_id: audioAssetId },
+    }),
+  removeAudioFromCollection: (collectionId, audioAssetId) =>
+    invokeEnvelope("remove_audio_from_collection", CollectionAudioMembershipSchema, {
+      args: { collection_id: collectionId, audio_asset_id: audioAssetId },
+    }),
+  analyzeVideoAudio: (input) =>
+    invokeEnvelope("analyze_video_audio", JobRecordSchema, { args: input }),
+  searchVideoAudio: (input) =>
+    invokeEnvelope("search_video_audio", AudioSearchSchema, { args: input }),
 };
 
 let activeBridge: KakapoVgBridge = defaultTauriBridge;

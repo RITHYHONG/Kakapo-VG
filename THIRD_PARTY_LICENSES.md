@@ -39,8 +39,8 @@ This document tracks licenses and redistribution obligations for all approved ru
 
 | Binary / Service | License / Terms | Distribution Obligation |
 |---|---|---|
-| **FFmpeg & FFprobe** | **LGPL v2.1+** (ONLY when built without `--enable-gpl` and `--enable-nonfree`) | **CRITICAL:** Dev host Homebrew FFmpeg `9.0.1` includes `--enable-gpl` (`libx264`/`libx265`) and MUST NEVER be bundled into releases. M10 installers MUST ship strictly LGPLv2.1+ binaries invoked as external subprocesses, include the LGPLv2.1 license text, allow user binary substitution, and host exact FFmpeg source archives + build flags. |
-| **Chromaprint (`libchromaprint` / `fpcalc`, M6)** | **LGPL v2.1+** (portions MIT) | Bundle only LGPL-compiled `fpcalc` (linked against LGPL FFmpeg or fed raw PCM via FFmpeg), ship LGPL notices, and preserve user replaceability. |
+| **FFmpeg & FFprobe** | **LGPL v2.1+** (ONLY when built without `--enable-gpl` and `--enable-nonfree`) | **CRITICAL:** Dev host Homebrew FFmpeg `9.1_1` includes `--enable-gpl` (`libx264`/`libx265`) and MUST NEVER be bundled into releases. M10 installers MUST ship strictly LGPLv2.1+ binaries invoked as external subprocesses, include the LGPLv2.1 license text, allow user binary substitution, and host exact FFmpeg source archives + build flags. |
+| **Chromaprint (`libchromaprint` / `fpcalc`, active M6)** | **LGPL v2.1+** (portions MIT) | Verified locally with Homebrew `fpcalc 1.6.2` invoked strictly as an external subprocess on ephemeral PCM WAVs (zero direct linking; transparent pure-NumPy fallback `chroma_subfp_v1` when absent). For M10 releases, bundle only LGPL-compiled `fpcalc`, ship LGPL notices, and preserve user replaceability. |
 | **AcoustID Public Web Service (M9, Optional)** | Free for non-commercial; **commercial use requires AcoustID OÜ agreement** | Never required for core offline matching. Disabled by default; if enabled in a commercial build, require valid commercial API arrangement or user-provided personal key with terms notice. |
 
 ---

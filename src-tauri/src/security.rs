@@ -69,6 +69,49 @@ pub fn validate_local_video_path(raw: &str) -> Result<PathBuf, KakapoVgError> {
     Ok(canonical)
 }
 
+/// Validate and canonicalize a local standalone audio file path before handing it to the sidecar.
+pub fn validate_local_audio_path(raw: &str) -> Result<PathBuf, KakapoVgError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(KakapoVgError::InvalidPath(
+            "Audio path cannot be empty.".to_string(),
+        ));
+    }
+    if trimmed.contains('\0') || trimmed.chars().any(|c| (c as u32) < 32) {
+        return Err(KakapoVgError::InvalidPath(
+            "Audio path contains disallowed control characters.".to_string(),
+        ));
+    }
+
+    let path = Path::new(trimmed);
+    if !path.is_absolute() {
+        return Err(KakapoVgError::InvalidPath(
+            "Audio path must be an absolute local path.".to_string(),
+        ));
+    }
+
+    let canonical = std::fs::canonicalize(path).map_err(|_| {
+        KakapoVgError::InvalidPath("Selected audio file does not exist.".to_string())
+    })?;
+
+    let metadata = std::fs::metadata(&canonical).map_err(|_| {
+        KakapoVgError::InvalidPath("Unable to read selected audio file metadata.".to_string())
+    })?;
+
+    if !metadata.is_file() {
+        return Err(KakapoVgError::InvalidPath(
+            "Selected audio path must point to a regular file.".to_string(),
+        ));
+    }
+    if metadata.len() == 0 {
+        return Err(KakapoVgError::InvalidPath(
+            "Selected audio file is empty (0 bytes).".to_string(),
+        ));
+    }
+
+    Ok(canonical)
+}
+
 const MAX_MODEL_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Validate and canonicalize an air-gapped local `.onnx` vision model file path.
@@ -158,6 +201,9 @@ mod tests {
         assert!(validate_local_video_path("").is_err());
         assert!(validate_local_video_path("relative/video.mp4").is_err());
         assert!(validate_local_video_path("/tmp/bad\0video.mp4").is_err());
+        assert!(validate_local_audio_path("").is_err());
+        assert!(validate_local_audio_path("relative/track.mp3").is_err());
+        assert!(validate_local_audio_path("/tmp/bad\0track.mp3").is_err());
     }
 
     #[test]

@@ -65,6 +65,48 @@ def validate_import_video_path(raw_path: str) -> Path:
     return resolved
 
 
+def validate_import_audio_path(raw_path: str) -> Path:
+    """Validate and canonicalize an imported standalone local audio file path.
+
+    Rules match video validation: absolute, existing regular non-empty readable file,
+    with no control characters; actual audio stream verification runs via FFprobe.
+    """
+    if not raw_path or not raw_path.strip():
+        raise PathSecurityError("INVALID_PATH", "Audio file path must not be empty.")
+
+    if "\x00" in raw_path or any(ord(ch) < 32 for ch in raw_path):
+        raise PathSecurityError(
+            "INVALID_PATH", "Audio file path contains disallowed control characters."
+        )
+
+    candidate = Path(raw_path).expanduser()
+    if not candidate.is_absolute():
+        raise PathSecurityError("INVALID_PATH", "Audio file path must be an absolute local path.")
+
+    try:
+        resolved = candidate.resolve(strict=True)
+    except (FileNotFoundError, OSError) as exc:
+        raise PathSecurityError("FILE_NOT_FOUND", "Selected audio file does not exist.") from exc
+
+    try:
+        file_stat = resolved.stat()
+    except OSError as exc:
+        raise PathSecurityError(
+            "FILE_UNREADABLE", "Unable to inspect selected audio file."
+        ) from exc
+
+    if not stat.S_ISREG(file_stat.st_mode):
+        raise PathSecurityError("INVALID_PATH", "Selected path must be a regular file.")
+
+    if file_stat.st_size <= 0:
+        raise PathSecurityError("EMPTY_FILE", "Selected audio file is empty (0 bytes).")
+
+    if not os.access(resolved, os.R_OK):
+        raise PathSecurityError("FILE_UNREADABLE", "Selected audio file cannot be read.")
+
+    return resolved
+
+
 def validate_import_model_path(raw_path: str) -> Path:
     """Validate and canonicalize an air-gapped local ONNX model file path."""
     if not raw_path or not raw_path.strip():

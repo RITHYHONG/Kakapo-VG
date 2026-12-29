@@ -95,6 +95,9 @@ export const VideoRecordSchema = z.object({
   embedding_count: z.number().int().default(0),
   embedded_model_key: z.string().nullable().optional(),
   indexed_model_version_id: z.string().nullable().optional(),
+  audio_asset_id: z.string().nullable().optional(),
+  audio_fingerprint_count: z.number().int().default(0),
+  audio_algorithm: z.string().nullable().optional(),
   collections: z.array(CollectionRefSchema).default([]),
 });
 export type VideoRecord = z.infer<typeof VideoRecordSchema>;
@@ -167,6 +170,8 @@ export const DashboardStatsSchema = z.object({
   active_index_count: z.number().int(),
   indexed_reference_count: z.number().int().default(0),
   indexed_vector_count: z.number().int().default(0),
+  total_reference_audio: z.number().int().default(0),
+  indexed_audio_count: z.number().int().default(0),
   recent_jobs: z.array(JobRecordSchema),
   recent_videos: z.array(VideoRecordSchema),
 });
@@ -424,6 +429,7 @@ export const CollectionSummarySchema = z.object({
   name: z.string(),
   description: z.string().nullable().optional(),
   video_count: z.number().int().default(0),
+  audio_count: z.number().int().default(0),
   created_at: z.string(),
   updated_at: z.string(),
 });
@@ -539,6 +545,107 @@ export const LibrarySearchSchema = z.object({
   limitations: z.array(z.string()).default([]),
 });
 export type LibrarySearchResult = z.infer<typeof LibrarySearchSchema>;
+
+export const AudioSourceKindSchema = z.enum(["standalone", "video"]);
+export type AudioSourceKind = z.infer<typeof AudioSourceKindSchema>;
+
+export const AudioAssetSchema = z.object({
+  id: z.string(),
+  video_id: z.string().nullable().optional(),
+  video_display_name: z.string().nullable().optional(),
+  role: VideoRoleSchema,
+  source_kind: AudioSourceKindSchema,
+  display_name: z.string(),
+  source_path: z.string(),
+  duration_seconds: z.number().nullable().optional(),
+  sample_rate: z.number().int().default(11025),
+  channels: z.number().int().default(1),
+  sha256_checksum: z.string(),
+  duplicate_count: z.number().int().default(0),
+  algorithm: z.string().nullable().optional(),
+  subfingerprint_count: z.number().int().default(0),
+  fingerprint_created_at: z.string().nullable().optional(),
+  collections: z.array(CollectionRefSchema).default([]),
+  created_at: z.string(),
+});
+export type AudioAssetRecord = z.infer<typeof AudioAssetSchema>;
+
+export const AudioImportResultSchema = z.object({
+  audio: AudioAssetSchema,
+  job: JobRecordSchema,
+  exact_duplicate_of_audio_ids: z.array(z.string()).default([]),
+});
+export type AudioImportResult = z.infer<typeof AudioImportResultSchema>;
+
+export const AudioAssetListSchema = z.object({
+  items: z.array(AudioAssetSchema),
+  total: z.number().int(),
+  fpcalc_available: z.boolean().default(false),
+  active_algorithm: z.string(),
+  standalone_count: z.number().int().default(0),
+  video_audio_count: z.number().int().default(0),
+});
+export type AudioAssetList = z.infer<typeof AudioAssetListSchema>;
+
+export const DeleteAudioAssetSchema = z.object({
+  deleted_audio_asset_id: z.string(),
+  source_file_preserved: z.boolean(),
+});
+export type DeleteAudioAssetResult = z.infer<typeof DeleteAudioAssetSchema>;
+
+export const CollectionAudioMembershipSchema = z.object({
+  collection_id: z.string(),
+  audio_asset_id: z.string(),
+  member: z.boolean(),
+});
+export type CollectionAudioMembership = z.infer<typeof CollectionAudioMembershipSchema>;
+
+export const AudioMatchSegmentSchema = z.object({
+  query_start_sec: z.number(),
+  query_end_sec: z.number(),
+  ref_start_sec: z.number(),
+  ref_end_sec: z.number(),
+  matched_duration_sec: z.number(),
+  subfingerprint_count: z.number().int(),
+  mean_bit_similarity: z.number(),
+  bit_error_rate: z.number(),
+  peak_bit_similarity: z.number(),
+  classification: z.string(),
+});
+export type AudioMatchSegment = z.infer<typeof AudioMatchSegmentSchema>;
+
+export const AudioReferenceMatchSchema = z.object({
+  reference_audio_asset_id: z.string(),
+  reference_video_id: z.string().nullable().optional(),
+  reference_display_name: z.string(),
+  reference_source_kind: z.string(),
+  algorithm: z.string(),
+  exact_sha256_match: z.boolean(),
+  best_similarity: z.number(),
+  total_matched_duration_sec: z.number(),
+  query_coverage_ratio: z.number(),
+  match_classification: z.string(),
+  segments: z.array(AudioMatchSegmentSchema).default([]),
+});
+export type AudioReferenceMatch = z.infer<typeof AudioReferenceMatchSchema>;
+
+export const AudioSearchSchema = z.object({
+  query_video_id: z.string(),
+  query_video_name: z.string(),
+  query_audio_asset_id: z.string(),
+  query_algorithm: z.string(),
+  query_duration_seconds: z.number(),
+  query_subfingerprint_count: z.number().int(),
+  collection_id: z.string().nullable().optional(),
+  collection_name: z.string().nullable().optional(),
+  references_searched: z.number().int(),
+  standalone_references_searched: z.number().int(),
+  video_references_searched: z.number().int(),
+  skipped_incompatible_algorithm_count: z.number().int().default(0),
+  matches: z.array(AudioReferenceMatchSchema).default([]),
+  limitations: z.array(z.string()).default([]),
+});
+export type AudioSearchResult = z.infer<typeof AudioSearchSchema>;
 
 export function envelopeSchema<T extends z.ZodTypeAny>(dataSchema: T) {
   return z.object({

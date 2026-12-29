@@ -190,6 +190,9 @@ class VideoRecordDTO(BaseModel):
     embedding_count: int = 0
     embedded_model_key: str | None = None
     indexed_model_version_id: str | None = None
+    audio_asset_id: str | None = None
+    audio_fingerprint_count: int = 0
+    audio_algorithm: str | None = None
     collections: list[CollectionRefDTO] = Field(default_factory=list)
 
 
@@ -261,6 +264,8 @@ class DashboardStatsData(BaseModel):
     active_index_count: int
     indexed_reference_count: int = 0
     indexed_vector_count: int = 0
+    total_reference_audio: int = 0
+    indexed_audio_count: int = 0
     recent_jobs: list[JobRecordDTO]
     recent_videos: list[VideoRecordDTO]
 
@@ -520,6 +525,7 @@ class CollectionSummaryDTO(BaseModel):
     name: str
     description: str | None = None
     video_count: int = 0
+    audio_count: int = 0
     created_at: str
     updated_at: str
 
@@ -673,5 +679,127 @@ class LibrarySearchData(BaseModel):
     limitations: list[str] = Field(default_factory=list)
 
 
+class AudioImportRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    source_path: str = Field(min_length=1, max_length=4096)
+    display_name: str | None = Field(default=None, max_length=255)
+    collection_id: str | None = Field(default=None, max_length=64)
+    profile: ProcessingProfile = ProcessingProfile.BALANCED
+
+
+class AudioAssetDTO(BaseModel):
+    id: str
+    video_id: str | None = None
+    video_display_name: str | None = None
+    role: VideoRole
+    source_kind: str  # "standalone" | "video"
+    display_name: str
+    source_path: str
+    duration_seconds: float | None = None
+    sample_rate: int = 11025
+    channels: int = 1
+    sha256_checksum: str
+    duplicate_count: int = 0
+    algorithm: str | None = None
+    subfingerprint_count: int = 0
+    fingerprint_created_at: str | None = None
+    collections: list[CollectionRefDTO] = Field(default_factory=list)
+    created_at: str
+
+
+class AudioImportData(BaseModel):
+    audio: AudioAssetDTO
+    job: JobRecordDTO
+    exact_duplicate_of_audio_ids: list[str] = Field(default_factory=list)
+
+
+class AudioAssetListData(BaseModel):
+    items: list[AudioAssetDTO]
+    total: int
+    fpcalc_available: bool = False
+    active_algorithm: str
+    standalone_count: int = 0
+    video_audio_count: int = 0
+
+
+class DeleteAudioAssetData(BaseModel):
+    deleted_audio_asset_id: str
+    source_file_preserved: bool = True
+
+
+class CollectionAudioRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    audio_asset_id: str = Field(min_length=1, max_length=64)
+
+
+class CollectionAudioMembershipData(BaseModel):
+    collection_id: str
+    audio_asset_id: str
+    member: bool
+
+
+class AnalyzeVideoAudioRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    profile: ProcessingProfile | None = None
+    force: bool = False
+
+
+class SearchVideoAudioRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    collection_id: str | None = Field(default=None, max_length=64)
+    source_kind: str | None = Field(default=None, pattern="^(all|standalone|video)$")
+    min_segment_seconds: float = Field(default=2.0, ge=1.0, le=30.0)
+    max_results: int = Field(default=20, ge=1, le=50)
+
+
+class AudioMatchSegmentDTO(BaseModel):
+    query_start_sec: float
+    query_end_sec: float
+    ref_start_sec: float
+    ref_end_sec: float
+    matched_duration_sec: float
+    subfingerprint_count: int
+    mean_bit_similarity: float
+    bit_error_rate: float
+    peak_bit_similarity: float
+    classification: str
+
+
+class AudioReferenceMatchDTO(BaseModel):
+    reference_audio_asset_id: str
+    reference_video_id: str | None = None
+    reference_display_name: str
+    reference_source_kind: str
+    algorithm: str
+    exact_sha256_match: bool
+    best_similarity: float
+    total_matched_duration_sec: float
+    query_coverage_ratio: float
+    match_classification: str
+    segments: list[AudioMatchSegmentDTO] = Field(default_factory=list)
+
+
+class AudioSearchData(BaseModel):
+    query_video_id: str
+    query_video_name: str
+    query_audio_asset_id: str
+    query_algorithm: str
+    query_duration_seconds: float
+    query_subfingerprint_count: int
+    collection_id: str | None = None
+    collection_name: str | None = None
+    references_searched: int
+    standalone_references_searched: int
+    video_references_searched: int
+    skipped_incompatible_algorithm_count: int = 0
+    matches: list[AudioReferenceMatchDTO] = Field(default_factory=list)
+    limitations: list[str] = Field(default_factory=list)
+
+
 VideoImportData.model_rebuild()
+AudioImportData.model_rebuild()
 RetryJobData.model_rebuild()

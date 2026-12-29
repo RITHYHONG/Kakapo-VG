@@ -126,7 +126,7 @@ def test_sidecar_subprocess_auth_persistence_and_crash_recovery(
                 headers={TOKEN_HEADER: token3},
             )
             assert diag.status_code == 200
-            assert diag.json()["data"]["schema_revision"] == "0001_initial_schema"
+            assert diag.json()["data"]["schema_revision"] == "0002_collection_audio_assets"
             client.post(f"{base3}/v1/system/shutdown", headers={TOKEN_HEADER: token3})
         assert proc3.wait(timeout=10.0) == 0
     finally:

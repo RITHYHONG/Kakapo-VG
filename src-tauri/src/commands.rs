@@ -7,7 +7,9 @@ use tauri::State;
 
 use crate::error::{CommandErrorPayload, KakapoVgError};
 use crate::ipc::EngineClient;
-use crate::security::{validate_local_model_path, validate_local_video_path};
+use crate::security::{
+    validate_local_audio_path, validate_local_model_path, validate_local_video_path,
+};
 use crate::sidecar::{SidecarManager, SidecarStatus};
 
 pub struct AppState {
@@ -116,6 +118,36 @@ pub struct LibrarySearchArgs {
     pub top_k_per_frame: Option<u32>,
     pub max_results: Option<u32>,
     pub max_pairs_per_video: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ImportAudioArgs {
+    pub source_path: String,
+    pub display_name: Option<String>,
+    pub collection_id: Option<String>,
+    pub profile: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CollectionAudioArgs {
+    pub collection_id: String,
+    pub audio_asset_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AnalyzeVideoAudioArgs {
+    pub video_id: String,
+    pub profile: Option<String>,
+    pub force: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SearchVideoAudioArgs {
+    pub video_id: String,
+    pub collection_id: Option<String>,
+    pub source_kind: Option<String>,
+    pub min_segment_seconds: Option<f64>,
+    pub max_results: Option<u32>,
 }
 
 fn validate_identifier(id: &str, label: &str) -> Result<(), CommandErrorPayload> {
@@ -897,6 +929,192 @@ pub async fn search_reference_library(
         &state,
         Method::POST,
         "/v1/library/search",
+        Some(Value::Object(body)),
+        Duration::from_secs(60),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn import_audio_reference(
+    state: State<'_, AppState>,
+    args: ImportAudioArgs,
+) -> Result<Value, CommandErrorPayload> {
+    let canonical =
+        validate_local_audio_path(&args.source_path).map_err(CommandErrorPayload::from)?;
+    let mut body = serde_json::Map::new();
+    body.insert(
+        "source_path".to_string(),
+        json!(canonical.to_string_lossy().to_string()),
+    );
+    if let Some(name) = args.display_name {
+        body.insert("display_name".to_string(), json!(name));
+    }
+    if let Some(cid) = args.collection_id.filter(|v| !v.trim().is_empty()) {
+        validate_identifier(&cid, "collection")?;
+        body.insert("collection_id".to_string(), json!(cid));
+    }
+    if let Some(profile) = args.profile {
+        body.insert("profile".to_string(), json!(profile));
+    }
+
+    forward_to_engine(
+        &state,
+        Method::POST,
+        "/v1/audio/import",
+        Some(Value::Object(body)),
+        Duration::from_secs(180),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn list_audio_assets(
+    state: State<'_, AppState>,
+    role: Option<String>,
+    source_kind: Option<String>,
+    collection_id: Option<String>,
+    search: Option<String>,
+) -> Result<Value, CommandErrorPayload> {
+    let mut query_parts: Vec<String> = Vec::new();
+    if let Some(r) = role.filter(|v| v == "query" || v == "reference") {
+        query_parts.push(format!("role={r}"));
+    }
+    if let Some(sk) = source_kind.filter(|v| v == "all" || v == "standalone" || v == "video") {
+        query_parts.push(format!("source_kind={sk}"));
+    }
+    if let Some(cid) = collection_id.filter(|v| !v.trim().is_empty()) {
+        validate_identifier(&cid, "collection")?;
+        query_parts.push(format!("collection_id={cid}"));
+    }
+    if let Some(s) = search.filter(|v| !v.trim().is_empty()) {
+        let encoded: String = s
+            .bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    (b as char).to_string()
+                }
+                _ => format!("%{b:02X}"),
+            })
+            .collect();
+        query_parts.push(format!("search={encoded}"));
+    }
+    let path = if query_parts.is_empty() {
+        "/v1/audio".to_string()
+    } else {
+        format!("/v1/audio?{}", query_parts.join("&"))
+    };
+    forward_to_engine(&state, Method::GET, &path, None, Duration::from_secs(10)).await
+}
+
+#[tauri::command]
+pub async fn delete_audio_asset(
+    state: State<'_, AppState>,
+    audio_asset_id: String,
+) -> Result<Value, CommandErrorPayload> {
+    validate_identifier(&audio_asset_id, "audio asset")?;
+    forward_to_engine(
+        &state,
+        Method::DELETE,
+        &format!("/v1/audio/{audio_asset_id}"),
+        None,
+        Duration::from_secs(10),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn add_audio_to_collection(
+    state: State<'_, AppState>,
+    args: CollectionAudioArgs,
+) -> Result<Value, CommandErrorPayload> {
+    validate_identifier(&args.collection_id, "collection")?;
+    validate_identifier(&args.audio_asset_id, "audio asset")?;
+    forward_to_engine(
+        &state,
+        Method::POST,
+        &format!("/v1/collections/{}/audio", args.collection_id),
+        Some(json!({ "audio_asset_id": args.audio_asset_id })),
+        Duration::from_secs(10),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn remove_audio_from_collection(
+    state: State<'_, AppState>,
+    args: CollectionAudioArgs,
+) -> Result<Value, CommandErrorPayload> {
+    validate_identifier(&args.collection_id, "collection")?;
+    validate_identifier(&args.audio_asset_id, "audio asset")?;
+    forward_to_engine(
+        &state,
+        Method::DELETE,
+        &format!(
+            "/v1/collections/{}/audio/{}",
+            args.collection_id, args.audio_asset_id
+        ),
+        None,
+        Duration::from_secs(10),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn analyze_video_audio(
+    state: State<'_, AppState>,
+    args: AnalyzeVideoAudioArgs,
+) -> Result<Value, CommandErrorPayload> {
+    validate_identifier(&args.video_id, "video")?;
+    let mut body = serde_json::Map::new();
+    if let Some(profile) = args.profile {
+        body.insert("profile".to_string(), json!(profile));
+    }
+    if let Some(force) = args.force {
+        body.insert("force".to_string(), json!(force));
+    }
+    forward_to_engine(
+        &state,
+        Method::POST,
+        &format!("/v1/videos/{}/analyze-audio", args.video_id),
+        Some(Value::Object(body)),
+        Duration::from_secs(15),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn search_video_audio(
+    state: State<'_, AppState>,
+    args: SearchVideoAudioArgs,
+) -> Result<Value, CommandErrorPayload> {
+    validate_identifier(&args.video_id, "video")?;
+    let mut body = serde_json::Map::new();
+    if let Some(cid) = args.collection_id.filter(|v| !v.trim().is_empty()) {
+        validate_identifier(&cid, "collection")?;
+        body.insert("collection_id".to_string(), json!(cid));
+    }
+    if let Some(sk) = args
+        .source_kind
+        .filter(|v| v == "all" || v == "standalone" || v == "video")
+    {
+        body.insert("source_kind".to_string(), json!(sk));
+    }
+    if let Some(min_sec) = args.min_segment_seconds {
+        if min_sec.is_finite() {
+            body.insert(
+                "min_segment_seconds".to_string(),
+                json!(min_sec.clamp(1.0, 30.0)),
+            );
+        }
+    }
+    if let Some(max_res) = args.max_results {
+        body.insert("max_results".to_string(), json!(max_res.clamp(1, 50)));
+    }
+    forward_to_engine(
+        &state,
+        Method::POST,
+        &format!("/v1/videos/{}/search-audio", args.video_id),
         Some(Value::Object(body)),
         Duration::from_secs(60),
     )
