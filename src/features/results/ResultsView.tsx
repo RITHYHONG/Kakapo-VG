@@ -759,10 +759,10 @@ export function ResultsView() {
                   </dd>
                 </div>
                 {video.embedded_model_key ? (
-                  <div className="flex items-center justify-between gap-2 py-2.5">
+                  <div className="space-y-1 py-2.5">
                     <dt className="text-[var(--text-secondary)]">Embedding model</dt>
                     <dd
-                      className="font-mono-data truncate text-right text-[11px] text-[var(--text-primary)]"
+                      className="font-mono-data break-words text-[11px] leading-snug text-[var(--text-primary)]"
                       title={video.embedded_model_key}
                     >
                       {video.embedded_model_key}
