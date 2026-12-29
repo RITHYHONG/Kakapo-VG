@@ -45,8 +45,8 @@ git pull --ff-only origin main
 git tag -a v1.0.0 -m "Kakapo VG v1.0.0"
 git push origin v1.0.0
 ```
-GitHub Actions `.github/workflows/release.yml` automatically builds, tests, conditionally signs/notarizes, merges `SHA256SUMS.txt`, and publishes the GitHub Release attaching:
-- `Kakapo VG_1.0.0_aarch64.dmg` (macOS Apple Silicon)
+GitHub Actions `.github/workflows/release.yml` automatically builds, tests, conditionally signs/notarizes, merges `SHA256SUMS.txt`, and creates a **Draft GitHub Release** (`--draft`) for final maintainer review attaching:
+- `Kakapo_VG_1.0.0_aarch64.dmg` (macOS Apple Silicon)
 - `Kakapo VG_1.0.0_x64_en-US.msi` & `Kakapo VG_1.0.0_x64-setup.exe` (Windows x64)
 - `SBOM-cyclonedx-macos-arm64.json` & `SBOM-cyclonedx-windows-x64.json`
 - `THIRD_PARTY_NOTICES.txt`
