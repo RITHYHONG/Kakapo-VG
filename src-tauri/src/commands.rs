@@ -7,7 +7,7 @@ use tauri::State;
 
 use crate::error::{CommandErrorPayload, KakapoVgError};
 use crate::ipc::EngineClient;
-use crate::security::validate_local_video_path;
+use crate::security::{validate_local_model_path, validate_local_video_path};
 use crate::sidecar::{SidecarManager, SidecarStatus};
 
 pub struct AppState {
@@ -50,6 +50,28 @@ pub struct StorageCleanupArgs {
     pub clean_temp: Option<bool>,
     pub clean_previews: Option<bool>,
     pub clean_orphan_artifacts: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ImportModelArgs {
+    pub model_version_id: String,
+    pub source_path: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EmbedVideoArgs {
+    pub video_id: String,
+    pub model_version_id: Option<String>,
+    pub profile: Option<String>,
+    pub recompute_fingerprints: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CompareVideosArgs {
+    pub query_video_id: String,
+    pub target_video_id: String,
+    pub model_version_id: Option<String>,
+    pub max_pairs: Option<u32>,
 }
 
 fn validate_identifier(id: &str, label: &str) -> Result<(), CommandErrorPayload> {
@@ -476,6 +498,150 @@ pub async fn cleanup_storage(
         "/v1/storage/cleanup",
         Some(body),
         Duration::from_secs(30),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn list_models(state: State<'_, AppState>) -> Result<Value, CommandErrorPayload> {
+    forward_to_engine(&state, Method::GET, "/v1/models", None, Duration::from_secs(10)).await
+}
+
+#[tauri::command]
+pub async fn download_model(
+    state: State<'_, AppState>,
+    model_version_id: String,
+) -> Result<Value, CommandErrorPayload> {
+    validate_identifier(&model_version_id, "model version")?;
+    forward_to_engine(
+        &state,
+        Method::POST,
+        &format!("/v1/models/{model_version_id}/download"),
+        None,
+        Duration::from_secs(15),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn cancel_model_download(
+    state: State<'_, AppState>,
+    model_version_id: String,
+) -> Result<Value, CommandErrorPayload> {
+    validate_identifier(&model_version_id, "model version")?;
+    forward_to_engine(
+        &state,
+        Method::POST,
+        &format!("/v1/models/{model_version_id}/cancel"),
+        None,
+        Duration::from_secs(10),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn import_model_file(
+    state: State<'_, AppState>,
+    args: ImportModelArgs,
+) -> Result<Value, CommandErrorPayload> {
+    validate_identifier(&args.model_version_id, "model version")?;
+    let canonical =
+        validate_local_model_path(&args.source_path).map_err(CommandErrorPayload::from)?;
+    let body = json!({
+        "source_path": canonical.to_string_lossy(),
+    });
+    forward_to_engine(
+        &state,
+        Method::POST,
+        &format!("/v1/models/{}/import", args.model_version_id),
+        Some(body),
+        Duration::from_secs(120),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn activate_model(
+    state: State<'_, AppState>,
+    model_version_id: String,
+) -> Result<Value, CommandErrorPayload> {
+    validate_identifier(&model_version_id, "model version")?;
+    forward_to_engine(
+        &state,
+        Method::POST,
+        &format!("/v1/models/{model_version_id}/activate"),
+        None,
+        Duration::from_secs(10),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn delete_model(
+    state: State<'_, AppState>,
+    model_version_id: String,
+) -> Result<Value, CommandErrorPayload> {
+    validate_identifier(&model_version_id, "model version")?;
+    forward_to_engine(
+        &state,
+        Method::DELETE,
+        &format!("/v1/models/{model_version_id}"),
+        None,
+        Duration::from_secs(15),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn embed_video_frames(
+    state: State<'_, AppState>,
+    args: EmbedVideoArgs,
+) -> Result<Value, CommandErrorPayload> {
+    validate_identifier(&args.video_id, "video")?;
+    let mut body = serde_json::Map::new();
+    if let Some(mv_id) = args.model_version_id {
+        validate_identifier(&mv_id, "model version")?;
+        body.insert("model_version_id".to_string(), json!(mv_id));
+    }
+    if let Some(profile) = args.profile {
+        body.insert("profile".to_string(), json!(profile));
+    }
+    if let Some(recompute) = args.recompute_fingerprints {
+        body.insert("recompute_fingerprints".to_string(), json!(recompute));
+    }
+    forward_to_engine(
+        &state,
+        Method::POST,
+        &format!("/v1/videos/{}/embed", args.video_id),
+        Some(Value::Object(body)),
+        Duration::from_secs(15),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn compare_videos(
+    state: State<'_, AppState>,
+    args: CompareVideosArgs,
+) -> Result<Value, CommandErrorPayload> {
+    validate_identifier(&args.query_video_id, "query video")?;
+    validate_identifier(&args.target_video_id, "target video")?;
+    let mut body = serde_json::Map::new();
+    body.insert("query_video_id".to_string(), json!(args.query_video_id));
+    body.insert("target_video_id".to_string(), json!(args.target_video_id));
+    if let Some(mv_id) = args.model_version_id {
+        validate_identifier(&mv_id, "model version")?;
+        body.insert("model_version_id".to_string(), json!(mv_id));
+    }
+    if let Some(max_pairs) = args.max_pairs {
+        body.insert("max_pairs".to_string(), json!(max_pairs.clamp(1, 100)));
+    }
+    forward_to_engine(
+        &state,
+        Method::POST,
+        "/v1/videos/compare",
+        Some(Value::Object(body)),
+        Duration::from_secs(60),
     )
     .await
 }

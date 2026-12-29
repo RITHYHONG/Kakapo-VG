@@ -19,7 +19,8 @@ This document tracks licenses and redistribution obligations for all approved ru
 | NumPy (`numpy==2.5.5`, active M3) | Python | BSD-3-Clause | Permitted | Installed in `engine/uv.lock`; include notices |
 | OpenCV (`opencv-python-headless==4.14.0.94`, active M3) | Python | Apache-2.0 | Permitted | Non-free contrib modules excluded; GUI `opencv-python` excluded via `tool.uv.exclude-dependencies` |
 | PySceneDetect (`scenedetect==0.7.4`, active M3) | Python | BSD-3-Clause | Permitted | Installed in `engine/uv.lock`; retain copyright notice & disclaimer |
-| ONNX Runtime / `onnxruntime-directml` (M4) | Python / C++ | MIT | Permitted | Include license notices |
+| ONNX Runtime (`onnxruntime==1.32.0` / `onnxruntime-directml==1.24.4`, active M4) | Python / C++ | MIT | Permitted | Installed in `engine/uv.lock` with platform markers; telemetry disabled via `disable_telemetry_events()` |
+| HTTPX (`httpx`, active M4) | Python | BSD-3-Clause | Permitted | Runtime streaming HTTPS model downloads only (explicit user action, host allowlisted) |
 | USearch (`usearch`, M5) | Python / C++ | Apache-2.0 | Permitted | Retain Apache 2.0 notice |
 
 ---
@@ -28,8 +29,8 @@ This document tracks licenses and redistribution obligations for all approved ru
 
 | Model | Role | License | Commercial Use | Kakapo VG Decision |
 |---|---|---|---|---|
-| **OpenCLIP `ViT-B-32` (`laion2b_s34b_b79k`)** | Primary vision-only ONNX encoder (512-dim) | **MIT** | **Permitted** | **APPROVED** (Default Eco/Balanced) |
-| **Google `siglip-base-patch16-224`** | Optional high-accuracy vision-only ONNX encoder (768-dim) | **Apache-2.0** | **Permitted** (with Apache 2.0 notices) | **APPROVED** (Optional Performance) |
+| **Google `siglip-base-patch16-224` (`onnx_int8` ~90 MB & `onnx_fp16` ~178 MB)** | Recommended Eco/Balanced vision-only ONNX encoder (768-dim) | **Apache-2.0** | **Permitted** (with Apache 2.0 notices) | **ACTIVE (M4)** — SHA-256 pinned in `model_manager.py`, opt-in download or local `.onnx` import |
+| **OpenCLIP `ViT-B-32` (`laion2b_s34b_b79k`, `onnx_fp32` ~335 MB)** | Full-precision vision-only ONNX baseline (512-dim) | **MIT** | **Permitted** | **ACTIVE (M4)** — SHA-256 pinned in `model_manager.py`, opt-in download or local `.onnx` import |
 | **Apple MobileCLIP official weights** | Evaluated candidate | **Apple ML Research Model TOU (Research-Only)** | **PROHIBITED** | **REJECTED** — do NOT download or bundle |
 
 ---

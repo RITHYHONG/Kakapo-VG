@@ -17,6 +17,8 @@ from kakapo_vg_engine.contracts.schemas import (
     JobEventDTO,
     JobRecordDTO,
     JobStatus,
+    ModelDownloadProgressDTO,
+    ModelVersionDTO,
     ProcessingProfile,
     SceneDTO,
     VideoMetadataDTO,
@@ -27,8 +29,12 @@ from kakapo_vg_engine.contracts.schemas import (
 from kakapo_vg_engine.db.models import (
     ApplicationSetting,
     ExtractedFrame,
+    FrameEmbedding,
+    FrameFingerprint,
     IndexVersion,
     Match,
+    ModelRegistry,
+    ModelVersion,
     ScanJob,
     Scene,
     Video,
@@ -42,6 +48,9 @@ from kakapo_vg_engine.media.ffmpeg import (
 )
 from kakapo_vg_engine.media.ffprobe import ProbedMediaInfo
 from kakapo_vg_engine.media.scene_detect import DetectedSceneInfo
+from kakapo_vg_engine.vision.embedder import ComputedFrameEmbedding
+from kakapo_vg_engine.vision.model_manager import ModelCatalogEntry, ModelDownloadState
+from kakapo_vg_engine.vision.perceptual import ComputedFrameFingerprint
 
 ALLOWED_SETTING_KEYS: frozenset[str] = frozenset(DEFAULT_SETTINGS.keys())
 
@@ -136,6 +145,9 @@ def _to_video_dto(
     has_preview_proxy: bool = False,
     extracted_frame_count: int = 0,
     scene_count: int = 0,
+    fingerprint_count: int = 0,
+    embedding_count: int = 0,
+    embedded_model_key: str | None = None,
 ) -> VideoRecordDTO:
     meta = video.video_metadata
     native_supported = (
@@ -172,6 +184,9 @@ def _to_video_dto(
         native_preview_supported=native_supported,
         extracted_frame_count=extracted_frame_count,
         scene_count=scene_count,
+        fingerprint_count=fingerprint_count,
+        embedding_count=embedding_count,
+        embedded_model_key=embedded_model_key,
     )
 
 
@@ -193,9 +208,17 @@ def _to_frame_dto(frame: ExtractedFrame) -> ExtractedFrameDTO:
 
 def _video_enrichment_maps(
     session: Session, video_ids: list[str]
-) -> tuple[set[str], set[str], dict[str, int], dict[str, int]]:
+) -> tuple[
+    set[str],
+    set[str],
+    dict[str, int],
+    dict[str, int],
+    dict[str, int],
+    dict[str, int],
+    dict[str, str],
+]:
     if not video_ids:
-        return set(), set(), {}, {}
+        return set(), set(), {}, {}, {}, {}, {}
     asset_rows = session.execute(
         select(VideoAsset.video_id, VideoAsset.asset_type).where(
             VideoAsset.video_id.in_(video_ids),
@@ -226,7 +249,55 @@ def _video_enrichment_maps(
             .group_by(Scene.video_id)
         ).all()
     }
-    return thumb_ids, proxy_ids, frame_counts, scene_counts
+    fp_counts = {
+        vid: int(cnt)
+        for vid, cnt in session.execute(
+            select(ExtractedFrame.video_id, func.count(FrameFingerprint.id))
+            .join(FrameFingerprint, FrameFingerprint.frame_id == ExtractedFrame.id)
+            .where(ExtractedFrame.video_id.in_(video_ids))
+            .group_by(ExtractedFrame.video_id)
+        ).all()
+    }
+
+    active_setting = session.get(ApplicationSetting, "processing.active_visual_model")
+    active_model_ver_id: str | None = (
+        json.loads(active_setting.value_json) if active_setting is not None else None
+    )
+
+    emb_rows = session.execute(
+        select(
+            ExtractedFrame.video_id,
+            FrameEmbedding.model_version_id,
+            ModelRegistry.model_key,
+            ModelVersion.format,
+            func.count(FrameEmbedding.id),
+        )
+        .join(FrameEmbedding, FrameEmbedding.frame_id == ExtractedFrame.id)
+        .join(ModelVersion, ModelVersion.id == FrameEmbedding.model_version_id)
+        .join(ModelRegistry, ModelRegistry.id == ModelVersion.model_id)
+        .where(ExtractedFrame.video_id.in_(video_ids))
+        .group_by(
+            ExtractedFrame.video_id,
+            FrameEmbedding.model_version_id,
+            ModelRegistry.model_key,
+            ModelVersion.format,
+        )
+    ).all()
+
+    emb_counts: dict[str, int] = {}
+    emb_model_keys: dict[str, str] = {}
+    emb_is_active: set[str] = set()
+    for vid, mv_id, mkey, mfmt, cnt in emb_rows:
+        label = f"{mkey} ({mfmt})"
+        if vid not in emb_counts or (
+            active_model_ver_id and mv_id == active_model_ver_id
+        ) or (vid not in emb_is_active and int(cnt) > emb_counts[vid]):
+            emb_counts[vid] = int(cnt)
+            emb_model_keys[vid] = label
+            if active_model_ver_id and mv_id == active_model_ver_id:
+                emb_is_active.add(vid)
+
+    return thumb_ids, proxy_ids, frame_counts, scene_counts, fp_counts, emb_counts, emb_model_keys
 
 
 def to_job_dto(
@@ -382,9 +453,15 @@ def list_videos(
         ).all()
     )
     dup_map = _duplicate_counts_by_sha(session, [v.sha256_checksum for v in rows])
-    thumb_ids, proxy_ids, frame_counts, scene_counts = _video_enrichment_maps(
-        session, [v.id for v in rows]
-    )
+    (
+        thumb_ids,
+        proxy_ids,
+        frame_counts,
+        scene_counts,
+        fp_counts,
+        emb_counts,
+        emb_model_keys,
+    ) = _video_enrichment_maps(session, [v.id for v in rows])
     items = [
         _to_video_dto(
             v,
@@ -393,6 +470,9 @@ def list_videos(
             has_preview_proxy=v.id in proxy_ids,
             extracted_frame_count=frame_counts.get(v.id, 0),
             scene_count=scene_counts.get(v.id, 0),
+            fingerprint_count=fp_counts.get(v.id, 0),
+            embedding_count=emb_counts.get(v.id, 0),
+            embedded_model_key=emb_model_keys.get(v.id),
         )
         for v in rows
     ]
@@ -414,7 +494,15 @@ def get_video(session: Session, video_id: str) -> VideoRecordDTO | None:
         )
         or 0
     )
-    thumb_ids, proxy_ids, frame_counts, scene_counts = _video_enrichment_maps(session, [video.id])
+    (
+        thumb_ids,
+        proxy_ids,
+        frame_counts,
+        scene_counts,
+        fp_counts,
+        emb_counts,
+        emb_model_keys,
+    ) = _video_enrichment_maps(session, [video.id])
     return _to_video_dto(
         video,
         duplicate_count=dup_count,
@@ -422,6 +510,9 @@ def get_video(session: Session, video_id: str) -> VideoRecordDTO | None:
         has_preview_proxy=video.id in proxy_ids,
         extracted_frame_count=frame_counts.get(video.id, 0),
         scene_count=scene_counts.get(video.id, 0),
+        fingerprint_count=fp_counts.get(video.id, 0),
+        embedding_count=emb_counts.get(video.id, 0),
+        embedded_model_key=emb_model_keys.get(video.id),
     )
 
 
@@ -617,6 +708,216 @@ def list_extracted_frames(
 
 def get_extracted_frame(session: Session, frame_id: str) -> ExtractedFrame | None:
     return session.get(ExtractedFrame, frame_id)
+
+
+def upsert_frame_fingerprints(
+    session: Session,
+    fingerprints: list[ComputedFrameFingerprint],
+) -> int:
+    """Atomically upsert perceptual fingerprints for extracted frames."""
+    if not fingerprints:
+        return 0
+    now = utc_now_iso()
+    frame_ids = [fp.frame_id for fp in fingerprints]
+    session.execute(
+        delete(FrameFingerprint).where(FrameFingerprint.frame_id.in_(frame_ids))
+    )
+    for fp in fingerprints:
+        session.add(
+            FrameFingerprint(
+                id=str(uuid.uuid4()),
+                frame_id=fp.frame_id,
+                phash_hex=fp.phash_hex,
+                dhash_hex=fp.dhash_hex,
+                color_hist_blob=fp.color_hist_blob,
+                algorithm_version=fp.algorithm_version,
+                created_at=now,
+            )
+        )
+    session.commit()
+    return len(fingerprints)
+
+
+def replace_video_embeddings(
+    session: Session,
+    *,
+    video_id: str,
+    model_version_id: str,
+    embeddings: list[ComputedFrameEmbedding],
+) -> int:
+    """Atomically replace frame_embeddings for a video under a specific model_version_id."""
+    now = utc_now_iso()
+    frame_ids_subq = select(ExtractedFrame.id).where(ExtractedFrame.video_id == video_id)
+    session.execute(
+        delete(FrameEmbedding).where(
+            FrameEmbedding.frame_id.in_(frame_ids_subq),
+            FrameEmbedding.model_version_id == model_version_id,
+        )
+    )
+    for emb in embeddings:
+        session.add(
+            FrameEmbedding(
+                id=str(uuid.uuid4()),
+                frame_id=emb.frame_id,
+                model_version_id=emb.model_version_id,
+                index_version_id=None,
+                vector_key=emb.vector_key,
+                embedding_dim=emb.embedding_dim,
+                dtype=emb.dtype,
+                storage_relative_path=emb.storage_relative_path,
+                storage_offset_bytes=emb.storage_offset_bytes,
+                l2_norm=emb.l2_norm,
+                created_at=now,
+            )
+        )
+    video = session.get(Video, video_id)
+    if video is not None:
+        video.updated_at = now
+    session.commit()
+    return len(embeddings)
+
+
+def list_video_frames_with_fingerprints(
+    session: Session, video_id: str
+) -> list[tuple[ExtractedFrame, FrameFingerprint | None]]:
+    """Return ordered extracted frames for a video with optional perceptual fingerprints."""
+    rows = session.execute(
+        select(ExtractedFrame, FrameFingerprint)
+        .outerjoin(FrameFingerprint, FrameFingerprint.frame_id == ExtractedFrame.id)
+        .where(ExtractedFrame.video_id == video_id)
+        .order_by(ExtractedFrame.frame_index.asc())
+    ).all()
+    return [(frame, fp) for frame, fp in rows]
+
+
+def list_video_embeddings_for_model(
+    session: Session, video_id: str, model_version_id: str
+) -> list[tuple[str, int, int, str]]:
+    """Return (frame_id, embedding_dim, storage_offset_bytes, storage_relative_path) rows."""
+    rows = session.execute(
+        select(
+            FrameEmbedding.frame_id,
+            FrameEmbedding.embedding_dim,
+            FrameEmbedding.storage_offset_bytes,
+            FrameEmbedding.storage_relative_path,
+        )
+        .join(ExtractedFrame, ExtractedFrame.id == FrameEmbedding.frame_id)
+        .where(
+            ExtractedFrame.video_id == video_id,
+            FrameEmbedding.model_version_id == model_version_id,
+        )
+        .order_by(ExtractedFrame.frame_index.asc())
+    ).all()
+    return [(str(fid), int(dim), int(off), str(rel)) for fid, dim, off, rel in rows]
+
+
+def find_shared_embedding_model_version(
+    session: Session,
+    query_video_id: str,
+    target_video_id: str,
+    *,
+    preferred_model_version_id: str | None = None,
+) -> tuple[ModelVersion, ModelRegistry] | None:
+    """Find a model_version_id for which BOTH videos have persisted embeddings."""
+    q_models = set(
+        session.scalars(
+            select(FrameEmbedding.model_version_id)
+            .join(ExtractedFrame, ExtractedFrame.id == FrameEmbedding.frame_id)
+            .where(ExtractedFrame.video_id == query_video_id)
+            .distinct()
+        ).all()
+    )
+    if not q_models:
+        return None
+    t_models = set(
+        session.scalars(
+            select(FrameEmbedding.model_version_id)
+            .join(ExtractedFrame, ExtractedFrame.id == FrameEmbedding.frame_id)
+            .where(ExtractedFrame.video_id == target_video_id)
+            .distinct()
+        ).all()
+    )
+    shared = q_models & t_models
+    if not shared:
+        return None
+
+    chosen_id: str | None = None
+    if preferred_model_version_id and preferred_model_version_id in shared:
+        chosen_id = preferred_model_version_id
+    else:
+        active_setting = session.get(ApplicationSetting, "processing.active_visual_model")
+        active_id = (
+            json.loads(active_setting.value_json) if active_setting is not None else None
+        )
+        if isinstance(active_id, str) and active_id in shared:
+            chosen_id = active_id
+        else:
+            chosen_id = sorted(shared)[0]
+
+    ver = session.get(ModelVersion, chosen_id)
+    if ver is None:
+        return None
+    reg = session.get(ModelRegistry, ver.model_id)
+    if reg is None:
+        return None
+    return ver, reg
+
+
+def list_model_versions(
+    session: Session,
+    *,
+    catalog_lookup: dict[tuple[str, str, str], ModelCatalogEntry],
+    download_states: dict[str, ModelDownloadState | None],
+) -> tuple[list[ModelVersionDTO], str | None]:
+    active_setting = session.get(ApplicationSetting, "processing.active_visual_model")
+    raw_active = json.loads(active_setting.value_json) if active_setting is not None else None
+    active_id = str(raw_active) if isinstance(raw_active, str) and raw_active.strip() else None
+
+    rows = session.execute(
+        select(ModelVersion, ModelRegistry)
+        .join(ModelRegistry, ModelRegistry.id == ModelVersion.model_id)
+        .order_by(ModelVersion.file_size_bytes.asc(), ModelRegistry.model_key.asc())
+    ).all()
+
+    items: list[ModelVersionDTO] = []
+    for ver, reg in rows:
+        entry = catalog_lookup.get((reg.model_key, ver.version_tag, ver.format))
+        dl = download_states.get(ver.id)
+        dl_dto = (
+            ModelDownloadProgressDTO(
+                status=dl.status,
+                bytes_downloaded=dl.bytes_downloaded,
+                total_bytes=dl.total_bytes,
+                progress_percent=dl.progress_percent,
+                error_message=dl.error_message,
+            )
+            if dl is not None
+            else None
+        )
+        items.append(
+            ModelVersionDTO(
+                id=ver.id,
+                model_id=reg.id,
+                model_key=reg.model_key,
+                display_name=reg.display_name,
+                modality=reg.modality,
+                license_spdx=reg.license_spdx,
+                commercial_allowed=bool(reg.commercial_allowed),
+                embedding_dim=reg.embedding_dim,
+                description=entry.description if entry is not None else reg.description,
+                version_tag=ver.version_tag,
+                format=ver.format,
+                file_size_bytes=ver.file_size_bytes,
+                expected_sha256=ver.expected_sha256,
+                verified_sha256=ver.verified_sha256,
+                install_status=ver.install_status,
+                is_active=ver.id == active_id and ver.install_status == "installed",
+                recommended=entry.recommended if entry is not None else False,
+                download_progress=dl_dto,
+                created_at=ver.created_at,
+            )
+        )
+    return items, active_id
 
 
 def delete_video(session: Session, video_id: str) -> bool:

@@ -10,6 +10,7 @@ import stat
 from pathlib import Path
 
 _SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{8,64}$")
+_MAX_MODEL_FILE_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB safety cap for local ONNX import
 
 
 class PathSecurityError(ValueError):
@@ -60,6 +61,95 @@ def validate_import_video_path(raw_path: str) -> Path:
 
     if not os.access(resolved, os.R_OK):
         raise PathSecurityError("FILE_UNREADABLE", "Selected file cannot be read.")
+
+    return resolved
+
+
+def validate_import_model_path(raw_path: str) -> Path:
+    """Validate and canonicalize an air-gapped local ONNX model file path."""
+    if not raw_path or not raw_path.strip():
+        raise PathSecurityError("INVALID_PATH", "Model file path must not be empty.")
+
+    if "\x00" in raw_path or any(ord(ch) < 32 for ch in raw_path):
+        raise PathSecurityError(
+            "INVALID_PATH", "Model file path contains disallowed control characters."
+        )
+
+    candidate = Path(raw_path).expanduser()
+    if not candidate.is_absolute():
+        raise PathSecurityError("INVALID_PATH", "Model file path must be an absolute local path.")
+
+    if candidate.suffix.lower() != ".onnx":
+        raise PathSecurityError(
+            "INVALID_MODEL_FORMAT", "Only verified .onnx vision model files can be imported."
+        )
+
+    try:
+        resolved = candidate.resolve(strict=True)
+    except (FileNotFoundError, OSError) as exc:
+        raise PathSecurityError("FILE_NOT_FOUND", "Selected model file does not exist.") from exc
+
+    if resolved.suffix.lower() != ".onnx":
+        raise PathSecurityError(
+            "INVALID_MODEL_FORMAT", "Resolved model file must use the .onnx extension."
+        )
+
+    try:
+        file_stat = resolved.stat()
+    except OSError as exc:
+        raise PathSecurityError(
+            "FILE_UNREADABLE", "Unable to inspect selected model file."
+        ) from exc
+
+    if not stat.S_ISREG(file_stat.st_mode):
+        raise PathSecurityError("INVALID_PATH", "Selected model path must be a regular file.")
+
+    if file_stat.st_size <= 0:
+        raise PathSecurityError("EMPTY_FILE", "Selected model file is empty (0 bytes).")
+
+    if file_stat.st_size > _MAX_MODEL_FILE_BYTES:
+        raise PathSecurityError(
+            "MODEL_TOO_LARGE", "Selected model file exceeds the 2 GiB local import safety limit."
+        )
+
+    if not os.access(resolved, os.R_OK):
+        raise PathSecurityError("FILE_UNREADABLE", "Selected model file cannot be read.")
+
+    return resolved
+
+
+def resolve_confined_model_path(
+    models_root: Path,
+    relative_path: str,
+    *,
+    must_exist: bool = True,
+) -> Path:
+    """Resolve a relative model path and guarantee it cannot escape models_root."""
+    if not relative_path or "\x00" in relative_path or any(ord(ch) < 32 for ch in relative_path):
+        raise PathSecurityError("INVALID_PATH", "Model path contains invalid characters.")
+
+    normalized = relative_path.replace("\\", "/").strip()
+    if normalized.startswith("/") or re.match(r"^[a-zA-Z]:", normalized):
+        raise PathSecurityError("PATH_TRAVERSAL", "Model path must be relative.")
+
+    resolved_root = models_root.resolve()
+    candidate = resolved_root / normalized
+    try:
+        resolved = candidate.resolve(strict=must_exist)
+    except (FileNotFoundError, OSError) as exc:
+        raise PathSecurityError("FILE_NOT_FOUND", "Model file does not exist.") from exc
+
+    try:
+        resolved.relative_to(resolved_root)
+    except ValueError as exc:
+        raise PathSecurityError(
+            "PATH_TRAVERSAL", "Model path escapes configured models directory."
+        ) from exc
+
+    if must_exist:
+        file_stat = resolved.stat()
+        if not stat.S_ISREG(file_stat.st_mode):
+            raise PathSecurityError("INVALID_PATH", "Model path must point to a regular file.")
 
     return resolved
 
@@ -166,7 +256,7 @@ def cleanup_video_artifacts(artifacts_root: Path, video_id: str) -> int:
 
     resolved_root = artifacts_root.resolve()
     removed = 0
-    for category in ("thumbnails", "frames", "previews"):
+    for category in ("thumbnails", "frames", "previews", "embeddings"):
         target = (resolved_root / category / video_id).resolve()
         try:
             target.relative_to(resolved_root)

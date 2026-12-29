@@ -12,7 +12,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from kakapo_vg_engine import __version__
@@ -21,18 +21,27 @@ from kakapo_vg_engine.contracts.schemas import (
     ApiEnvelope,
     ApiError,
     BackupData,
+    CompareVideosRequest,
+    ComparisonSummaryDTO,
     DashboardStatsData,
     DeleteVideoData,
     DetectScenesRequest,
     DiagnosticsData,
+    EmbedVideoRequest,
     EventLevel,
     ExtractedFrameListData,
     ExtractFramesRequest,
+    FrameMatchPairDTO,
     HealthData,
     JobListData,
     JobRecordDTO,
     JobStatus,
     JobType,
+    ModelCancelData,
+    ModelDeleteData,
+    ModelImportRequest,
+    ModelListData,
+    ModelVersionDTO,
     ProcessingProfile,
     ResolvedMediaData,
     RetryJobData,
@@ -43,6 +52,7 @@ from kakapo_vg_engine.contracts.schemas import (
     StorageCleanupData,
     StorageCleanupRequest,
     StorageSummaryData,
+    VideoComparisonData,
     VideoImportData,
     VideoImportRequest,
     VideoListData,
@@ -52,7 +62,7 @@ from kakapo_vg_engine.contracts.schemas import (
 )
 from kakapo_vg_engine.db import repository
 from kakapo_vg_engine.db.engine import backup_sqlite_database
-from kakapo_vg_engine.db.models import ScanJob, Video
+from kakapo_vg_engine.db.models import ModelVersion, ScanJob, Video
 from kakapo_vg_engine.jobs.lifecycle import JobManager
 from kakapo_vg_engine.jobs.worker import BackgroundJobWorker
 from kakapo_vg_engine.media.ffmpeg import MediaProcessingError, generate_video_thumbnail
@@ -68,6 +78,10 @@ from kakapo_vg_engine.security.paths import (
     resolve_confined_artifact_path,
     validate_import_video_path,
 )
+from kakapo_vg_engine.vision.embedder import OnnxVisualEmbedder, load_video_embedding_matrix
+from kakapo_vg_engine.vision.model_manager import ModelManager, ModelManagerError
+from kakapo_vg_engine.vision.perceptual import compute_frame_fingerprint
+from kakapo_vg_engine.vision.similarity import FrameVisualInput, compare_video_frames
 
 _STREAM_MIME_BY_EXT: dict[str, str] = {
     ".mp4": "video/mp4",
@@ -361,10 +375,37 @@ def create_router(
     session_factory: sessionmaker[Session],
     job_manager: JobManager,
     job_worker: BackgroundJobWorker,
+    model_manager: ModelManager,
+    embedder: OnnxVisualEmbedder,
     recovered_job_count: int,
     shutdown_callback: Any | None = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/v1")
+
+    def _build_model_list(session: Session) -> ModelListData:
+        hw = detect_hardware(config.ffmpeg_bin, config.ffprobe_bin)
+        ver_ids = [
+            row_id
+            for (row_id,) in session.execute(select(ModelVersion.id)).all()
+        ]
+        dl_states = {vid: model_manager.get_download_state(vid) for vid in ver_ids}
+        items, active_id = repository.list_model_versions(
+            session,
+            catalog_lookup=model_manager._catalog_by_triplet,
+            download_states=dl_states,
+        )
+        return ModelListData(
+            items=items,
+            active_model_version_id=active_id,
+            onnxruntime_installed=bool(hw.get("onnxruntime_installed", False)),
+            available_execution_providers=list(
+                hw.get("available_execution_providers", ["CPUExecutionProvider"])
+            ),
+        )
+
+    def _find_model_dto(session: Session, model_version_id: str) -> ModelVersionDTO | None:
+        listing = _build_model_list(session)
+        return next((item for item in listing.items if item.id == model_version_id), None)
 
     @router.get("/health")
     def health(request: Request) -> dict[str, Any]:
@@ -681,6 +722,359 @@ def create_router(
         job_worker.enqueue_preview_proxy(job_dto.id)
         return _ok(request, "video.preview_proxy", job_dto)
 
+    @router.post("/videos/{video_id}/embed")
+    def embed_video(
+        request: Request,
+        video_id: str,
+        payload: EmbedVideoRequest | None = None,
+    ) -> Any:
+        _, corr_id = _request_ids(request)
+        req = payload or EmbedVideoRequest()
+
+        with session_factory() as session:
+            video = session.get(Video, video_id)
+            if video is None:
+                return _fail(
+                    request,
+                    "video.embed",
+                    status_code=404,
+                    code="VIDEO_NOT_FOUND",
+                    message="Requested video record does not exist.",
+                )
+            settings, _ = repository.get_settings(session)
+            profile = req.profile or ProcessingProfile(
+                str(settings.get("processing.profile", ProcessingProfile.BALANCED.value))
+            )
+            job_type = (
+                JobType.INDEX_REFERENCE
+                if video.role == VideoRole.REFERENCE.value
+                else JobType.ANALYZE_VIDEO
+            )
+            job = job_manager.create_job(
+                session,
+                job_type=job_type,
+                profile=profile,
+                correlation_id=corr_id,
+                video_id=video_id,
+                config={
+                    "task": "embed_video",
+                    "video_id": video_id,
+                    "model_version_id": req.model_version_id,
+                    "recompute_fingerprints": req.recompute_fingerprints,
+                },
+                initial_message="Queued local perceptual fingerprinting and visual AI embeddings.",
+            )
+            job_dto = repository.get_job_with_events(session, job.id)
+            assert job_dto is not None
+
+        job_worker.enqueue_embed_video(job_dto.id)
+        return _ok(request, "video.embed", job_dto)
+
+    @router.post("/videos/compare")
+    def compare_videos(request: Request, payload: CompareVideosRequest) -> Any:
+        if payload.query_video_id == payload.target_video_id:
+            return _fail(
+                request,
+                "video.compare",
+                status_code=400,
+                code="SAME_VIDEO_COMPARISON",
+                message="Select two different local videos to compare visually.",
+            )
+
+        with session_factory() as session:
+            query_video = session.get(Video, payload.query_video_id)
+            target_video = session.get(Video, payload.target_video_id)
+            if query_video is None or target_video is None:
+                return _fail(
+                    request,
+                    "video.compare",
+                    status_code=404,
+                    code="VIDEO_NOT_FOUND",
+                    message="One or both selected videos no longer exist.",
+                )
+
+            query_rows = repository.list_video_frames_with_fingerprints(
+                session, payload.query_video_id
+            )
+            target_rows = repository.list_video_frames_with_fingerprints(
+                session, payload.target_video_id
+            )
+
+            # Lazily compute & persist missing perceptual fingerprints for pre-M4 frames
+            missing_fps = []
+            for frame, existing_fp in [*query_rows, *target_rows]:
+                if existing_fp is None:
+                    try:
+                        img_path = resolve_confined_artifact_path(
+                            config.artifacts_dir, frame.relative_path, must_exist=True
+                        )
+                        missing_fps.append(compute_frame_fingerprint(frame.id, img_path))
+                    except (PathSecurityError, ValueError):
+                        continue
+            if missing_fps:
+                repository.upsert_frame_fingerprints(session, missing_fps)
+                query_rows = repository.list_video_frames_with_fingerprints(
+                    session, payload.query_video_id
+                )
+                target_rows = repository.list_video_frames_with_fingerprints(
+                    session, payload.target_video_id
+                )
+
+            query_inputs = [
+                FrameVisualInput(
+                    frame_id=frame.id,
+                    frame_index=frame.frame_index,
+                    timestamp_sec=frame.timestamp_sec,
+                    sha256_checksum=frame.sha256_checksum,
+                    phash_hex=fp.phash_hex if fp else None,
+                    dhash_hex=fp.dhash_hex if fp else None,
+                    color_hist_blob=fp.color_hist_blob if fp else None,
+                )
+                for frame, fp in query_rows
+            ]
+            target_inputs = [
+                FrameVisualInput(
+                    frame_id=frame.id,
+                    frame_index=frame.frame_index,
+                    timestamp_sec=frame.timestamp_sec,
+                    sha256_checksum=frame.sha256_checksum,
+                    phash_hex=fp.phash_hex if fp else None,
+                    dhash_hex=fp.dhash_hex if fp else None,
+                    color_hist_blob=fp.color_hist_blob if fp else None,
+                )
+                for frame, fp in target_rows
+            ]
+
+            shared_model = repository.find_shared_embedding_model_version(
+                session,
+                payload.query_video_id,
+                payload.target_video_id,
+                preferred_model_version_id=payload.model_version_id,
+            )
+            query_embs = None
+            target_embs = None
+            emb_model_key: str | None = None
+            emb_model_tag: str | None = None
+            emb_model_fmt: str | None = None
+
+            if shared_model is not None:
+                mv, reg = shared_model
+                q_emb_rows = repository.list_video_embeddings_for_model(
+                    session, payload.query_video_id, mv.id
+                )
+                t_emb_rows = repository.list_video_embeddings_for_model(
+                    session, payload.target_video_id, mv.id
+                )
+                try:
+                    query_embs = load_video_embedding_matrix(
+                        artifacts_dir=config.artifacts_dir,
+                        embedding_rows=q_emb_rows,
+                    )
+                    target_embs = load_video_embedding_matrix(
+                        artifacts_dir=config.artifacts_dir,
+                        embedding_rows=t_emb_rows,
+                    )
+                    emb_status = (
+                        "used"
+                        if query_embs[1].size > 0 and target_embs[1].size > 0
+                        else "unavailable_missing_embeddings"
+                    )
+                    emb_model_key = reg.model_key
+                    emb_model_tag = mv.version_tag
+                    emb_model_fmt = mv.format
+                except PathSecurityError:
+                    emb_status = "unavailable_missing_embeddings"
+            else:
+                has_installed = (
+                    model_manager.resolve_active_installed_model(session) is not None
+                )
+                emb_status = (
+                    "unavailable_missing_embeddings" if has_installed else "unavailable_no_model"
+                )
+
+            exact_file = query_video.sha256_checksum == target_video.sha256_checksum
+            query_name = query_video.display_name
+            target_name = target_video.display_name
+
+        comparison = compare_video_frames(
+            exact_file_match=exact_file,
+            query_frames=query_inputs,
+            target_frames=target_inputs,
+            query_embeddings=query_embs,
+            target_embeddings=target_embs,
+            embedding_layer_status=emb_status,
+            embedding_model_key=emb_model_key,
+            embedding_model_version_tag=emb_model_tag,
+            embedding_model_format=emb_model_fmt,
+            max_pairs=payload.max_pairs,
+        )
+
+        dto = VideoComparisonData(
+            query_video_id=payload.query_video_id,
+            query_video_name=query_name,
+            target_video_id=payload.target_video_id,
+            target_video_name=target_name,
+            summary=ComparisonSummaryDTO(
+                exact_file_match=comparison.summary.exact_file_match,
+                exact_frame_match_count=comparison.summary.exact_frame_match_count,
+                notable_pair_count=comparison.summary.notable_pair_count,
+                strong_visual_pair_count=comparison.summary.strong_visual_pair_count,
+                query_frame_count=comparison.summary.query_frame_count,
+                target_frame_count=comparison.summary.target_frame_count,
+                max_phash_similarity=comparison.summary.max_phash_similarity,
+                max_dhash_similarity=comparison.summary.max_dhash_similarity,
+                max_color_hist_similarity=comparison.summary.max_color_hist_similarity,
+                max_clip_cosine=comparison.summary.max_clip_cosine,
+            ),
+            pairs=[
+                FrameMatchPairDTO(
+                    query_frame_id=p.query_frame_id,
+                    query_frame_index=p.query_frame_index,
+                    query_timestamp_sec=p.query_timestamp_sec,
+                    target_frame_id=p.target_frame_id,
+                    target_frame_index=p.target_frame_index,
+                    target_timestamp_sec=p.target_timestamp_sec,
+                    exact_frame_match=p.exact_frame_match,
+                    phash_hamming=p.phash_hamming,
+                    phash_similarity=p.phash_similarity,
+                    dhash_hamming=p.dhash_hamming,
+                    dhash_similarity=p.dhash_similarity,
+                    color_hist_similarity=p.color_hist_similarity,
+                    clip_cosine=p.clip_cosine,
+                    signals=p.signals,
+                )
+                for p in comparison.pairs
+            ],
+            perceptual_algorithm_version=comparison.perceptual_algorithm_version,
+            embedding_layer_status=comparison.embedding_layer_status,
+            embedding_model_key=comparison.embedding_model_key,
+            embedding_model_version_tag=comparison.embedding_model_version_tag,
+            embedding_model_format=comparison.embedding_model_format,
+            limitations=comparison.limitations,
+        )
+        return _ok(request, "video.compare", dto)
+
+    @router.get("/models")
+    def list_models(request: Request) -> dict[str, Any]:
+        with session_factory() as session:
+            listing = _build_model_list(session)
+        return _ok(request, "models.list", listing)
+
+    @router.post("/models/{model_version_id}/download")
+    def download_model(request: Request, model_version_id: str) -> Any:
+        try:
+            model_manager.start_download(model_version_id)
+        except ModelManagerError as exc:
+            status = 404 if exc.code == "MODEL_NOT_FOUND" else 400
+            return _fail(
+                request,
+                "models.download",
+                status_code=status,
+                code=exc.code,
+                message=exc.message,
+                retryable=exc.retryable,
+            )
+        with session_factory() as session:
+            dto = _find_model_dto(session, model_version_id)
+        if dto is None:
+            return _fail(
+                request,
+                "models.download",
+                status_code=404,
+                code="MODEL_NOT_FOUND",
+                message="Requested model version does not exist.",
+            )
+        return _ok(request, "models.download", dto)
+
+    @router.post("/models/{model_version_id}/cancel")
+    def cancel_model_download(request: Request, model_version_id: str) -> Any:
+        cancelled = model_manager.cancel_download(model_version_id)
+        return _ok(
+            request,
+            "models.cancel",
+            ModelCancelData(model_version_id=model_version_id, cancelled=cancelled),
+        )
+
+    @router.post("/models/{model_version_id}/import")
+    def import_model_file(
+        request: Request, model_version_id: str, payload: ModelImportRequest
+    ) -> Any:
+        try:
+            model_manager.import_local_model(model_version_id, payload.source_path)
+        except PathSecurityError as exc:
+            status = 404 if exc.code == "FILE_NOT_FOUND" else 400
+            return _fail(
+                request,
+                "models.import",
+                status_code=status,
+                code=exc.code,
+                message=exc.message,
+                retryable=False,
+            )
+        except ModelManagerError as exc:
+            status = (
+                404
+                if exc.code == "MODEL_NOT_FOUND"
+                else (422 if exc.code == "MODEL_CHECKSUM_MISMATCH" else 400)
+            )
+            return _fail(
+                request,
+                "models.import",
+                status_code=status,
+                code=exc.code,
+                message=exc.message,
+                retryable=exc.retryable,
+            )
+        with session_factory() as session:
+            dto = _find_model_dto(session, model_version_id)
+        if dto is None:
+            return _fail(
+                request,
+                "models.import",
+                status_code=404,
+                code="MODEL_NOT_FOUND",
+                message="Requested model version does not exist.",
+            )
+        return _ok(request, "models.import", dto)
+
+    @router.post("/models/{model_version_id}/activate")
+    def activate_model(request: Request, model_version_id: str) -> Any:
+        try:
+            model_manager.activate_model(model_version_id)
+        except ModelManagerError as exc:
+            status = 404 if exc.code == "MODEL_NOT_FOUND" else 409
+            return _fail(
+                request,
+                "models.activate",
+                status_code=status,
+                code=exc.code,
+                message=exc.message,
+                retryable=exc.retryable,
+            )
+        with session_factory() as session:
+            listing = _build_model_list(session)
+        return _ok(request, "models.activate", listing)
+
+    @router.delete("/models/{model_version_id}")
+    def delete_model(request: Request, model_version_id: str) -> Any:
+        try:
+            freed = model_manager.delete_model_weights(model_version_id)
+        except ModelManagerError as exc:
+            status = 404 if exc.code == "MODEL_NOT_FOUND" else 400
+            return _fail(
+                request,
+                "models.delete",
+                status_code=status,
+                code=exc.code,
+                message=exc.message,
+                retryable=exc.retryable,
+            )
+        return _ok(
+            request,
+            "models.delete",
+            ModelDeleteData(deleted_model_version_id=model_version_id, freed_bytes=freed),
+        )
+
     @router.get("/media/resolve/{kind}/{item_id}")
     def resolve_media(request: Request, kind: str, item_id: str) -> Any:
         """Internal authenticated descriptor lookup for Rust's kakapomedia:// protocol."""
@@ -885,7 +1279,7 @@ def create_router(
             task = str(cfg.get("task") or "import_metadata")
             profile = ProcessingProfile(original.profile)
 
-            if task in {"extract_frames", "detect_scenes", "preview_proxy"}:
+            if task in {"extract_frames", "detect_scenes", "preview_proxy", "embed_video"}:
                 video_id = str(cfg.get("video_id") or original.video_id or "")
                 video_dto = repository.get_video(session, video_id) if video_id else None
                 if video_dto is None:
@@ -896,15 +1290,13 @@ def create_router(
                         code="VIDEO_NOT_FOUND",
                         message="Original video record no longer exists and cannot be retried.",
                     )
-                retry_msg = (
-                    "Retrying local shot boundary detection."
-                    if task == "detect_scenes"
-                    else (
-                        "Retrying local keyframe extraction."
-                        if task == "extract_frames"
-                        else "Retrying local preview proxy generation."
-                    )
-                )
+                retry_msg_map = {
+                    "detect_scenes": "Retrying local shot boundary detection.",
+                    "extract_frames": "Retrying local keyframe extraction.",
+                    "preview_proxy": "Retrying local preview proxy generation.",
+                    "embed_video": "Retrying local visual AI embedding generation.",
+                }
+                retry_msg = retry_msg_map[task]
                 new_job = job_manager.create_job(
                     session,
                     job_type=JobType(original.job_type),
@@ -922,6 +1314,8 @@ def create_router(
                     job_worker.enqueue_detect_scenes(new_job_dto.id)
                 elif task == "extract_frames":
                     job_worker.enqueue_extract_frames(new_job_dto.id)
+                elif task == "embed_video":
+                    job_worker.enqueue_embed_video(new_job_dto.id)
                 else:
                     job_worker.enqueue_preview_proxy(new_job_dto.id)
 
@@ -1019,6 +1413,8 @@ def create_router(
     @router.post("/system/shutdown")
     def shutdown(request: Request) -> dict[str, Any]:
         cancelled = job_manager.cancel_all_active_jobs(reason="Graceful engine shutdown.")
+        model_manager.shutdown()
+        embedder.unload()
         if shutdown_callback is not None:
             threading.Timer(0.05, shutdown_callback).start()
         return _ok(

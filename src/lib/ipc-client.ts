@@ -9,12 +9,17 @@ import {
   ExtractedFrameListSchema,
   JobListSchema,
   JobRecordSchema,
+  ModelCancelResultSchema,
+  ModelDeleteResultSchema,
+  ModelListSchema,
+  ModelVersionSchema,
   RetryJobResultSchema,
   SceneListSchema,
   SettingsDataSchema,
   SidecarStatusSchema,
   StorageCleanupResultSchema,
   StorageSummarySchema,
+  VideoComparisonSchema,
   VideoImportResultSchema,
   VideoListSchema,
   VideoRecordSchema,
@@ -26,6 +31,10 @@ import {
   type ExtractionMode,
   type JobList,
   type JobRecord,
+  type ModelCancelResult,
+  type ModelDeleteResult,
+  type ModelList,
+  type ModelVersion,
   type ProcessingProfile,
   type RetryJobResult,
   type SceneDetectorType,
@@ -35,6 +44,7 @@ import {
   type SidecarStatus,
   type StorageCleanupResult,
   type StorageSummary,
+  type VideoComparison,
   type VideoImportResult,
   type VideoList,
   type VideoRecord,
@@ -86,6 +96,20 @@ export interface StorageCleanupInput {
   clean_orphan_artifacts?: boolean;
 }
 
+export interface EmbedVideoInput {
+  video_id: string;
+  model_version_id?: string;
+  profile?: ProcessingProfile;
+  recompute_fingerprints?: boolean;
+}
+
+export interface CompareVideosInput {
+  query_video_id: string;
+  target_video_id: string;
+  model_version_id?: string;
+  max_pairs?: number;
+}
+
 export interface FileDropHandlers {
   onHoverChange?: (active: boolean) => void;
   onDropPaths: (paths: string[]) => void;
@@ -94,6 +118,7 @@ export interface FileDropHandlers {
 export interface KakapoVgBridge {
   isDesktopRuntime(): boolean;
   pickVideoFiles(): Promise<string[]>;
+  pickModelFile(): Promise<string | null>;
   subscribeFileDrop(handlers: FileDropHandlers): Promise<() => void>;
   getSidecarStatus(): Promise<SidecarStatus>;
   restartSidecar(): Promise<SidecarStatus>;
@@ -120,6 +145,14 @@ export interface KakapoVgBridge {
   getSettings(): Promise<SettingsData>;
   updateSettings(updates: Record<string, unknown>): Promise<SettingsData>;
   backupDatabase(): Promise<BackupData>;
+  listModels(): Promise<ModelList>;
+  downloadModel(modelVersionId: string): Promise<ModelVersion>;
+  cancelModelDownload(modelVersionId: string): Promise<ModelCancelResult>;
+  importModelFile(modelVersionId: string, sourcePath: string): Promise<ModelVersion>;
+  activateModel(modelVersionId: string): Promise<ModelList>;
+  deleteModel(modelVersionId: string): Promise<ModelDeleteResult>;
+  embedVideoFrames(input: EmbedVideoInput): Promise<JobRecord>;
+  compareVideos(input: CompareVideosInput): Promise<VideoComparison>;
 }
 
 function hasTauriRuntime(): boolean {
@@ -197,6 +230,23 @@ const defaultTauriBridge: KakapoVgBridge = {
     });
     if (!selected) return [];
     return Array.isArray(selected) ? selected : [selected];
+  },
+
+  async pickModelFile(): Promise<string | null> {
+    if (!hasTauriRuntime()) return null;
+    const selected = await openDialog({
+      multiple: false,
+      directory: false,
+      title: "Select Local ONNX Vision Model",
+      filters: [
+        {
+          name: "ONNX Model",
+          extensions: ["onnx"],
+        },
+      ],
+    });
+    if (!selected) return null;
+    return Array.isArray(selected) ? (selected[0] ?? null) : selected;
   },
 
   async subscribeFileDrop(handlers: FileDropHandlers): Promise<() => void> {
@@ -297,6 +347,23 @@ const defaultTauriBridge: KakapoVgBridge = {
   updateSettings: (updates) =>
     invokeEnvelope("update_settings", SettingsDataSchema, { updates }),
   backupDatabase: () => invokeEnvelope("backup_database", BackupDataSchema),
+  listModels: () => invokeEnvelope("list_models", ModelListSchema),
+  downloadModel: (modelVersionId) =>
+    invokeEnvelope("download_model", ModelVersionSchema, { modelVersionId }),
+  cancelModelDownload: (modelVersionId) =>
+    invokeEnvelope("cancel_model_download", ModelCancelResultSchema, { modelVersionId }),
+  importModelFile: (modelVersionId, sourcePath) =>
+    invokeEnvelope("import_model_file", ModelVersionSchema, {
+      args: { model_version_id: modelVersionId, source_path: sourcePath },
+    }),
+  activateModel: (modelVersionId) =>
+    invokeEnvelope("activate_model", ModelListSchema, { modelVersionId }),
+  deleteModel: (modelVersionId) =>
+    invokeEnvelope("delete_model", ModelDeleteResultSchema, { modelVersionId }),
+  embedVideoFrames: (input) =>
+    invokeEnvelope("embed_video_frames", JobRecordSchema, { args: input }),
+  compareVideos: (input) =>
+    invokeEnvelope("compare_videos", VideoComparisonSchema, { args: input }),
 };
 
 let activeBridge: KakapoVgBridge = defaultTauriBridge;

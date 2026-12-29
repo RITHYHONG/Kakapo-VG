@@ -25,6 +25,13 @@ from kakapo_vg_engine.security.auth import (
     REQUEST_ID_HEADER,
     build_auth_middleware,
 )
+from kakapo_vg_engine.vision.embedder import OnnxVisualEmbedder
+from kakapo_vg_engine.vision.model_manager import (
+    MODEL_CATALOG,
+    ModelCatalogEntry,
+    ModelManager,
+    seed_model_catalog,
+)
 
 
 @dataclass
@@ -35,6 +42,8 @@ class EngineRuntime:
     session_factory: sessionmaker[Session]
     job_manager: JobManager
     job_worker: BackgroundJobWorker
+    model_manager: ModelManager
+    embedder: OnnxVisualEmbedder
     schema_revision: str
     recovered_job_count: int
 
@@ -44,6 +53,7 @@ def create_engine_app(
     *,
     bound_port_getter: Callable[[], int | None] | None = None,
     shutdown_callback: Callable[[], None] | None = None,
+    model_catalog: tuple[ModelCatalogEntry, ...] = MODEL_CATALOG,
 ) -> EngineRuntime:
     """Initialize directories, run Alembic migrations, recover crashed jobs, and wire FastAPI."""
     config.ensure_directories()
@@ -54,6 +64,7 @@ def create_engine_app(
 
     with session_factory() as session:
         repository.seed_default_settings(session)
+        seed_model_catalog(session, config.models_dir, catalog=model_catalog)
         settings, _ = repository.get_settings(session)
 
     job_manager = JobManager(session_factory)
@@ -71,10 +82,23 @@ def create_engine_app(
                 clean_orphan_artifacts=False,
             )
 
+    embedder = OnnxVisualEmbedder(
+        models_dir=config.models_dir,
+        artifacts_dir=config.artifacts_dir,
+    )
+    model_manager = ModelManager(
+        models_dir=config.models_dir,
+        session_factory=session_factory,
+        catalog=model_catalog,
+        on_model_unloaded=embedder.unload,
+    )
+
     job_worker = BackgroundJobWorker(
         config=config,
         session_factory=session_factory,
         job_manager=job_manager,
+        model_manager=model_manager,
+        embedder=embedder,
     )
 
     app = FastAPI(
@@ -140,6 +164,8 @@ def create_engine_app(
         session_factory=session_factory,
         job_manager=job_manager,
         job_worker=job_worker,
+        model_manager=model_manager,
+        embedder=embedder,
         recovered_job_count=recovered_job_count,
         shutdown_callback=shutdown_callback,
     )
@@ -152,6 +178,8 @@ def create_engine_app(
         session_factory=session_factory,
         job_manager=job_manager,
         job_worker=job_worker,
+        model_manager=model_manager,
+        embedder=embedder,
         schema_revision=schema_revision,
         recovered_job_count=recovered_job_count,
     )

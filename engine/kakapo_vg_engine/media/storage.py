@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from kakapo_vg_engine.config import EngineConfig
 from kakapo_vg_engine.contracts.schemas import StorageCleanupData, StorageSummaryData
-from kakapo_vg_engine.db.models import ExtractedFrame, Video, VideoAsset
+from kakapo_vg_engine.db.models import ExtractedFrame, FrameEmbedding, Video, VideoAsset
 
 
 def _dir_usage(directory: Path) -> tuple[int, int]:
@@ -36,6 +36,8 @@ def compute_storage_summary(config: EngineConfig, session: Session) -> StorageSu
     thumbnails_bytes, _ = _dir_usage(config.artifacts_dir / "thumbnails")
     frames_bytes, _ = _dir_usage(config.artifacts_dir / "frames")
     previews_bytes, _ = _dir_usage(config.artifacts_dir / "previews")
+    embeddings_bytes, _ = _dir_usage(config.artifacts_dir / "embeddings")
+    models_bytes, _ = _dir_usage(config.models_dir)
     temp_bytes, temp_entry_count = _dir_usage(config.temp_dir)
 
     thumbnail_count = int(
@@ -51,19 +53,31 @@ def compute_storage_summary(config: EngineConfig, session: Session) -> StorageSu
         or 0
     )
     extracted_frame_count = int(session.scalar(select(func.count(ExtractedFrame.id))) or 0)
+    embedding_count = int(session.scalar(select(func.count(FrameEmbedding.id))) or 0)
 
-    total_bytes = db_bytes + thumbnails_bytes + frames_bytes + previews_bytes + temp_bytes
+    total_bytes = (
+        db_bytes
+        + thumbnails_bytes
+        + frames_bytes
+        + previews_bytes
+        + embeddings_bytes
+        + models_bytes
+        + temp_bytes
+    )
     return StorageSummaryData(
         data_dir=str(config.data_dir),
         db_bytes=db_bytes,
         thumbnails_bytes=thumbnails_bytes,
         frames_bytes=frames_bytes,
         previews_bytes=previews_bytes,
+        embeddings_bytes=embeddings_bytes,
+        models_bytes=models_bytes,
         temp_bytes=temp_bytes,
         total_bytes=total_bytes,
         thumbnail_count=thumbnail_count,
         extracted_frame_count=extracted_frame_count,
         preview_proxy_count=preview_proxy_count,
+        embedding_count=embedding_count,
         temp_entry_count=temp_entry_count,
     )
 
@@ -118,7 +132,7 @@ def cleanup_storage(
 
     if clean_orphan_artifacts:
         known_video_ids = set(session.scalars(select(Video.id)).all())
-        for category in ("thumbnails", "frames", "previews"):
+        for category in ("thumbnails", "frames", "previews", "embeddings"):
             cat_dir = config.artifacts_dir / category
             if not cat_dir.is_dir():
                 continue

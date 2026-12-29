@@ -85,6 +85,9 @@ export const VideoRecordSchema = z.object({
   native_preview_supported: z.boolean().default(true),
   extracted_frame_count: z.number().int().default(0),
   scene_count: z.number().int().default(0),
+  fingerprint_count: z.number().int().default(0),
+  embedding_count: z.number().int().default(0),
+  embedded_model_key: z.string().nullable().optional(),
 });
 export type VideoRecord = z.infer<typeof VideoRecordSchema>;
 
@@ -278,11 +281,14 @@ export const StorageSummarySchema = z.object({
   thumbnails_bytes: z.number().int(),
   frames_bytes: z.number().int(),
   previews_bytes: z.number().int(),
+  embeddings_bytes: z.number().int().default(0),
+  models_bytes: z.number().int().default(0),
   temp_bytes: z.number().int(),
   total_bytes: z.number().int(),
   thumbnail_count: z.number().int(),
   extracted_frame_count: z.number().int(),
   preview_proxy_count: z.number().int(),
+  embedding_count: z.number().int().default(0),
   temp_entry_count: z.number().int(),
 });
 export type StorageSummary = z.infer<typeof StorageSummarySchema>;
@@ -300,6 +306,106 @@ export const RetryJobResultSchema = z.object({
   exact_duplicate_of_video_ids: z.array(z.string()).default([]),
 });
 export type RetryJobResult = z.infer<typeof RetryJobResultSchema>;
+
+export const ModelDownloadProgressSchema = z.object({
+  status: z.string(),
+  bytes_downloaded: z.number().int().default(0),
+  total_bytes: z.number().int().default(0),
+  progress_percent: z.number().default(0),
+  error_message: z.string().nullable().optional(),
+});
+export type ModelDownloadProgress = z.infer<typeof ModelDownloadProgressSchema>;
+
+export const ModelVersionSchema = z.object({
+  id: z.string(),
+  model_id: z.string(),
+  model_key: z.string(),
+  display_name: z.string(),
+  modality: z.string(),
+  license_spdx: z.string(),
+  commercial_allowed: z.boolean(),
+  embedding_dim: z.number().int().nullable().optional(),
+  description: z.string(),
+  version_tag: z.string(),
+  format: z.string(),
+  file_size_bytes: z.number().int().nullable().optional(),
+  expected_sha256: z.string(),
+  verified_sha256: z.string().nullable().optional(),
+  install_status: z.string(),
+  is_active: z.boolean().default(false),
+  recommended: z.boolean().default(false),
+  download_progress: ModelDownloadProgressSchema.nullable().optional(),
+  created_at: z.string(),
+});
+export type ModelVersion = z.infer<typeof ModelVersionSchema>;
+
+export const ModelListSchema = z.object({
+  items: z.array(ModelVersionSchema),
+  active_model_version_id: z.string().nullable().optional(),
+  onnxruntime_installed: z.boolean().default(false),
+  available_execution_providers: z.array(z.string()).default([]),
+});
+export type ModelList = z.infer<typeof ModelListSchema>;
+
+export const ModelDeleteResultSchema = z.object({
+  deleted_model_version_id: z.string(),
+  freed_bytes: z.number().int(),
+});
+export type ModelDeleteResult = z.infer<typeof ModelDeleteResultSchema>;
+
+export const ModelCancelResultSchema = z.object({
+  model_version_id: z.string(),
+  cancelled: z.boolean(),
+});
+export type ModelCancelResult = z.infer<typeof ModelCancelResultSchema>;
+
+export const FrameMatchPairSchema = z.object({
+  query_frame_id: z.string(),
+  query_frame_index: z.number().int(),
+  query_timestamp_sec: z.number(),
+  target_frame_id: z.string(),
+  target_frame_index: z.number().int(),
+  target_timestamp_sec: z.number(),
+  exact_frame_match: z.boolean(),
+  phash_hamming: z.number().int().nullable().optional(),
+  phash_similarity: z.number().nullable().optional(),
+  dhash_hamming: z.number().int().nullable().optional(),
+  dhash_similarity: z.number().nullable().optional(),
+  color_hist_similarity: z.number().nullable().optional(),
+  clip_cosine: z.number().nullable().optional(),
+  signals: z.array(z.string()).default([]),
+});
+export type FrameMatchPair = z.infer<typeof FrameMatchPairSchema>;
+
+export const ComparisonSummarySchema = z.object({
+  exact_file_match: z.boolean(),
+  exact_frame_match_count: z.number().int(),
+  notable_pair_count: z.number().int(),
+  strong_visual_pair_count: z.number().int(),
+  query_frame_count: z.number().int(),
+  target_frame_count: z.number().int(),
+  max_phash_similarity: z.number().nullable().optional(),
+  max_dhash_similarity: z.number().nullable().optional(),
+  max_color_hist_similarity: z.number().nullable().optional(),
+  max_clip_cosine: z.number().nullable().optional(),
+});
+export type ComparisonSummary = z.infer<typeof ComparisonSummarySchema>;
+
+export const VideoComparisonSchema = z.object({
+  query_video_id: z.string(),
+  query_video_name: z.string(),
+  target_video_id: z.string(),
+  target_video_name: z.string(),
+  summary: ComparisonSummarySchema,
+  pairs: z.array(FrameMatchPairSchema),
+  perceptual_algorithm_version: z.string(),
+  embedding_layer_status: z.string(),
+  embedding_model_key: z.string().nullable().optional(),
+  embedding_model_version_tag: z.string().nullable().optional(),
+  embedding_model_format: z.string().nullable().optional(),
+  limitations: z.array(z.string()).default([]),
+});
+export type VideoComparison = z.infer<typeof VideoComparisonSchema>;
 
 export function envelopeSchema<T extends z.ZodTypeAny>(dataSchema: T) {
   return z.object({

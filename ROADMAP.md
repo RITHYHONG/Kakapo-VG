@@ -22,11 +22,11 @@ Implementation strictly follows sequential milestone verification. **No mileston
 - **Scope:** PySceneDetect integration (`AdaptiveDetector`/`ContentDetector`), shot boundary persistence (`scenes`), scene-representative keyframe selection with near-duplicate pruning, scene timeline UI preview.
 - **Acceptance:** Accurate scene boundaries and representative keyframes persisted and visualized offline.
 
-### M4 — Visual AI *(Next Milestone)*
-- **Scope:** ONNX Runtime model manager with SHA-256 verification (`model_registry`/`model_versions`), OpenCLIP ViT-B/32 vision-only ONNX inference (CoreML/DirectML + CPU fallback), perceptual hashing (`pHash`/`dHash`/color histograms), disk-backed embedding storage (`frame_embeddings`), pairwise visual similarity evaluation.
-- **Acceptance:** Detects known visual matches between two local videos with verified RAM caps on 8 GB M2 hardware.
+### M4 — Visual AI *(Verified)*
+- **Scope:** ONNX Runtime model manager with SHA-256 verification (`model_registry`/`model_versions`), SigLIP Base (`INT8`/`FP16`, Apache-2.0) and OpenCLIP ViT-B/32 (`FP32`, MIT) vision-only ONNX inference (CoreML/DirectML + CPU fallback), air-gapped `.onnx` import, perceptual hashing (`pHash`/`dHash`/128-bin HSV histograms), disk-backed binary `.bin` embedding storage (`frame_embeddings`), and side-by-side pairwise visual comparison UI.
+- **Acceptance:** Detects known visual matches between two local videos with separated metrics and verified offline tests across Python, React, and Rust.
 
-### M5 — Reference Library
+### M5 — Reference Library *(Next Milestone)*
 - **Scope:** Versioned USearch vector index (`index_versions`), reference collections (`reference_collections`/`collection_videos`), incremental indexing (skip unchanged SHA-256 + model version), duplicate import detection, index integrity check, backup, and rebuild.
 - **Acceptance:** Query video searches cleanly against a multi-video local reference library with sub-linear retrieval latency and crash-safe index recovery.
 

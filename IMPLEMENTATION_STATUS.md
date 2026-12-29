@@ -1,7 +1,7 @@
 # Kakapo VG — Implementation Status
 
 **Last Updated:** 2026-12-28  
-**Active Milestone:** **M3 — Scene Detection (`VERIFIED`)** → Ready to plan **M4 — Visual AI**
+**Active Milestone:** **M4 — Visual AI (`VERIFIED`)** → Ready to plan **M5 — Reference Library**
 
 ### Status Legend
 - `NOT STARTED` — Planned in roadmap, no code authored.
@@ -20,9 +20,9 @@
 |---|---|---|---|
 | **M1** | Desktop Foundation | `VERIFIED` | `./scripts/verify_m1.sh` exited `0` across Python, Frontend, and Rust; live `npm run tauri dev` macOS desktop launch verified with authenticated sidecar handshake |
 | **M2** | Video Processing | `VERIFIED` | Merged to `main` (`c662dfa`, PR #1); passed Frontend + Windows CI and local macOS verification |
-| **M3** | Scene Detection | `VERIFIED` | `./scripts/verify_m1.sh` exited `0` (34s, **36/36 tests**): PySceneDetect `0.7.4` (`AdaptiveDetector` & `ContentDetector` with `Low`/`Default`/`High` sensitivity presets) + deduplicated `opencv-python-headless 4.14.0.94`, persisted `scenes`, `scene_id`-linked representative keyframes, proportional `SceneTimeline` UI with click-to-seek & filmstrip filtering |
-| M4 | Visual AI | `PLANNED` | Unlocked now that M3 passed full 3-stack automated verification; OpenCLIP ViT-B/32 (MIT) + SigLIP Base (Apache 2.0) finalized (ADR-002, ADR-003) |
-| M5 | Reference Library | `PLANNED` | USearch local vector index finalized (ADR-004) |
+| **M3** | Scene Detection | `VERIFIED` | Merged to `main` (`e0a7f8b`, PR #2); passed all 5/5 cross-platform GitHub Actions CI checks |
+| **M4** | Visual AI | `VERIFIED` | `./scripts/verify_m1.sh` exited `0` (34s, **41/41 tests**): `perceptual-v1` (64-bit DCT pHash, 64-bit dHash, 128-bin HSV histogram), SHA-256 verified ONNX Model Manager (`SigLIP Base INT8/FP16` Apache-2.0 & `OpenCLIP ViT-B/32` MIT + air-gapped `.onnx` import), ONNX Runtime `1.32.0` / `onnxruntime-directml 1.24.4` with CoreML/DirectML/CPU fallback, binary `.bin` embeddings, and side-by-side pairwise visual comparison UI |
+| M5 | Reference Library | `PLANNED` | Unlocked now that M4 passed full 3-stack automated verification; USearch local vector index finalized (ADR-004) |
 | M6 | Audio Intelligence | `PLANNED` | Local offline Chromaprint inverted index finalized (ADR-005) |
 | M7 | Advanced Matching | `PLANNED` | Temporal alignment & transformation benchmark strategy defined |
 | M8 | Reporting | `PLANNED` | Explainable risk categories & mandatory limitation disclosures defined |
@@ -44,7 +44,7 @@
 | Tauri 2 Rust host + sidecar supervisor + IPC commands | M1 | `VERIFIED` | `cargo clippy --all-targets -- -D warnings` (0 warnings), `cargo test` (3/3 passed), `cargo build` succeeded, live `npm run tauri dev` launched native macOS app connected to `127.0.0.1` sidecar |
 | FFmpeg thumbnails, preview & keyframe extraction | M2 | `VERIFIED` | `test_video_processing.py` (5/5): MP4/MOV/AVI/MKV/WebM poster thumbnails, `fixed`/`adaptive`/`high_accuracy` extraction with static-frame pruning, background cancellation & retry, on-demand MKV/AVI preview proxy, storage summary/cleanup & non-destructive delete; Rust `media_protocol::tests` (3/3): ID-only routes & RFC 9110 `206` range slicing; Vitest `app.test.tsx` (7/7) |
 | PySceneDetect scene segmentation | M3 | `VERIFIED` | `test_scene_detection.py` (2/2): deterministic 3-scene cut accuracy under `AdaptiveDetector` & `ContentDetector`, single continuous shot handling (`start_in_scene=True`), `scene_id`-linked representative keyframes & server-side `/frames?scene_id=` filter, cancellation/retry & non-destructive delete; Vitest `app.test.tsx` (7/7) verifying `SceneTimeline` filter, `All Scenes` reset, `Scene List`, and `Re-detect` |
-| Perceptual hashes (pHash/dHash/histogram) & ONNX CLIP embeddings | M4 | `PLANNED` | — |
+| Perceptual hashes (pHash/dHash/histogram) & ONNX CLIP embeddings | M4 | `VERIFIED` | `test_visual_ai.py` (3/3): `perceptual-v1` invariance & separation, HTTPS host allowlist & startup `.part` recovery, air-gapped `.onnx` SHA-256 verification & tamper rejection, ONNX Runtime CoreML/CPU inference, disk-backed `.bin` embeddings, pairwise multi-layer comparison (`matching >> unrelated`), FK-safe model removal & video artifact cleanup; Rust `validates_local_onnx_model_paths` (7/7); Vitest `app.test.tsx` (8/8) covering Settings → Models & Results side-by-side comparison |
 | USearch reference library, collections & incremental indexing | M5 | `PLANNED` | — |
 | Chromaprint local audio fingerprinting & segment alignment | M6 | `PLANNED` | — |
 | Temporal sequence alignment & transformation robustness | M7 | `PLANNED` | — |
