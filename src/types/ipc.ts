@@ -63,6 +63,12 @@ export const VideoMetadataSchema = z.object({
 });
 export type VideoMetadata = z.infer<typeof VideoMetadataSchema>;
 
+export const CollectionRefSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+});
+export type CollectionRef = z.infer<typeof CollectionRefSchema>;
+
 export const VideoRecordSchema = z.object({
   id: z.string(),
   role: VideoRoleSchema,
@@ -88,6 +94,8 @@ export const VideoRecordSchema = z.object({
   fingerprint_count: z.number().int().default(0),
   embedding_count: z.number().int().default(0),
   embedded_model_key: z.string().nullable().optional(),
+  indexed_model_version_id: z.string().nullable().optional(),
+  collections: z.array(CollectionRefSchema).default([]),
 });
 export type VideoRecord = z.infer<typeof VideoRecordSchema>;
 
@@ -157,6 +165,8 @@ export const DashboardStatsSchema = z.object({
   videos_requiring_review: z.number().int(),
   index_health: z.string(),
   active_index_count: z.number().int(),
+  indexed_reference_count: z.number().int().default(0),
+  indexed_vector_count: z.number().int().default(0),
   recent_jobs: z.array(JobRecordSchema),
   recent_videos: z.array(VideoRecordSchema),
 });
@@ -282,6 +292,7 @@ export const StorageSummarySchema = z.object({
   frames_bytes: z.number().int(),
   previews_bytes: z.number().int(),
   embeddings_bytes: z.number().int().default(0),
+  indexes_bytes: z.number().int().default(0),
   models_bytes: z.number().int().default(0),
   temp_bytes: z.number().int(),
   total_bytes: z.number().int(),
@@ -289,6 +300,7 @@ export const StorageSummarySchema = z.object({
   extracted_frame_count: z.number().int(),
   preview_proxy_count: z.number().int(),
   embedding_count: z.number().int().default(0),
+  indexed_vector_count: z.number().int().default(0),
   temp_entry_count: z.number().int(),
 });
 export type StorageSummary = z.infer<typeof StorageSummarySchema>;
@@ -406,6 +418,127 @@ export const VideoComparisonSchema = z.object({
   limitations: z.array(z.string()).default([]),
 });
 export type VideoComparison = z.infer<typeof VideoComparisonSchema>;
+
+export const CollectionSummarySchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  description: z.string().nullable().optional(),
+  video_count: z.number().int().default(0),
+  created_at: z.string(),
+  updated_at: z.string(),
+});
+export type CollectionSummary = z.infer<typeof CollectionSummarySchema>;
+
+export const CollectionListSchema = z.object({
+  items: z.array(CollectionSummarySchema),
+  total: z.number().int(),
+});
+export type CollectionList = z.infer<typeof CollectionListSchema>;
+
+export const CollectionDeleteResultSchema = z.object({
+  deleted_collection_id: z.string(),
+  videos_preserved: z.boolean(),
+});
+export type CollectionDeleteResult = z.infer<typeof CollectionDeleteResultSchema>;
+
+export const CollectionMembershipSchema = z.object({
+  collection_id: z.string(),
+  video_id: z.string(),
+  member: z.boolean(),
+});
+export type CollectionMembership = z.infer<typeof CollectionMembershipSchema>;
+
+export const IndexVersionSchema = z.object({
+  id: z.string(),
+  index_type: z.string(),
+  model_version_id: z.string().nullable().optional(),
+  model_key: z.string().nullable().optional(),
+  model_format: z.string().nullable().optional(),
+  schema_version: z.number().int(),
+  backend_engine: z.string(),
+  relative_path: z.string(),
+  entry_count: z.number().int(),
+  checksum_sha256: z.string().nullable().optional(),
+  status: z.string(),
+  file_size_bytes: z.number().int().default(0),
+  created_at: z.string(),
+  updated_at: z.string(),
+});
+export type IndexVersionRecord = z.infer<typeof IndexVersionSchema>;
+
+export const IndexStatusSchema = z.object({
+  health: z.string(),
+  active_index: IndexVersionSchema.nullable().optional(),
+  all_indexes: z.array(IndexVersionSchema).default([]),
+  active_model_version_id: z.string().nullable().optional(),
+  active_model_key: z.string().nullable().optional(),
+  active_model_format: z.string().nullable().optional(),
+  total_reference_videos: z.number().int().default(0),
+  indexed_reference_videos: z.number().int().default(0),
+  stale_reference_videos: z.number().int().default(0),
+  unindexed_reference_videos: z.number().int().default(0),
+  total_indexed_vectors: z.number().int().default(0),
+});
+export type IndexStatus = z.infer<typeof IndexStatusSchema>;
+
+export const IndexVerifySchema = z.object({
+  healthy: z.boolean(),
+  status: z.string(),
+  index_version_id: z.string().nullable().optional(),
+  checksum_valid: z.boolean(),
+  loadable: z.boolean(),
+  expected_vector_count: z.number().int(),
+  actual_vector_count: z.number().int(),
+  missing_key_count: z.number().int(),
+  orphan_key_count: z.number().int(),
+  issues: z.array(z.string()).default([]),
+});
+export type IndexVerifyResult = z.infer<typeof IndexVerifySchema>;
+
+export const IndexBackupSchema = z.object({
+  index_version_id: z.string(),
+  backup_path: z.string(),
+  manifest_path: z.string(),
+  size_bytes: z.number().int(),
+  checksum_sha256: z.string(),
+  entry_count: z.number().int(),
+  created_at: z.string(),
+});
+export type IndexBackupResult = z.infer<typeof IndexBackupSchema>;
+
+export const LibraryVideoMatchSchema = z.object({
+  reference_video_id: z.string(),
+  reference_video_name: z.string(),
+  collections: z.array(CollectionRefSchema).default([]),
+  exact_file_match: z.boolean(),
+  exact_frame_match_count: z.number().int(),
+  notable_pair_count: z.number().int(),
+  strong_visual_pair_count: z.number().int(),
+  max_phash_similarity: z.number().nullable().optional(),
+  max_dhash_similarity: z.number().nullable().optional(),
+  max_color_hist_similarity: z.number().nullable().optional(),
+  max_clip_cosine: z.number().nullable().optional(),
+  top_pairs: z.array(FrameMatchPairSchema).default([]),
+});
+export type LibraryVideoMatch = z.infer<typeof LibraryVideoMatchSchema>;
+
+export const LibrarySearchSchema = z.object({
+  query_video_id: z.string(),
+  query_video_name: z.string(),
+  collection_id: z.string().nullable().optional(),
+  collection_name: z.string().nullable().optional(),
+  searched_reference_count: z.number().int(),
+  indexed_reference_count: z.number().int(),
+  index_version_id: z.string().nullable().optional(),
+  search_mode: z.string(),
+  perceptual_algorithm_version: z.string(),
+  embedding_model_key: z.string().nullable().optional(),
+  embedding_model_version_tag: z.string().nullable().optional(),
+  embedding_model_format: z.string().nullable().optional(),
+  matches: z.array(LibraryVideoMatchSchema).default([]),
+  limitations: z.array(z.string()).default([]),
+});
+export type LibrarySearchResult = z.infer<typeof LibrarySearchSchema>;
 
 export function envelopeSchema<T extends z.ZodTypeAny>(dataSchema: T) {
   return z.object({

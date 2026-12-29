@@ -4,11 +4,19 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { z } from "zod";
 import {
   BackupDataSchema,
+  CollectionDeleteResultSchema,
+  CollectionListSchema,
+  CollectionMembershipSchema,
+  CollectionSummarySchema,
   DashboardStatsSchema,
   DiagnosticsSchema,
   ExtractedFrameListSchema,
+  IndexBackupSchema,
+  IndexStatusSchema,
+  IndexVerifySchema,
   JobListSchema,
   JobRecordSchema,
+  LibrarySearchSchema,
   ModelCancelResultSchema,
   ModelDeleteResultSchema,
   ModelListSchema,
@@ -25,12 +33,20 @@ import {
   VideoRecordSchema,
   envelopeSchema,
   type BackupData,
+  type CollectionDeleteResult,
+  type CollectionList,
+  type CollectionMembership,
+  type CollectionSummary,
   type DashboardStats,
   type DiagnosticsData,
   type ExtractedFrameList,
   type ExtractionMode,
+  type IndexBackupResult,
+  type IndexStatus,
+  type IndexVerifyResult,
   type JobList,
   type JobRecord,
+  type LibrarySearchResult,
   type ModelCancelResult,
   type ModelDeleteResult,
   type ModelList,
@@ -110,6 +126,28 @@ export interface CompareVideosInput {
   max_pairs?: number;
 }
 
+export interface IndexReferenceInput {
+  video_id: string;
+  model_version_id?: string;
+  profile?: ProcessingProfile;
+  force?: boolean;
+}
+
+export interface RebuildIndexInput {
+  model_version_id?: string;
+  profile?: ProcessingProfile;
+  embed_missing?: boolean;
+}
+
+export interface LibrarySearchInput {
+  query_video_id: string;
+  collection_id?: string;
+  model_version_id?: string;
+  top_k_per_frame?: number;
+  max_results?: number;
+  max_pairs_per_video?: number;
+}
+
 export interface FileDropHandlers {
   onHoverChange?: (active: boolean) => void;
   onDropPaths: (paths: string[]) => void;
@@ -125,7 +163,12 @@ export interface KakapoVgBridge {
   getDiagnostics(): Promise<DiagnosticsData>;
   getDashboardStats(): Promise<DashboardStats>;
   importVideo(input: ImportVideoInput): Promise<VideoImportResult>;
-  listVideos(params?: { role?: VideoRole; search?: string }): Promise<VideoList>;
+  listVideos(params?: {
+    role?: VideoRole;
+    collection_id?: string;
+    duplicates_only?: boolean;
+    search?: string;
+  }): Promise<VideoList>;
   getVideo(videoId: string): Promise<VideoRecord>;
   deleteVideo(videoId: string): Promise<{ deleted_video_id: string; source_file_preserved: boolean }>;
   listJobs(params?: { status?: string }): Promise<JobList>;
@@ -153,6 +196,22 @@ export interface KakapoVgBridge {
   deleteModel(modelVersionId: string): Promise<ModelDeleteResult>;
   embedVideoFrames(input: EmbedVideoInput): Promise<JobRecord>;
   compareVideos(input: CompareVideosInput): Promise<VideoComparison>;
+  listCollections(): Promise<CollectionList>;
+  createCollection(input: { name: string; description?: string }): Promise<CollectionSummary>;
+  updateCollection(input: {
+    collection_id: string;
+    name?: string;
+    description?: string;
+  }): Promise<CollectionSummary>;
+  deleteCollection(collectionId: string): Promise<CollectionDeleteResult>;
+  addVideoToCollection(collectionId: string, videoId: string): Promise<CollectionMembership>;
+  removeVideoFromCollection(collectionId: string, videoId: string): Promise<CollectionMembership>;
+  getIndexStatus(): Promise<IndexStatus>;
+  verifyIndex(): Promise<IndexVerifyResult>;
+  backupIndex(): Promise<IndexBackupResult>;
+  rebuildIndex(input?: RebuildIndexInput): Promise<JobRecord>;
+  indexReferenceVideo(input: IndexReferenceInput): Promise<JobRecord>;
+  searchReferenceLibrary(input: LibrarySearchInput): Promise<LibrarySearchResult>;
 }
 
 function hasTauriRuntime(): boolean {
@@ -317,6 +376,8 @@ const defaultTauriBridge: KakapoVgBridge = {
   listVideos: (params) =>
     invokeEnvelope("list_videos", VideoListSchema, {
       role: params?.role ?? null,
+      collectionId: params?.collection_id ?? null,
+      duplicatesOnly: params?.duplicates_only ?? null,
       search: params?.search ?? null,
     }),
   getVideo: (videoId) => invokeEnvelope("get_video", VideoRecordSchema, { videoId }),
@@ -364,6 +425,30 @@ const defaultTauriBridge: KakapoVgBridge = {
     invokeEnvelope("embed_video_frames", JobRecordSchema, { args: input }),
   compareVideos: (input) =>
     invokeEnvelope("compare_videos", VideoComparisonSchema, { args: input }),
+  listCollections: () => invokeEnvelope("list_collections", CollectionListSchema),
+  createCollection: (input) =>
+    invokeEnvelope("create_collection", CollectionSummarySchema, { args: input }),
+  updateCollection: (input) =>
+    invokeEnvelope("update_collection", CollectionSummarySchema, { args: input }),
+  deleteCollection: (collectionId) =>
+    invokeEnvelope("delete_collection", CollectionDeleteResultSchema, { collectionId }),
+  addVideoToCollection: (collectionId, videoId) =>
+    invokeEnvelope("add_video_to_collection", CollectionMembershipSchema, {
+      args: { collection_id: collectionId, video_id: videoId },
+    }),
+  removeVideoFromCollection: (collectionId, videoId) =>
+    invokeEnvelope("remove_video_from_collection", CollectionMembershipSchema, {
+      args: { collection_id: collectionId, video_id: videoId },
+    }),
+  getIndexStatus: () => invokeEnvelope("get_index_status", IndexStatusSchema),
+  verifyIndex: () => invokeEnvelope("verify_index", IndexVerifySchema),
+  backupIndex: () => invokeEnvelope("backup_index", IndexBackupSchema),
+  rebuildIndex: (input) =>
+    invokeEnvelope("rebuild_index", JobRecordSchema, { args: input ?? null }),
+  indexReferenceVideo: (input) =>
+    invokeEnvelope("index_reference_video", JobRecordSchema, { args: input }),
+  searchReferenceLibrary: (input) =>
+    invokeEnvelope("search_reference_library", LibrarySearchSchema, { args: input }),
 };
 
 let activeBridge: KakapoVgBridge = defaultTauriBridge;

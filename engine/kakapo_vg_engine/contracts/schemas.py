@@ -159,6 +159,11 @@ class VideoMetadataDTO(BaseModel):
     extracted_at: str
 
 
+class CollectionRefDTO(BaseModel):
+    id: str
+    name: str
+
+
 class VideoRecordDTO(BaseModel):
     id: str
     role: VideoRole
@@ -184,6 +189,8 @@ class VideoRecordDTO(BaseModel):
     fingerprint_count: int = 0
     embedding_count: int = 0
     embedded_model_key: str | None = None
+    indexed_model_version_id: str | None = None
+    collections: list[CollectionRefDTO] = Field(default_factory=list)
 
 
 class VideoImportData(BaseModel):
@@ -252,6 +259,8 @@ class DashboardStatsData(BaseModel):
     videos_requiring_review: int
     index_health: str
     active_index_count: int
+    indexed_reference_count: int = 0
+    indexed_vector_count: int = 0
     recent_jobs: list[JobRecordDTO]
     recent_videos: list[VideoRecordDTO]
 
@@ -352,6 +361,7 @@ class StorageSummaryData(BaseModel):
     frames_bytes: int
     previews_bytes: int
     embeddings_bytes: int = 0
+    indexes_bytes: int = 0
     models_bytes: int = 0
     temp_bytes: int
     total_bytes: int
@@ -359,6 +369,7 @@ class StorageSummaryData(BaseModel):
     extracted_frame_count: int
     preview_proxy_count: int
     embedding_count: int = 0
+    indexed_vector_count: int = 0
     temp_entry_count: int
 
 
@@ -501,6 +512,164 @@ class VideoComparisonData(BaseModel):
     embedding_model_key: str | None = None
     embedding_model_version_tag: str | None = None
     embedding_model_format: str | None = None
+    limitations: list[str] = Field(default_factory=list)
+
+
+class CollectionSummaryDTO(BaseModel):
+    id: str
+    name: str
+    description: str | None = None
+    video_count: int = 0
+    created_at: str
+    updated_at: str
+
+
+class CollectionListData(BaseModel):
+    items: list[CollectionSummaryDTO]
+    total: int
+
+
+class CreateCollectionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=120)
+    description: str | None = Field(default=None, max_length=1000)
+
+
+class UpdateCollectionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    description: str | None = Field(default=None, max_length=1000)
+
+
+class CollectionVideoRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    video_id: str = Field(min_length=1, max_length=64)
+
+
+class CollectionDeleteData(BaseModel):
+    deleted_collection_id: str
+    videos_preserved: bool = True
+
+
+class CollectionMembershipData(BaseModel):
+    collection_id: str
+    video_id: str
+    member: bool
+
+
+class IndexVersionDTO(BaseModel):
+    id: str
+    index_type: str
+    model_version_id: str | None = None
+    model_key: str | None = None
+    model_format: str | None = None
+    schema_version: int
+    backend_engine: str
+    relative_path: str
+    entry_count: int
+    checksum_sha256: str | None = None
+    status: str
+    file_size_bytes: int = 0
+    created_at: str
+    updated_at: str
+
+
+class IndexStatusData(BaseModel):
+    health: str
+    active_index: IndexVersionDTO | None = None
+    all_indexes: list[IndexVersionDTO] = Field(default_factory=list)
+    active_model_version_id: str | None = None
+    active_model_key: str | None = None
+    active_model_format: str | None = None
+    total_reference_videos: int = 0
+    indexed_reference_videos: int = 0
+    stale_reference_videos: int = 0
+    unindexed_reference_videos: int = 0
+    total_indexed_vectors: int = 0
+
+
+class IndexVerifyData(BaseModel):
+    healthy: bool
+    status: str
+    index_version_id: str | None = None
+    checksum_valid: bool
+    loadable: bool
+    expected_vector_count: int
+    actual_vector_count: int
+    missing_key_count: int
+    orphan_key_count: int
+    issues: list[str] = Field(default_factory=list)
+
+
+class IndexBackupData(BaseModel):
+    index_version_id: str
+    backup_path: str
+    manifest_path: str
+    size_bytes: int
+    checksum_sha256: str
+    entry_count: int
+    created_at: str
+
+
+class IndexVideoRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    model_version_id: str | None = Field(default=None, max_length=64)
+    profile: ProcessingProfile | None = None
+    force: bool = False
+
+
+class RebuildIndexRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    model_version_id: str | None = Field(default=None, max_length=64)
+    profile: ProcessingProfile | None = None
+    embed_missing: bool = True
+
+
+class LibrarySearchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    query_video_id: str = Field(min_length=1, max_length=64)
+    collection_id: str | None = Field(default=None, max_length=64)
+    model_version_id: str | None = Field(default=None, max_length=64)
+    top_k_per_frame: int = Field(default=10, ge=1, le=50)
+    max_results: int = Field(default=10, ge=1, le=50)
+    max_pairs_per_video: int = Field(default=6, ge=1, le=20)
+
+
+class LibraryVideoMatchDTO(BaseModel):
+    reference_video_id: str
+    reference_video_name: str
+    collections: list[CollectionRefDTO] = Field(default_factory=list)
+    exact_file_match: bool
+    exact_frame_match_count: int
+    notable_pair_count: int
+    strong_visual_pair_count: int
+    max_phash_similarity: float | None = None
+    max_dhash_similarity: float | None = None
+    max_color_hist_similarity: float | None = None
+    max_clip_cosine: float | None = None
+    top_pairs: list[FrameMatchPairDTO] = Field(default_factory=list)
+
+
+class LibrarySearchData(BaseModel):
+    query_video_id: str
+    query_video_name: str
+    collection_id: str | None = None
+    collection_name: str | None = None
+    searched_reference_count: int
+    indexed_reference_count: int
+    index_version_id: str | None = None
+    search_mode: str
+    perceptual_algorithm_version: str
+    embedding_model_key: str | None = None
+    embedding_model_version_tag: str | None = None
+    embedding_model_format: str | None = None
+    matches: list[LibraryVideoMatchDTO] = Field(default_factory=list)
     limitations: list[str] = Field(default_factory=list)
 
 

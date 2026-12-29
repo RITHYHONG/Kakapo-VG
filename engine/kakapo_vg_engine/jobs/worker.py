@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import psutil
+from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from kakapo_vg_engine.config import EngineConfig
@@ -20,9 +21,11 @@ from kakapo_vg_engine.contracts.schemas import (
     ProcessingProfile,
     SceneDetectorType,
     SceneSensitivity,
+    VideoRole,
 )
 from kakapo_vg_engine.db import repository
-from kakapo_vg_engine.db.models import ScanJob, Video
+from kakapo_vg_engine.db.models import FrameEmbedding, ScanJob, Video
+from kakapo_vg_engine.indexing.manager import IndexManagerError, VisualIndexManager
 from kakapo_vg_engine.jobs.lifecycle import JobManager
 from kakapo_vg_engine.media.ffmpeg import (
     MediaProcessingError,
@@ -65,6 +68,7 @@ class BackgroundJobWorker:
         job_manager: JobManager,
         model_manager: ModelManager | None = None,
         embedder: OnnxVisualEmbedder | None = None,
+        index_manager: VisualIndexManager | None = None,
         max_workers: int | None = None,
     ) -> None:
         self._config = config
@@ -78,6 +82,11 @@ class BackgroundJobWorker:
             models_dir=config.models_dir,
             session_factory=session_factory,
             on_model_unloaded=self._embedder.unload,
+        )
+        self._index_manager = index_manager or VisualIndexManager(
+            artifacts_dir=config.artifacts_dir,
+            backup_dir=config.backup_dir,
+            session_factory=session_factory,
         )
         workers = max(1, max_workers if max_workers is not None else _select_max_workers())
         self._executor = ThreadPoolExecutor(
@@ -111,6 +120,18 @@ class BackgroundJobWorker:
                 return
             self._executor.submit(self._run_embed_video_job, job_id)
 
+    def enqueue_index_reference(self, job_id: str) -> None:
+        with self._shutdown_lock:
+            if self._closed:
+                return
+            self._executor.submit(self._run_index_reference_job, job_id)
+
+    def enqueue_rebuild_index(self, job_id: str) -> None:
+        with self._shutdown_lock:
+            if self._closed:
+                return
+            self._executor.submit(self._run_rebuild_index_job, job_id)
+
     def shutdown(self, *, wait: bool = True) -> None:
         with self._shutdown_lock:
             if self._closed:
@@ -119,6 +140,7 @@ class BackgroundJobWorker:
         self._job_manager.cancel_all_active_jobs(reason="Engine shutdown requested.")
         self._executor.shutdown(wait=wait, cancel_futures=True)
         self._embedder.unload()
+        self._index_manager.close()
 
     def _load_runtime_settings(
         self,
@@ -291,6 +313,20 @@ class BackgroundJobWorker:
                 model_version_id=model_version_id,
                 embeddings=emb_result.embeddings,
             )
+            indexed_in_library = False
+            index_version_id: str | None = None
+            total_index_entries = 0
+            video_row = session.get(Video, video_id)
+            if video_row is not None and video_row.role == VideoRole.REFERENCE.value:
+                idx_res = self._index_manager.index_reference_video(
+                    session,
+                    video_id=video_id,
+                    model_version_id=model_version_id,
+                    force=True,
+                )
+                indexed_in_library = True
+                index_version_id = idx_res.index_version_id
+                total_index_entries = idx_res.total_index_entries
 
         return {
             "fingerprint_count": fingerprint_count,
@@ -300,6 +336,9 @@ class BackgroundJobWorker:
             "embedding_model_format": model_format,
             "embedding_dim": emb_result.embedding_dim,
             "active_provider": emb_result.active_provider,
+            "indexed_in_library": indexed_in_library,
+            "index_version_id": index_version_id,
+            "total_index_entries": total_index_entries,
         }
 
     def _ensure_poster_thumbnail(
@@ -647,6 +686,15 @@ class BackgroundJobWorker:
                     message=exc.message,
                     recoverable=exc.retryable,
                 )
+        except IndexManagerError as exc:
+            with self._session_factory() as session:
+                self._fail_if_active(
+                    session,
+                    job_id,
+                    code=exc.code,
+                    message=exc.message,
+                    recoverable=exc.retryable,
+                )
         except MediaProcessingError as exc:
             with self._session_factory() as session:
                 self._fail_if_active(
@@ -887,6 +935,15 @@ class BackgroundJobWorker:
                     recoverable=False,
                 )
         except EmbeddingError as exc:
+            with self._session_factory() as session:
+                self._fail_if_active(
+                    session,
+                    job_id,
+                    code=exc.code,
+                    message=exc.message,
+                    recoverable=exc.retryable,
+                )
+        except IndexManagerError as exc:
             with self._session_factory() as session:
                 self._fail_if_active(
                     session,
@@ -1152,6 +1209,15 @@ class BackgroundJobWorker:
                     message=exc.message,
                     recoverable=exc.retryable,
                 )
+        except IndexManagerError as exc:
+            with self._session_factory() as session:
+                self._fail_if_active(
+                    session,
+                    job_id,
+                    code=exc.code,
+                    message=exc.message,
+                    recoverable=exc.retryable,
+                )
         except Exception:  # noqa: BLE001
             with self._session_factory() as session:
                 self._fail_if_active(
@@ -1159,6 +1225,418 @@ class BackgroundJobWorker:
                     job_id,
                     code="VISUAL_EMBEDDING_ERROR",
                     message="Unexpected error while generating local visual embeddings.",
+                    recoverable=True,
+                )
+        finally:
+            self._job_manager.unregister_active_job(job_id)
+
+    def _run_index_reference_job(self, job_id: str) -> None:
+        cancel_flag = self._job_manager.register_active_job(job_id)
+        job_temp_dir: Path | None = None
+        auto_clean = True
+        cancelled = False
+
+        try:
+            with self._session_factory() as session:
+                job = session.get(ScanJob, job_id)
+                if job is None or JobStatus(job.status) in TERMINAL_JOB_STATUSES:
+                    return
+                cfg: dict[str, Any] = json.loads(job.config_json or "{}")
+                profile = ProcessingProfile(job.profile)
+                video_id = str(cfg.get("video_id") or job.video_id or "")
+                preferred_mv = cfg.get("model_version_id")
+                force = bool(cfg.get("force", False))
+
+                self._job_manager.transition(
+                    session,
+                    job_id,
+                    JobStatus.INITIALIZING,
+                    message="Checking incremental reference indexing status.",
+                    progress_percent=5.0,
+                )
+
+            (
+                max_threads,
+                auto_clean,
+                _,
+                default_detector,
+                default_sensitivity,
+                default_min_scene,
+                hardware_accel,
+            ) = self._load_runtime_settings()
+
+            with self._session_factory() as session:
+                video = session.get(Video, video_id)
+                if video is None:
+                    raise IndexManagerError("VIDEO_NOT_FOUND", "Reference clip no longer exists.")
+                if video.role != VideoRole.REFERENCE.value:
+                    raise IndexManagerError(
+                        "NOT_A_REFERENCE_VIDEO",
+                        "Only Reference Library videos can be indexed into the vector index.",
+                    )
+                resolved_model = self._model_manager.resolve_active_installed_model(
+                    session, preferred_version_id=str(preferred_mv) if preferred_mv else None
+                )
+                if resolved_model is None:
+                    raise EmbeddingError(
+                        "MODEL_NOT_INSTALLED",
+                        "Install a local ONNX vision model in Settings → Models before indexing.",
+                        retryable=False,
+                    )
+                ver, reg, _, _ = resolved_model
+                target_mv_id = ver.id
+                model_key = reg.model_key
+                source_path_str = video.source_path
+                meta = video.video_metadata
+                duration_sec = meta.duration_seconds if meta else None
+                fps_hint = meta.fps if meta else None
+                frame_count = len(repository.list_video_frames_with_fingerprints(session, video_id))
+                existing_embs = repository.list_video_embeddings_for_model(
+                    session, video_id, target_mv_id
+                )
+
+            # Fast incremental path: reuse persisted embeddings if present and not forced
+            if not force and existing_embs and len(existing_embs) == frame_count:
+                with self._session_factory() as session:
+                    self._job_manager.transition(
+                        session,
+                        job_id,
+                        JobStatus.GENERATING_EMBEDDINGS,
+                        message=(
+                            f"Updating local vector index from cached embeddings ({model_key})…"
+                        ),
+                        progress_percent=45.0,
+                    )
+                    idx_res = self._index_manager.index_reference_video(
+                        session,
+                        video_id=video_id,
+                        model_version_id=target_mv_id,
+                        force=False,
+                    )
+                    msg = (
+                        "Reference clip already indexed and up to date (skipped unchanged vectors)."
+                        if idx_res.skipped_unchanged
+                        else (
+                            f"Indexed {idx_res.indexed_vector_count} cached embeddings into "
+                            f"local vector index ({model_key})."
+                        )
+                    )
+                    self._job_manager.transition(
+                        session,
+                        job_id,
+                        JobStatus.COMPLETED,
+                        message=msg,
+                        progress_percent=100.0,
+                        video_id=video_id,
+                        details={
+                            "index_version_id": idx_res.index_version_id,
+                            "model_version_id": target_mv_id,
+                            "model_key": model_key,
+                            "indexed_vector_count": idx_res.indexed_vector_count,
+                            "total_index_entries": idx_res.total_index_entries,
+                            "skipped_unchanged": idx_res.skipped_unchanged,
+                            "reused_embeddings": True,
+                        },
+                    )
+                return
+
+            # If frames do not exist yet, run scene detection + keyframes + embed + auto-index
+            if frame_count == 0:
+                canonical_source = validate_import_video_path(source_path_str)
+                job_temp_dir = create_safe_job_temp_dir(self._config.temp_dir, job_id)
+                with self._session_factory() as session:
+                    self._job_manager.transition(
+                        session,
+                        job_id,
+                        JobStatus.EXTRACTING_METADATA,
+                        message="Verifying media metadata and poster thumbnail.",
+                        progress_percent=10.0,
+                    )
+                self._ensure_poster_thumbnail(
+                    video_id=video_id,
+                    canonical_source=canonical_source,
+                    duration_sec=duration_sec,
+                    job_temp_dir=job_temp_dir,
+                    max_threads=max_threads,
+                )
+                self._run_scene_pipeline(
+                    job_id=job_id,
+                    video_id=video_id,
+                    canonical_source=canonical_source,
+                    job_temp_dir=job_temp_dir,
+                    duration_sec=duration_sec,
+                    fps_hint=fps_hint,
+                    profile=profile,
+                    detector=default_detector,
+                    sensitivity=default_sensitivity,
+                    min_scene_sec=default_min_scene,
+                    max_threads=max_threads,
+                    hardware_acceleration=hardware_accel,
+                    extract_keyframes=True,
+                    cancel_flag=cancel_flag,
+                )
+                return
+
+            # Frames exist; generate (or force-refresh) embeddings & update USearch index
+            with self._session_factory() as session:
+                self._job_manager.transition(
+                    session,
+                    job_id,
+                    JobStatus.GENERATING_EMBEDDINGS,
+                    message=f"Generating embeddings and indexing reference clip ({model_key})…",
+                    progress_percent=15.0,
+                )
+
+            visual_details = self._run_visual_analysis_stage(
+                job_id=job_id,
+                video_id=video_id,
+                profile=profile,
+                max_threads=max_threads,
+                hardware_acceleration=hardware_accel,
+                cancel_flag=cancel_flag,
+                base_progress=20.0,
+                recompute_fingerprints=force,
+                preferred_model_version_id=target_mv_id,
+                require_model=True,
+                already_in_embedding_state=True,
+            )
+
+            with self._session_factory() as session:
+                self._job_manager.transition(
+                    session,
+                    job_id,
+                    JobStatus.COMPLETED,
+                    message=(
+                        f"Indexed {visual_details.get('embedding_count', 0)} visual vectors "
+                        f"for reference clip ({model_key})."
+                    ),
+                    progress_percent=100.0,
+                    video_id=video_id,
+                    details={**visual_details, "skipped_unchanged": False},
+                )
+
+        except OperationCancelledError as exc:
+            cancelled = True
+            with self._session_factory() as session:
+                self._job_manager.cancel_job(session, job_id, reason=str(exc))
+        except PathSecurityError as exc:
+            with self._session_factory() as session:
+                self._fail_if_active(
+                    session, job_id, code=exc.code, message=exc.message, recoverable=False
+                )
+        except (EmbeddingError, IndexManagerError, MediaProcessingError) as exc:
+            with self._session_factory() as session:
+                self._fail_if_active(
+                    session,
+                    job_id,
+                    code=exc.code,
+                    message=exc.message,
+                    recoverable=exc.retryable,
+                )
+        except Exception:  # noqa: BLE001
+            with self._session_factory() as session:
+                self._fail_if_active(
+                    session,
+                    job_id,
+                    code="INDEX_REFERENCE_ERROR",
+                    message="Unexpected error while indexing reference clip.",
+                    recoverable=True,
+                )
+        finally:
+            if job_temp_dir is not None and (auto_clean or cancelled):
+                cleanup_temp_dir(job_temp_dir, self._config.temp_dir)
+            self._job_manager.unregister_active_job(job_id)
+
+    def _run_rebuild_index_job(self, job_id: str) -> None:
+        cancel_flag = self._job_manager.register_active_job(job_id)
+        try:
+            with self._session_factory() as session:
+                job = session.get(ScanJob, job_id)
+                if job is None or JobStatus(job.status) in TERMINAL_JOB_STATUSES:
+                    return
+                cfg: dict[str, Any] = json.loads(job.config_json or "{}")
+                profile = ProcessingProfile(job.profile)
+                preferred_mv = cfg.get("model_version_id")
+                embed_missing = bool(cfg.get("embed_missing", True))
+
+                self._job_manager.transition(
+                    session,
+                    job_id,
+                    JobStatus.INITIALIZING,
+                    message="Preparing full local vector index rebuild.",
+                    progress_percent=5.0,
+                )
+
+            max_threads, _, _, _, _, _, hardware_accel = self._load_runtime_settings()
+
+            with self._session_factory() as session:
+                resolved_model = self._model_manager.resolve_active_installed_model(
+                    session, preferred_version_id=str(preferred_mv) if preferred_mv else None
+                )
+                if resolved_model is None:
+                    raise EmbeddingError(
+                        "MODEL_NOT_INSTALLED",
+                        "Install a local ONNX vision model in Settings → Models before rebuilding.",
+                        retryable=False,
+                    )
+                ver, reg, onnx_path, preprocess_profile = resolved_model
+                target_mv_id = ver.id
+                model_key = reg.model_key
+                expected_sha = ver.expected_sha256
+                embedding_dim = reg.embedding_dim
+
+                ref_ids = list(
+                    session.scalars(
+                        select(Video.id)
+                        .where(Video.role == VideoRole.REFERENCE.value)
+                        .order_by(Video.created_at.asc())
+                    ).all()
+                )
+                self._job_manager.transition(
+                    session,
+                    job_id,
+                    JobStatus.GENERATING_EMBEDDINGS,
+                    message=f"Rebuilding USearch vector index for {len(ref_ids)} reference clips…",
+                    progress_percent=12.0,
+                    details={"model_version_id": target_mv_id, "model_key": model_key},
+                )
+
+            # Optionally embed any reference clips that have keyframes but lack embeddings
+            newly_embedded = 0
+            if embed_missing and ref_ids:
+                for idx_i, ref_id in enumerate(ref_ids):
+                    if cancel_flag.is_set():
+                        raise OperationCancelledError("Vector index rebuild cancelled by user.")
+                    with self._session_factory() as session:
+                        existing_embs = repository.list_video_embeddings_for_model(
+                            session, ref_id, target_mv_id
+                        )
+                        if existing_embs:
+                            if embedding_dim is None:
+                                embedding_dim = existing_embs[0][1]
+                            continue
+                        frame_pairs = repository.list_video_frames_with_fingerprints(
+                            session, ref_id
+                        )
+                        if not frame_pairs:
+                            continue
+                        frame_paths = [
+                            (
+                                frame.id,
+                                resolve_confined_artifact_path(
+                                    self._config.artifacts_dir,
+                                    frame.relative_path,
+                                    must_exist=True,
+                                ),
+                            )
+                            for frame, _ in frame_pairs
+                        ]
+
+                    emb_res = self._embedder.embed_video_frames(
+                        video_id=ref_id,
+                        frame_entries=frame_paths,
+                        model_version_id=target_mv_id,
+                        onnx_path=onnx_path,
+                        expected_sha256=expected_sha,
+                        preprocess_profile=preprocess_profile,
+                        profile=profile,
+                        hardware_acceleration=hardware_accel,
+                        max_cpu_threads=max_threads,
+                        cancel_check=cancel_flag.is_set,
+                    )
+                    embedding_dim = emb_res.embedding_dim
+                    with self._session_factory() as session:
+                        repository.replace_video_embeddings(
+                            session,
+                            video_id=ref_id,
+                            model_version_id=target_mv_id,
+                            embeddings=emb_res.embeddings,
+                        )
+                    newly_embedded += 1
+                    pct = 15.0 + ((idx_i + 1) / max(1, len(ref_ids))) * 40.0
+                    with self._session_factory() as prog_session:
+                        self._job_manager.update_progress(
+                            prog_session,
+                            job_id,
+                            progress_percent=pct,
+                            message=(
+                                f"Prepared embeddings for {idx_i + 1}/{len(ref_ids)} references…"
+                            ),
+                        )
+
+            # Determine embedding_dim from DB fallback if not set on registry
+            with self._session_factory() as session:
+                if embedding_dim is None:
+                    sample_dim = session.scalar(
+                        select(FrameEmbedding.embedding_dim)
+                        .where(FrameEmbedding.model_version_id == target_mv_id)
+                        .limit(1)
+                    )
+                    embedding_dim = int(sample_dim) if sample_dim is not None else 512
+
+                def _on_rebuild_progress(pct: float) -> None:
+                    mapped = 55.0 + (pct / 100.0) * 43.0
+                    with self._session_factory() as prog_session:
+                        self._job_manager.update_progress(
+                            prog_session,
+                            job_id,
+                            progress_percent=mapped,
+                            message=f"Writing USearch vector index ({int(pct)}%)…",
+                        )
+
+                rebuild_res = self._index_manager.rebuild_index_for_model(
+                    session,
+                    model_version_id=target_mv_id,
+                    embedding_dim=int(embedding_dim),
+                    cancel_check=cancel_flag.is_set,
+                    progress_callback=_on_rebuild_progress,
+                )
+
+                self._job_manager.transition(
+                    session,
+                    job_id,
+                    JobStatus.COMPLETED,
+                    message=(
+                        f"Rebuilt local vector index ({rebuild_res.indexed_video_count} "
+                        f"references, {rebuild_res.total_vector_count} vectors)."
+                    ),
+                    progress_percent=100.0,
+                    details={
+                        "index_version_id": rebuild_res.index_version_id,
+                        "model_version_id": rebuild_res.model_version_id,
+                        "model_key": model_key,
+                        "indexed_video_count": rebuild_res.indexed_video_count,
+                        "skipped_unembedded_count": rebuild_res.skipped_unembedded_count,
+                        "newly_embedded_count": newly_embedded,
+                        "total_vector_count": rebuild_res.total_vector_count,
+                        "checksum_sha256": rebuild_res.checksum_sha256,
+                    },
+                )
+
+        except OperationCancelledError as exc:
+            with self._session_factory() as session:
+                self._job_manager.cancel_job(session, job_id, reason=str(exc))
+        except PathSecurityError as exc:
+            with self._session_factory() as session:
+                self._fail_if_active(
+                    session, job_id, code=exc.code, message=exc.message, recoverable=False
+                )
+        except (EmbeddingError, IndexManagerError) as exc:
+            with self._session_factory() as session:
+                self._fail_if_active(
+                    session,
+                    job_id,
+                    code=exc.code,
+                    message=exc.message,
+                    recoverable=exc.retryable,
+                )
+        except Exception:  # noqa: BLE001
+            with self._session_factory() as session:
+                self._fail_if_active(
+                    session,
+                    job_id,
+                    code="INDEX_REBUILD_ERROR",
+                    message="Unexpected error while rebuilding local vector index.",
                     recoverable=True,
                 )
         finally:

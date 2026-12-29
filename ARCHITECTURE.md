@@ -134,7 +134,7 @@ Every IPC exchange uses a uniform envelope verified by Pydantic v2 (Python), Ser
 }
 ```
 
-### Allowlisted M1–M4 Operations
+### Allowlisted M1–M5 Operations
 | Operation | HTTP Method & Path | Timeout | Description |
 |---|---|---|---|
 | `system.health` | `GET /v1/health` | 5 s | Authenticated liveness, engine version, DB schema version, hardware summary |
@@ -142,7 +142,7 @@ Every IPC exchange uses a uniform envelope verified by Pydantic v2 (Python), Ser
 | `system.shutdown` | `POST /v1/system/shutdown` | 5 s | Graceful cancellation of active jobs and clean server stop |
 | `dashboard.stats` | `GET /v1/dashboard/stats` | 10 s | Real SQLite counts (videos, references, jobs, matches, review queue, index health) |
 | `video.import` | `POST /v1/videos/import` | 120 s | Validates media via FFprobe, streams SHA-256, generates poster thumbnail, persists video + metadata + job events |
-| `video.list` | `GET /v1/videos` | 10 s | Lists imported videos with role/search filtering, metadata, thumbnail/proxy flags, scene counts, and frame counts |
+| `video.list` | `GET /v1/videos` | 10 s | Lists imported videos with role, `collection_id`, `duplicates_only`, and search filtering, metadata, collection tags, indexing status, and frame/scene counts |
 | `video.get` | `GET /v1/videos/{video_id}` | 10 s | Fetches full video record, technical metadata, playability flags, scene count, and extracted frame count |
 | `video.delete` | `DELETE /v1/videos/{video_id}` | 15 s | Removes database record, cascaded scenes/frames, and managed artifacts while preserving the original source file |
 | `video.detect_scenes` | `POST /v1/videos/{video_id}/detect-scenes` | 15 s | Enqueues offline PySceneDetect (`AdaptiveDetector` / `ContentDetector`) shot detection + optional scene-linked keyframes |
@@ -158,6 +158,14 @@ Every IPC exchange uses a uniform envelope verified by Pydantic v2 (Python), Ser
 | `models.import` | `POST /v1/models/{model_version_id}/import` | 120 s | Validates and imports a local `.onnx` file offline after strict SHA-256 verification against `expected_sha256` |
 | `models.activate` | `POST /v1/models/{model_version_id}/activate` | 10 s | Sets an installed model version as `processing.active_visual_model` |
 | `models.delete` | `DELETE /v1/models/{model_version_id}` | 15 s | Removes local `.onnx` weights and compiled CoreML cache while keeping DB catalog row intact for `frame_embeddings` FK integrity |
+| `collections.list` / `create` / `update` / `delete` | `GET/POST /v1/collections`, `PATCH/DELETE /v1/collections/{id}` | 10 s | Manages Reference Collections (`reference_collections`) non-destructively (deleting a collection preserves videos) |
+| `collections.add_video` / `remove_video` | `POST /v1/collections/{id}/videos`, `DELETE /v1/collections/{id}/videos/{video_id}` | 10 s | Assigns or removes videos from Reference Collections (`collection_videos`) |
+| `index.status` | `GET /v1/index/status` | 10 s | Reports live `index_versions` health (`healthy`/`stale`/`corrupted`/`uninitialized`), indexed vs. unindexed reference counts, and vector counts |
+| `index.verify` | `POST /v1/index/verify` | 30 s | Verifies on-disk `.usearch` SHA-256 checksum, USearch loadability, and SQLite-to-index vector key parity |
+| `index.backup` | `POST /v1/index/backup` | 30 s | Creates a SHA-256 verified snapshot + JSON manifest of the active `.usearch` index under `<data_dir>/db/backups/indexes/` |
+| `index.rebuild` | `POST /v1/index/rebuild` | 15 s | Enqueues a background `reindex_library` job rebuilding a fresh `active` USearch index from persisted `.bin` embeddings |
+| `video.index` | `POST /v1/videos/{video_id}/index` | 15 s | Enqueues incremental `index_reference` indexing (skipping unchanged vectors unless `force=true`) |
+| `library.search` | `POST /v1/library/search` | 60 s | Runs sub-linear USearch multi-reference visual search (optionally scoped to `collection_id`) with separated perceptual + AI evidence pairs |
 | `media.resolve` | `GET /v1/media/resolve/{kind}/{item_id}` | 10 s | Internal authenticated descriptor lookup (`thumbnail`, `stream`, `frame`) used exclusively by Rust's `kakapomedia` protocol |
 | `storage.summary` | `GET /v1/storage/summary` | 15 s | Computes real local disk usage breakdown across DB/backups, thumbnails, frames, preview proxies, and temp scratch |
 | `storage.cleanup` | `POST /v1/storage/cleanup` | 30 s | Safely cleans inactive temp scratch, cached preview proxies, and orphaned artifacts without touching user source videos |

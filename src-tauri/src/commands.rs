@@ -74,6 +74,50 @@ pub struct CompareVideosArgs {
     pub max_pairs: Option<u32>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct CreateCollectionArgs {
+    pub name: String,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateCollectionArgs {
+    pub collection_id: String,
+    pub name: Option<String>,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CollectionVideoArgs {
+    pub collection_id: String,
+    pub video_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct IndexVideoArgs {
+    pub video_id: String,
+    pub model_version_id: Option<String>,
+    pub profile: Option<String>,
+    pub force: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RebuildIndexArgs {
+    pub model_version_id: Option<String>,
+    pub profile: Option<String>,
+    pub embed_missing: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LibrarySearchArgs {
+    pub query_video_id: String,
+    pub collection_id: Option<String>,
+    pub model_version_id: Option<String>,
+    pub top_k_per_frame: Option<u32>,
+    pub max_results: Option<u32>,
+    pub max_pairs_per_video: Option<u32>,
+}
+
 fn validate_identifier(id: &str, label: &str) -> Result<(), CommandErrorPayload> {
     if id.is_empty()
         || id.len() > 64
@@ -167,11 +211,20 @@ pub async fn import_video(
 pub async fn list_videos(
     state: State<'_, AppState>,
     role: Option<String>,
+    collection_id: Option<String>,
+    duplicates_only: Option<bool>,
     search: Option<String>,
 ) -> Result<Value, CommandErrorPayload> {
     let mut query_parts: Vec<String> = Vec::new();
     if let Some(r) = role.filter(|v| v == "query" || v == "reference") {
         query_parts.push(format!("role={r}"));
+    }
+    if let Some(cid) = collection_id.filter(|v| !v.trim().is_empty()) {
+        validate_identifier(&cid, "collection")?;
+        query_parts.push(format!("collection_id={cid}"));
+    }
+    if duplicates_only == Some(true) {
+        query_parts.push("duplicates_only=true".to_string());
     }
     if let Some(s) = search.filter(|v| !v.trim().is_empty()) {
         let encoded: String = s
@@ -640,6 +693,210 @@ pub async fn compare_videos(
         &state,
         Method::POST,
         "/v1/videos/compare",
+        Some(Value::Object(body)),
+        Duration::from_secs(60),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn list_collections(state: State<'_, AppState>) -> Result<Value, CommandErrorPayload> {
+    forward_to_engine(&state, Method::GET, "/v1/collections", None, Duration::from_secs(10)).await
+}
+
+#[tauri::command]
+pub async fn create_collection(
+    state: State<'_, AppState>,
+    args: CreateCollectionArgs,
+) -> Result<Value, CommandErrorPayload> {
+    let body = json!({
+        "name": args.name,
+        "description": args.description,
+    });
+    forward_to_engine(
+        &state,
+        Method::POST,
+        "/v1/collections",
+        Some(body),
+        Duration::from_secs(10),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn update_collection(
+    state: State<'_, AppState>,
+    args: UpdateCollectionArgs,
+) -> Result<Value, CommandErrorPayload> {
+    validate_identifier(&args.collection_id, "collection")?;
+    let mut body = serde_json::Map::new();
+    if let Some(name) = args.name {
+        body.insert("name".to_string(), json!(name));
+    }
+    if let Some(desc) = args.description {
+        body.insert("description".to_string(), json!(desc));
+    }
+    forward_to_engine(
+        &state,
+        Method::PATCH,
+        &format!("/v1/collections/{}", args.collection_id),
+        Some(Value::Object(body)),
+        Duration::from_secs(10),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn delete_collection(
+    state: State<'_, AppState>,
+    collection_id: String,
+) -> Result<Value, CommandErrorPayload> {
+    validate_identifier(&collection_id, "collection")?;
+    forward_to_engine(
+        &state,
+        Method::DELETE,
+        &format!("/v1/collections/{collection_id}"),
+        None,
+        Duration::from_secs(10),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn add_video_to_collection(
+    state: State<'_, AppState>,
+    args: CollectionVideoArgs,
+) -> Result<Value, CommandErrorPayload> {
+    validate_identifier(&args.collection_id, "collection")?;
+    validate_identifier(&args.video_id, "video")?;
+    forward_to_engine(
+        &state,
+        Method::POST,
+        &format!("/v1/collections/{}/videos", args.collection_id),
+        Some(json!({ "video_id": args.video_id })),
+        Duration::from_secs(10),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn remove_video_from_collection(
+    state: State<'_, AppState>,
+    args: CollectionVideoArgs,
+) -> Result<Value, CommandErrorPayload> {
+    validate_identifier(&args.collection_id, "collection")?;
+    validate_identifier(&args.video_id, "video")?;
+    forward_to_engine(
+        &state,
+        Method::DELETE,
+        &format!("/v1/collections/{}/videos/{}", args.collection_id, args.video_id),
+        None,
+        Duration::from_secs(10),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn get_index_status(state: State<'_, AppState>) -> Result<Value, CommandErrorPayload> {
+    forward_to_engine(&state, Method::GET, "/v1/index/status", None, Duration::from_secs(10)).await
+}
+
+#[tauri::command]
+pub async fn verify_index(state: State<'_, AppState>) -> Result<Value, CommandErrorPayload> {
+    forward_to_engine(&state, Method::POST, "/v1/index/verify", None, Duration::from_secs(30))
+        .await
+}
+
+#[tauri::command]
+pub async fn backup_index(state: State<'_, AppState>) -> Result<Value, CommandErrorPayload> {
+    forward_to_engine(&state, Method::POST, "/v1/index/backup", None, Duration::from_secs(30))
+        .await
+}
+
+#[tauri::command]
+pub async fn rebuild_index(
+    state: State<'_, AppState>,
+    args: Option<RebuildIndexArgs>,
+) -> Result<Value, CommandErrorPayload> {
+    let mut body = serde_json::Map::new();
+    if let Some(payload) = args {
+        if let Some(mv_id) = payload.model_version_id {
+            validate_identifier(&mv_id, "model version")?;
+            body.insert("model_version_id".to_string(), json!(mv_id));
+        }
+        if let Some(profile) = payload.profile {
+            body.insert("profile".to_string(), json!(profile));
+        }
+        if let Some(embed_missing) = payload.embed_missing {
+            body.insert("embed_missing".to_string(), json!(embed_missing));
+        }
+    }
+    forward_to_engine(
+        &state,
+        Method::POST,
+        "/v1/index/rebuild",
+        Some(Value::Object(body)),
+        Duration::from_secs(15),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn index_reference_video(
+    state: State<'_, AppState>,
+    args: IndexVideoArgs,
+) -> Result<Value, CommandErrorPayload> {
+    validate_identifier(&args.video_id, "video")?;
+    let mut body = serde_json::Map::new();
+    if let Some(mv_id) = args.model_version_id {
+        validate_identifier(&mv_id, "model version")?;
+        body.insert("model_version_id".to_string(), json!(mv_id));
+    }
+    if let Some(profile) = args.profile {
+        body.insert("profile".to_string(), json!(profile));
+    }
+    if let Some(force) = args.force {
+        body.insert("force".to_string(), json!(force));
+    }
+    forward_to_engine(
+        &state,
+        Method::POST,
+        &format!("/v1/videos/{}/index", args.video_id),
+        Some(Value::Object(body)),
+        Duration::from_secs(15),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn search_reference_library(
+    state: State<'_, AppState>,
+    args: LibrarySearchArgs,
+) -> Result<Value, CommandErrorPayload> {
+    validate_identifier(&args.query_video_id, "query video")?;
+    let mut body = serde_json::Map::new();
+    body.insert("query_video_id".to_string(), json!(args.query_video_id));
+    if let Some(cid) = args.collection_id.filter(|v| !v.trim().is_empty()) {
+        validate_identifier(&cid, "collection")?;
+        body.insert("collection_id".to_string(), json!(cid));
+    }
+    if let Some(mv_id) = args.model_version_id.filter(|v| !v.trim().is_empty()) {
+        validate_identifier(&mv_id, "model version")?;
+        body.insert("model_version_id".to_string(), json!(mv_id));
+    }
+    if let Some(k) = args.top_k_per_frame {
+        body.insert("top_k_per_frame".to_string(), json!(k.clamp(1, 50)));
+    }
+    if let Some(m) = args.max_results {
+        body.insert("max_results".to_string(), json!(m.clamp(1, 50)));
+    }
+    if let Some(p) = args.max_pairs_per_video {
+        body.insert("max_pairs_per_video".to_string(), json!(p.clamp(1, 20)));
+    }
+    forward_to_engine(
+        &state,
+        Method::POST,
+        "/v1/library/search",
         Some(Value::Object(body)),
         Duration::from_secs(60),
     )

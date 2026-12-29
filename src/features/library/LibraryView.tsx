@@ -1,8 +1,21 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Film, LayoutGrid, List, Search, Trash2 } from "lucide-react";
+import {
+  Check,
+  Copy,
+  Database,
+  Film,
+  FolderOpen,
+  LayoutGrid,
+  List,
+  RefreshCw,
+  Search,
+  Trash2,
+} from "lucide-react";
+import { CollectionsDialog } from "@/features/library/CollectionsDialog";
+import { IndexHealthBar } from "@/features/library/IndexHealthBar";
 import { ErrorBanner } from "@/components/ui/ErrorBanner";
-import { StatusDot } from "@/components/ui/badge";
+import { StatusDot, type StatusTone } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input, SelectField } from "@/components/ui/input";
 import { Dialog, DialogContent } from "@/components/ui/primitives";
@@ -17,6 +30,46 @@ const ROLE_OPTIONS = [
   { value: "reference", label: "Reference Library" },
   { value: "query", label: "Draft Videos" },
 ];
+
+function renderVideoStatus(video: VideoRecord): { tone: StatusTone; label: string } {
+  if (video.role === "reference") {
+    if (video.indexing_status === "indexed") {
+      return {
+        tone: "ok",
+        label:
+          video.embedding_count > 0
+            ? `Indexed (${video.embedding_count})`
+            : "Indexed",
+      };
+    }
+    if (video.indexing_status === "stale") {
+      return { tone: "warn", label: "Stale index" };
+    }
+    if (video.indexing_status === "indexing") {
+      return { tone: "info", label: "Indexing…" };
+    }
+    if (video.indexing_status === "failed") {
+      return { tone: "error", label: "Index failed" };
+    }
+  }
+  if (video.duplicate_count > 0) {
+    return {
+      tone: "warn",
+      label: `${video.duplicate_count} ${
+        video.duplicate_count === 1 ? "duplicate" : "duplicates"
+      }`,
+    };
+  }
+  if (video.extracted_frame_count > 0) {
+    return {
+      tone: "ok",
+      label: `${video.extracted_frame_count} ${
+        video.extracted_frame_count === 1 ? "frame" : "frames"
+      }`,
+    };
+  }
+  return { tone: "neutral", label: "Saved" };
+}
 
 function ClipThumbnail({
   video,
@@ -87,21 +140,36 @@ export function LibraryView() {
   const setSearch = useAppStore((s) => s.setLibrarySearch);
   const roleFilter = useAppStore((s) => s.libraryRoleFilter);
   const setRoleFilter = useAppStore((s) => s.setLibraryRoleFilter);
+  const collectionFilter = useAppStore((s) => s.libraryCollectionFilter);
+  const setCollectionFilter = useAppStore((s) => s.setLibraryCollectionFilter);
+  const duplicatesOnly = useAppStore((s) => s.libraryDuplicatesOnly);
+  const setDuplicatesOnly = useAppStore((s) => s.setLibraryDuplicatesOnly);
 
   const [debouncedSearch, setDebouncedSearch] = useState(search);
   const [pendingDelete, setPendingDelete] = useState<VideoRecord | null>(null);
+  const [assignTarget, setAssignTarget] = useState<VideoRecord | null>(null);
+  const [collectionsOpen, setCollectionsOpen] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
 
   useEffect(() => {
     const timer = window.setTimeout(() => setDebouncedSearch(search), 250);
     return () => window.clearTimeout(timer);
   }, [search]);
 
+  const collectionsQuery = useQuery({
+    queryKey: ["collections"],
+    queryFn: () => getBridge().listCollections(),
+    retry: false,
+  });
+
   const videosQuery = useQuery({
-    queryKey: ["videos", roleFilter, debouncedSearch],
+    queryKey: ["videos", roleFilter, collectionFilter, duplicatesOnly, debouncedSearch],
     queryFn: () =>
       getBridge().listVideos({
         role: roleFilter === "all" ? undefined : roleFilter,
+        collection_id: collectionFilter === "all" ? undefined : collectionFilter,
+        duplicates_only: duplicatesOnly ? true : undefined,
         search: debouncedSearch.trim() || undefined,
       }),
     retry: false,
@@ -113,6 +181,8 @@ export function LibraryView() {
       setActionError(null);
       setPendingDelete(null);
       void queryClient.invalidateQueries({ queryKey: ["videos"] });
+      void queryClient.invalidateQueries({ queryKey: ["collections"] });
+      void queryClient.invalidateQueries({ queryKey: ["index-status"] });
       void queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] });
       void queryClient.invalidateQueries({ queryKey: ["storage-summary"] });
     },
@@ -122,14 +192,77 @@ export function LibraryView() {
     },
   });
 
+  const indexVideoMutation = useMutation({
+    mutationFn: ({ videoId, force }: { videoId: string; force: boolean }) =>
+      getBridge().indexReferenceVideo({ video_id: videoId, force }),
+    onSuccess: (job) => {
+      setActionError(null);
+      setActionNotice(job.current_step_message ?? "Queued reference indexing.");
+      void queryClient.invalidateQueries({ queryKey: ["jobs"] });
+      void queryClient.invalidateQueries({ queryKey: ["index-status"] });
+      void queryClient.invalidateQueries({ queryKey: ["videos"] });
+      void queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] });
+    },
+    onError: (err) => {
+      setActionError(err instanceof IpcClientError ? err.message : String(err));
+    },
+  });
+
+  const toggleCollectionMutation = useMutation({
+    mutationFn: ({
+      collectionId,
+      videoId,
+      isMember,
+    }: {
+      collectionId: string;
+      videoId: string;
+      isMember: boolean;
+    }) =>
+      isMember
+        ? getBridge().removeVideoFromCollection(collectionId, videoId)
+        : getBridge().addVideoToCollection(collectionId, videoId),
+    onSuccess: (_res, vars) => {
+      setActionError(null);
+      setAssignTarget((prev) => {
+        if (!prev || prev.id !== vars.videoId) return prev;
+        const col = (collectionsQuery.data?.items ?? []).find((c) => c.id === vars.collectionId);
+        if (vars.isMember) {
+          return {
+            ...prev,
+            collections: prev.collections.filter((c) => c.id !== vars.collectionId),
+          };
+        }
+        return col
+          ? { ...prev, collections: [...prev.collections, { id: col.id, name: col.name }] }
+          : prev;
+      });
+      void queryClient.invalidateQueries({ queryKey: ["videos"] });
+      void queryClient.invalidateQueries({ queryKey: ["collections"] });
+    },
+    onError: (err) => {
+      setActionError(err instanceof IpcClientError ? err.message : String(err));
+    },
+  });
+
+  const collections = collectionsQuery.data?.items ?? [];
   const items = videosQuery.data?.items ?? [];
+
+  const collectionOptions = [
+    { value: "all", label: "All Collections" },
+    ...collections.map((col) => ({
+      value: col.id,
+      label: `${col.name} (${col.video_count})`,
+    })),
+  ];
 
   return (
     <div className="space-y-5">
+      <IndexHealthBar onOpenModelSettings={() => setActiveSection("settings")} />
+
       {/* Flat Inline Filter Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-1 flex-wrap items-center gap-2.5">
-          <div className="relative min-w-[220px] flex-1 max-w-sm">
+          <div className="relative min-w-[200px] flex-1 max-w-xs">
             <Search
               className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]"
               aria-hidden="true"
@@ -143,7 +276,7 @@ export function LibraryView() {
             />
           </div>
 
-          <div className="w-44">
+          <div className="w-40">
             <SelectField
               ariaLabel="Filter videos by type"
               value={roleFilter}
@@ -151,6 +284,36 @@ export function LibraryView() {
               options={ROLE_OPTIONS}
             />
           </div>
+
+          <div className="w-44">
+            <SelectField
+              ariaLabel="Filter videos by collection"
+              value={collectionFilter}
+              onValueChange={setCollectionFilter}
+              options={collectionOptions}
+            />
+          </div>
+
+          <Button
+            type="button"
+            variant={duplicatesOnly ? "default" : "secondary"}
+            size="sm"
+            aria-pressed={duplicatesOnly}
+            onClick={() => setDuplicatesOnly(!duplicatesOnly)}
+          >
+            <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+            Duplicates
+          </Button>
+
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            onClick={() => setCollectionsOpen(true)}
+          >
+            <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
+            Manage Collections
+          </Button>
         </div>
 
         <div
@@ -190,6 +353,11 @@ export function LibraryView() {
       </div>
 
       {actionError ? <ErrorBanner title="Action failed" message={actionError} /> : null}
+      {actionNotice ? (
+        <div aria-live="polite" className="text-xs">
+          <StatusDot tone="info" label={actionNotice} />
+        </div>
+      ) : null}
 
       {videosQuery.isError ? (
         <ErrorBanner
@@ -203,13 +371,14 @@ export function LibraryView() {
         <section className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-6 py-12 text-center">
           <Film className="mx-auto h-6 w-6 text-[var(--text-muted)]" aria-hidden="true" />
           <h2 className="mt-3 text-sm font-medium text-[var(--text-primary)]">
-            {search.trim() || roleFilter !== "all"
+            {search.trim() || roleFilter !== "all" || collectionFilter !== "all" || duplicatesOnly
               ? "No clips match your current filter"
               : "Your local library is empty"}
           </h2>
           <p className="mx-auto mt-1 max-w-md text-xs leading-relaxed text-[var(--text-secondary)]">
-            Add reference videos you own or draft clips to track metadata, extract keyframes, and
-            detect exact file duplicates offline. Removing a record never deletes the file on disk.
+            Add reference videos you own or draft clips to organize collections, index visual
+            vectors offline, and detect exact duplicates. Removing a record never deletes the file
+            on disk.
           </p>
           <div className="mt-4">
             <Button size="sm" onClick={() => setActiveSection("scanner")}>
@@ -228,162 +397,310 @@ export function LibraryView() {
                   <th className="px-4 py-2.5 font-medium">Format</th>
                   <th className="px-4 py-2.5 font-medium">Size</th>
                   <th className="px-4 py-2.5 font-medium">Status</th>
-                  <th className="px-4 py-2.5 text-right font-medium">Remove</th>
+                  <th className="px-4 py-2.5 text-right font-medium">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border-subtle)]">
-                {items.map((video) => (
-                  <tr
-                    key={video.id}
-                    className="transition-colors hover:bg-[var(--bg-elevated)]"
-                  >
-                    <td className="px-4 py-3">
-                      <div className="flex items-center gap-3">
-                        <ClipThumbnail
-                          video={video}
-                          desktopRuntime={desktopRuntime}
-                          size="row"
-                        />
-                        <div className="min-w-0">
-                          <button
-                            type="button"
-                            onClick={() => selectVideo(video.id, true)}
-                            className="block max-w-[240px] truncate text-left font-medium text-[var(--text-primary)] hover:underline cursor-pointer"
-                            title={video.display_name}
-                          >
-                            {video.display_name}
-                          </button>
-                          <div
-                            className="font-mono-data mt-0.5 max-w-[240px] truncate text-xs text-[var(--text-muted)]"
-                            title={video.original_filename}
-                          >
-                            {video.original_filename}
+                {items.map((video) => {
+                  const st = renderVideoStatus(video);
+                  return (
+                    <tr
+                      key={video.id}
+                      className="transition-colors hover:bg-[var(--bg-elevated)]"
+                    >
+                      <td className="px-4 py-3">
+                        <div className="flex items-center gap-3">
+                          <ClipThumbnail
+                            video={video}
+                            desktopRuntime={desktopRuntime}
+                            size="row"
+                          />
+                          <div className="min-w-0">
+                            <button
+                              type="button"
+                              onClick={() => selectVideo(video.id, true)}
+                              className="block max-w-[240px] truncate text-left font-medium text-[var(--text-primary)] hover:underline cursor-pointer"
+                              title={video.display_name}
+                            >
+                              {video.display_name}
+                            </button>
+                            <div
+                              className="font-mono-data mt-0.5 max-w-[240px] truncate text-xs text-[var(--text-muted)]"
+                              title={video.original_filename}
+                            >
+                              {video.original_filename}
+                            </div>
+                            {video.collections.length > 0 ? (
+                              <div className="mt-1 flex flex-wrap gap-1">
+                                {video.collections.map((col) => (
+                                  <span
+                                    key={col.id}
+                                    className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]"
+                                  >
+                                    {col.name}
+                                  </span>
+                                ))}
+                              </div>
+                            ) : null}
                           </div>
                         </div>
-                      </div>
-                    </td>
-                    <td className="px-4 py-3 text-xs text-[var(--text-secondary)]">
-                      {video.role === "reference" ? "Reference" : "Draft"}
-                    </td>
-                    <td className="font-mono-data px-4 py-3 text-xs text-[var(--text-secondary)]">
-                      {video.metadata?.width && video.metadata?.height
-                        ? `${video.metadata.width}×${video.metadata.height}`
-                        : "—"}{" "}
-                      · {formatDuration(video.metadata?.duration_seconds)}
-                      <div className="text-[var(--text-muted)]">
-                        {video.metadata?.video_codec ?? "—"}
-                        {video.metadata?.audio_codec ? ` / ${video.metadata.audio_codec}` : ""}
-                      </div>
-                    </td>
-                    <td className="font-mono-data px-4 py-3 text-xs text-[var(--text-secondary)]">
-                      {formatBytes(video.file_size_bytes)}
-                    </td>
-                    <td className="px-4 py-3">
-                      {video.duplicate_count > 0 ? (
-                        <StatusDot
-                          tone="warn"
-                          label={`${video.duplicate_count} ${
-                            video.duplicate_count === 1 ? "duplicate" : "duplicates"
-                          }`}
-                        />
-                      ) : video.extracted_frame_count > 0 ? (
-                        <StatusDot
-                          tone="ok"
-                          label={`${video.extracted_frame_count} ${
-                            video.extracted_frame_count === 1 ? "frame" : "frames"
-                          }`}
-                        />
-                      ) : (
-                        <StatusDot
-                          tone={video.indexing_status === "indexed" ? "ok" : "neutral"}
-                          label={video.indexing_status === "indexed" ? "Indexed" : "Saved"}
-                        />
-                      )}
-                    </td>
-                    <td className="px-4 py-3 text-right">
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon"
-                        aria-label={`Remove ${video.display_name}`}
-                        onClick={() => setPendingDelete(video)}
-                      >
-                        <Trash2
-                          className="h-4 w-4 text-[var(--text-muted)] hover:text-[var(--status-error)]"
-                          aria-hidden="true"
-                        />
-                      </Button>
-                    </td>
-                  </tr>
-                ))}
+                      </td>
+                      <td className="px-4 py-3 text-xs text-[var(--text-secondary)]">
+                        {video.role === "reference" ? "Reference" : "Draft"}
+                      </td>
+                      <td className="font-mono-data px-4 py-3 text-xs text-[var(--text-secondary)]">
+                        {video.metadata?.width && video.metadata?.height
+                          ? `${video.metadata.width}×${video.metadata.height}`
+                          : "—"}{" "}
+                        · {formatDuration(video.metadata?.duration_seconds)}
+                        <div className="text-[var(--text-muted)]">
+                          {video.metadata?.video_codec ?? "—"}
+                          {video.metadata?.audio_codec ? ` / ${video.metadata.audio_codec}` : ""}
+                        </div>
+                      </td>
+                      <td className="font-mono-data px-4 py-3 text-xs text-[var(--text-secondary)]">
+                        {formatBytes(video.file_size_bytes)}
+                      </td>
+                      <td className="px-4 py-3">
+                        <div className="space-y-1">
+                          <StatusDot tone={st.tone} label={st.label} />
+                          {video.extracted_frame_count > 0 && video.role === "reference" ? (
+                            <div className="font-mono-data text-[11px] text-[var(--text-muted)]">
+                              {video.extracted_frame_count}{" "}
+                              {video.extracted_frame_count === 1 ? "frame" : "frames"}
+                            </div>
+                          ) : null}
+                          {video.duplicate_count > 0 && video.role === "reference" ? (
+                            <div className="text-[11px] text-[var(--status-warn)]">
+                              {video.duplicate_count}{" "}
+                              {video.duplicate_count === 1 ? "duplicate" : "duplicates"}
+                            </div>
+                          ) : null}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3 text-right">
+                        <div className="inline-flex items-center justify-end gap-1">
+                          {video.role === "reference" ? (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              aria-label={
+                                video.indexing_status === "indexed"
+                                  ? `Reindex ${video.display_name}`
+                                  : `Index ${video.display_name}`
+                              }
+                              disabled={!desktopRuntime || indexVideoMutation.isPending}
+                              onClick={() =>
+                                indexVideoMutation.mutate({
+                                  videoId: video.id,
+                                  force: video.indexing_status === "indexed",
+                                })
+                              }
+                            >
+                              {video.indexing_status === "indexed" ? (
+                                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                              ) : (
+                                <Database className="h-3.5 w-3.5" aria-hidden="true" />
+                              )}
+                              {video.indexing_status === "indexed" ? "Reindex" : "Index"}
+                            </Button>
+                          ) : null}
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon"
+                            aria-label={`Collections for ${video.display_name}`}
+                            onClick={() => setAssignTarget(video)}
+                          >
+                            <FolderOpen
+                              className="h-3.5 w-3.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                              aria-hidden="true"
+                            />
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon"
+                            aria-label={`Remove ${video.display_name}`}
+                            onClick={() => setPendingDelete(video)}
+                          >
+                            <Trash2
+                              className="h-4 w-4 text-[var(--text-muted)] hover:text-[var(--status-error)]"
+                              aria-hidden="true"
+                            />
+                          </Button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
         </section>
       ) : (
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-          {items.map((video) => (
-            <div
-              key={video.id}
-              className="flex flex-col justify-between rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5"
-            >
-              <div>
-                <button
-                  type="button"
-                  onClick={() => selectVideo(video.id, true)}
-                  className="block w-full text-left cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)] rounded-md"
-                >
-                  <ClipThumbnail video={video} desktopRuntime={desktopRuntime} size="card" />
-                </button>
-                <div className="mt-3 flex items-start justify-between gap-3">
+          {items.map((video) => {
+            const st = renderVideoStatus(video);
+            return (
+              <div
+                key={video.id}
+                className="flex flex-col justify-between rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5"
+              >
+                <div>
                   <button
                     type="button"
                     onClick={() => selectVideo(video.id, true)}
-                    className="truncate text-left text-sm font-medium text-[var(--text-primary)] hover:underline cursor-pointer"
-                    title={video.display_name}
+                    className="block w-full rounded-md text-left cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
                   >
-                    {video.display_name}
+                    <ClipThumbnail video={video} desktopRuntime={desktopRuntime} size="card" />
                   </button>
-                  <span className="shrink-0 text-xs text-[var(--text-muted)]">
-                    {video.role === "reference" ? "Reference" : "Draft"}
-                  </span>
+                  <div className="mt-3 flex items-start justify-between gap-3">
+                    <button
+                      type="button"
+                      onClick={() => selectVideo(video.id, true)}
+                      className="truncate text-left text-sm font-medium text-[var(--text-primary)] hover:underline cursor-pointer"
+                      title={video.display_name}
+                    >
+                      {video.display_name}
+                    </button>
+                    <span className="shrink-0 text-xs text-[var(--text-muted)]">
+                      {video.role === "reference" ? "Reference" : "Draft"}
+                    </span>
+                  </div>
+                  <p
+                    className="font-mono-data mt-1 truncate text-xs text-[var(--text-muted)]"
+                    title={video.original_filename}
+                  >
+                    {video.original_filename}
+                  </p>
+                  <div className="mt-2">
+                    <StatusDot tone={st.tone} label={st.label} />
+                  </div>
+                  {video.collections.length > 0 ? (
+                    <div className="mt-2 flex flex-wrap gap-1">
+                      {video.collections.map((col) => (
+                        <span
+                          key={col.id}
+                          className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]"
+                        >
+                          {col.name}
+                        </span>
+                      ))}
+                    </div>
+                  ) : null}
+                  <div className="font-mono-data mt-3 flex items-center justify-between text-xs text-[var(--text-secondary)]">
+                    <span>
+                      {video.metadata?.width && video.metadata?.height
+                        ? `${video.metadata.width}×${video.metadata.height}`
+                        : "—"}
+                    </span>
+                    <span>
+                      {video.extracted_frame_count > 0
+                        ? `${video.extracted_frame_count} frames`
+                        : formatDuration(video.metadata?.duration_seconds)}
+                    </span>
+                    <span>{formatBytes(video.file_size_bytes)}</span>
+                  </div>
                 </div>
-                <p
-                  className="font-mono-data mt-1 truncate text-xs text-[var(--text-muted)]"
-                  title={video.original_filename}
-                >
-                  {video.original_filename}
-                </p>
-                <div className="font-mono-data mt-3 flex items-center justify-between text-xs text-[var(--text-secondary)]">
-                  <span>
-                    {video.metadata?.width && video.metadata?.height
-                      ? `${video.metadata.width}×${video.metadata.height}`
-                      : "—"}
+                <div className="mt-3 flex items-center justify-between border-t border-[var(--border-subtle)] pt-3">
+                  <span className="font-mono-data text-[11px] text-[var(--text-muted)]">
+                    {shortHash(video.sha256_checksum)}
                   </span>
-                  <span>
-                    {video.extracted_frame_count > 0
-                      ? `${video.extracted_frame_count} frames`
-                      : formatDuration(video.metadata?.duration_seconds)}
-                  </span>
-                  <span>{formatBytes(video.file_size_bytes)}</span>
+                  <div className="flex items-center gap-3 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => setAssignTarget(video)}
+                      className="text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                    >
+                      Collections
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPendingDelete(video)}
+                      className="text-[var(--text-muted)] hover:text-[var(--status-error)] cursor-pointer"
+                    >
+                      Remove
+                    </button>
+                  </div>
                 </div>
               </div>
-              <div className="mt-3 flex items-center justify-between border-t border-[var(--border-subtle)] pt-3">
-                <span className="font-mono-data text-[11px] text-[var(--text-muted)]">
-                  {shortHash(video.sha256_checksum)}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setPendingDelete(video)}
-                  className="text-xs text-[var(--text-muted)] hover:text-[var(--status-error)] cursor-pointer"
-                >
-                  Remove
-                </button>
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
+
+      {/* Collections Manager Dialog */}
+      <CollectionsDialog
+        open={collectionsOpen}
+        onOpenChange={setCollectionsOpen}
+        collections={collections}
+      />
+
+      {/* Per-Clip Collection Assignment Dialog */}
+      <Dialog
+        open={Boolean(assignTarget)}
+        onOpenChange={(open) => !open && setAssignTarget(null)}
+      >
+        <DialogContent
+          title={assignTarget ? `Collections · ${assignTarget.display_name}` : "Assign Collections"}
+          description="Select which reference collections include this clip."
+        >
+          {assignTarget ? (
+            collections.length === 0 ? (
+              <div className="space-y-3 text-xs text-[var(--text-secondary)]">
+                <p>No reference collections exist yet.</p>
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={() => {
+                    setAssignTarget(null);
+                    setCollectionsOpen(true);
+                  }}
+                >
+                  Create a Collection
+                </Button>
+              </div>
+            ) : (
+              <ul className="divide-y divide-[var(--border-subtle)] border-y border-[var(--border-subtle)]">
+                {collections.map((col) => {
+                  const isMember = assignTarget.collections.some((c) => c.id === col.id);
+                  return (
+                    <li key={col.id} className="flex items-center justify-between py-2.5 text-xs">
+                      <span className="truncate font-medium text-[var(--text-primary)]">
+                        {col.name}
+                      </span>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant={isMember ? "default" : "secondary"}
+                        disabled={toggleCollectionMutation.isPending}
+                        onClick={() =>
+                          toggleCollectionMutation.mutate({
+                            collectionId: col.id,
+                            videoId: assignTarget.id,
+                            isMember,
+                          })
+                        }
+                      >
+                        {isMember ? (
+                          <>
+                            <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                            Added
+                          </>
+                        ) : (
+                          "Add"
+                        )}
+                      </Button>
+                    </li>
+                  );
+                })}
+              </ul>
+            )
+          ) : null}
+        </DialogContent>
+      </Dialog>
 
       {/* Non-Destructive Delete Confirmation Dialog */}
       <Dialog

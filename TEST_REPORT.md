@@ -178,5 +178,44 @@ This document records **actual observed test executions only**.
 
 ## M4 Acceptance Gate Summary
 
-- **Status:** **VERIFIED** (41 / 41 automated tests passing across Python, TypeScript, and Rust; 0 ruff/mypy/tsc/clippy warnings; 100% offline deterministic CI coverage).
-- **Next Gate:** Cross-platform GitHub Actions CI verification on PR `feat/m4-visual-ai`, then plan **M5 — Reference Library**.
+- **Status:** **VERIFIED & MERGED** (`ec26811`, PR #3; 41 / 41 local tests + green Ubuntu Frontend, macOS/Windows Python, and Windows Rust CI).
+
+---
+
+## Milestone M5 — Reference Library Test Results (2026-12-29)
+
+### Unified Gate (`./scripts/verify_m1.sh`)
+- **Result:** **PASS (exit code `0`, total duration `1m 3s`, 45 / 45 automated tests)**
+
+### 1. Python 3.12 Local Engine (`engine/`)
+
+| Check | Command | Result | Details |
+|---|---|---|---|
+| Linter | `uv run ruff check kakapo_vg_engine tests` | **PASS** | 0 errors across 32 engine modules and test suites |
+| Static Typing | `uv run mypy kakapo_vg_engine` | **PASS** | `mypy --strict`: 0 issues across 32 source files |
+| Full M1–M5 Suite | `uv run pytest -v` | **PASS (29/29)** | All 26 M1–M4 tests + 3 new offline deterministic M5 suites in `tests/test_reference_library.py` (`23.65s` total; `test_reference_library.py` runs in `4.76s` offline) |
+| M5 USearch Backend | `test_usearch_backend_upsert_remove_search_and_save_load` | **PASS** | Verified `USearchBackend` cosine top-K retrieval, duplicate-key upsert replacement, key deletion, empty-index safety, and save/close/restore roundtrip |
+| M5 Collections & Duplicates | `test_reference_collections_crud_membership_and_duplicate_filtering` | **PASS** | Verified collection create/rename/delete, case-insensitive duplicate name rejection (`409`), video assignment, `GET /v1/videos?collection_id=...` & `duplicates_only=true`, and non-destructive collection deletion preserving all video records |
+| M5 Incremental Indexing, Multi-Ref Search & Corruption Recovery | `test_incremental_indexing_multi_reference_search_corruption_and_rebuild` | **PASS** | Verified auto-indexing 3 reference clips into USearch during `extract-frames`, live `/v1/index/status` + `/v1/dashboard/stats` + `/v1/storage/summary`, incremental skip (`skipped_unchanged=True`), multi-reference & collection-scoped `POST /v1/library/search` ranking matching resized copy #1 (`max_clip_cosine >= 0.90`), SHA-256 `verify` & verified `.usearch` + `.manifest.json` backup, 1-byte corruption detection (`status="corrupted"`, `409 INDEX_CORRUPTED` backup block), full `POST /v1/index/rebuild` recovery from `.bin` embeddings, and deleted-video vector cleanup (`orphan_key_count == 0`) |
+
+### 2. Frontend React / TypeScript Desktop UI (`src/`)
+
+| Check | Command | Result | Details |
+|---|---|---|---|
+| TypeScript Check | `npm run typecheck` (`tsc --noEmit`) | **PASS** | 0 errors under `strict: true` |
+| Unit & Component Tests | `npm test` (`CI=true vitest run`) | **PASS (9/9)** | Added M5 verification covering Dashboard live indexed reference/vector subtext, Reference Library `IndexHealthBar` (`Verify`, `Backup`, `Rebuild Index`), per-clip `Reindex`, `CollectionsDialog` creation, and Analysis Results two-mode `Search Reference Library` (`2.25s`) |
+| Production Bundle | `npm run build` (`vite build`) | **PASS** | Clean production bundle into `dist/` (`4.50s`) |
+
+### 3. Tauri 2 Rust Host (`src-tauri/`)
+
+| Check | Command | Result | Details |
+|---|---|---|---|
+| Rust Linter | `cd src-tauri && cargo clippy --all-targets -- -D warnings` | **PASS** | 0 warnings across 12 new M5 IPC commands (Collections CRUD, Index status/verify/backup/rebuild/index, Library search) and existing targets |
+| Rust Unit & Sidecar Tests | `cd src-tauri && cargo test` | **PASS (7/7)** | All security, media protocol, and live sidecar handshake tests passing (`2.41s`) |
+
+---
+
+## M5 Acceptance Gate Summary
+
+- **Status:** **VERIFIED** (45 / 45 automated tests passing across Python, TypeScript, and Rust; 0 ruff/mypy/tsc/clippy warnings; 100% offline deterministic CI coverage).
+- **Next Gate:** Cross-platform GitHub Actions CI verification on PR `feat/m5-reference-library`, then plan **M6 — Audio Intelligence**.

@@ -17,6 +17,7 @@ from kakapo_vg_engine.config import EngineConfig
 from kakapo_vg_engine.contracts.schemas import ApiEnvelope, ApiError
 from kakapo_vg_engine.db import repository
 from kakapo_vg_engine.db.engine import build_session_factory, create_sqlite_engine, run_migrations
+from kakapo_vg_engine.indexing.manager import VisualIndexManager
 from kakapo_vg_engine.jobs.lifecycle import JobManager
 from kakapo_vg_engine.jobs.worker import BackgroundJobWorker
 from kakapo_vg_engine.media.storage import cleanup_storage
@@ -44,6 +45,7 @@ class EngineRuntime:
     job_worker: BackgroundJobWorker
     model_manager: ModelManager
     embedder: OnnxVisualEmbedder
+    index_manager: VisualIndexManager
     schema_revision: str
     recovered_job_count: int
 
@@ -92,6 +94,12 @@ def create_engine_app(
         catalog=model_catalog,
         on_model_unloaded=embedder.unload,
     )
+    index_manager = VisualIndexManager(
+        artifacts_dir=config.artifacts_dir,
+        backup_dir=config.backup_dir,
+        session_factory=session_factory,
+    )
+    index_manager.reconcile_on_startup()
 
     job_worker = BackgroundJobWorker(
         config=config,
@@ -99,6 +107,7 @@ def create_engine_app(
         job_manager=job_manager,
         model_manager=model_manager,
         embedder=embedder,
+        index_manager=index_manager,
     )
 
     app = FastAPI(
@@ -166,6 +175,7 @@ def create_engine_app(
         job_worker=job_worker,
         model_manager=model_manager,
         embedder=embedder,
+        index_manager=index_manager,
         recovered_job_count=recovered_job_count,
         shutdown_callback=shutdown_callback,
     )
@@ -180,6 +190,7 @@ def create_engine_app(
         job_worker=job_worker,
         model_manager=model_manager,
         embedder=embedder,
+        index_manager=index_manager,
         schema_revision=schema_revision,
         recovered_job_count=recovered_job_count,
     )

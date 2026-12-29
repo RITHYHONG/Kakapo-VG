@@ -1,6 +1,6 @@
 # Kakapo VG — Known Limitations
 
-This document transparently lists both **structural product limitations** (inherent to any local copyright investigation tool) and **current milestone limitations** (capabilities not yet implemented in M4).
+This document transparently lists both **structural product limitations** (inherent to any local copyright investigation tool) and **current milestone limitations** (capabilities not yet implemented in M5).
 
 ---
 
@@ -12,14 +12,15 @@ This document transparently lists both **structural product limitations** (inher
 
 ---
 
-## 2. Current Milestone Limitations (M4 — Visual AI)
+## 2. Current Milestone Limitations (M5 — Reference Library)
 
-1. **Analysis Pipeline Stages M5–M8 Not Yet Implemented:**
-   - **Pairwise Only (No Library-Wide Index Yet):** M4 compares two user-selected local videos at a time across exact SHA-256, perceptual hashes (`pHash`/`dHash`/HSV), and ONNX CLIP/SigLIP embeddings. Library-wide sub-linear USearch vector indexing & reference collections arrive in M5.
-   - **No Temporal Segment Alignment Yet:** M4 ranks individual frame pairs side-by-side; continuous temporal sequence alignment (RANSAC / DTW), mirror/crop/speed-change benchmark verification, and segment grouping arrive in M7.
-   - **No Audio Fingerprinting or PDF Risk Reports Yet:** Chromaprint local audio fingerprinting arrives in M6, and explainable risk classification + PDF report export arrive in M8.
-2. **ONNX Model Weights Are Opt-In:**
-   - No AI model weights are bundled in the source repo or downloaded automatically. Users explicitly download a pinned SHA-256 model or import a local `.onnx` file in **Settings → Models**; without an installed model, visual comparison operates offline using exact frame hashes, `pHash`, `dHash`, and HSV histograms and clearly discloses that AI embeddings were not used.
+1. **Analysis Pipeline Stages M6–M8 Not Yet Implemented:**
+   - **No Audio Fingerprinting Yet:** Local Chromaprint audio fingerprinting and audio library matching arrive in M6 (`fpcalc` required starting at M6).
+   - **No Temporal Segment Alignment Yet:** M5 retrieves and ranks matching reference videos via USearch and separated frame-level metrics; continuous temporal sequence alignment (RANSAC / DTW), mirror/crop/speed-change benchmark verification, and segment grouping arrive in M7.
+   - **No Risk Classification or PDF Reports Yet:** Explainable risk classification (`LOW`/`MEDIUM`/`HIGH`/`REVIEW_REQUIRED`), batch scanning queue, and PDF report export arrive in M8.
+2. **ONNX Model Weights & Vector Index Behavior:**
+   - No AI model weights are bundled in the source repo or downloaded automatically. Without an installed ONNX model and active vector index, `Search Reference Library` transparently falls back to local exact & perceptual frame hashing and discloses this in the result limitations.
+   - Switching the active ONNX model in **Settings → Models** preserves prior-model indexes in `index_versions` and marks references indexed only under a different model as `stale` until indexed/rebuilt under the newly selected model.
    - Hardware acceleration (`CoreMLExecutionProvider` on Apple Silicon, `DmlExecutionProvider` on Windows) may fall back to `CPUExecutionProvider` for specific quantized INT8 ops; Kakapo VG handles this automatically and reports the active provider.
 3. **Non-Native Container Preview (MKV / AVI / Exotic Codecs):**
    - Embedded WKWebView (macOS) and WebView2 (Windows) cannot natively decode Matroska (`.mkv`), AVI (`.avi`), or certain non-standard codecs inside `<video>`. Kakapo VG detects these cleanly and provides an on-demand local preview proxy (fast remux when H.264/AAC, or 720p transcode) plus keyframe filmstrip browsing without touching original source files.

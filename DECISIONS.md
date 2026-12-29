@@ -47,7 +47,7 @@ All major architectural, model, runtime, licensing, and storage decisions are re
   - `hnswlib` / `chroma-hnswlib` frequently lacks prebuilt wheels on minor Python releases and triggers C++/MSVC source build failures on Windows.
   - `faiss-cpu` pip wheels have uneven macOS `arm64` support and external BLAS/MKL DLL sensitivity on Windows.
   - `usearch` (Apache 2.0) ships reliable prebuilt Python 3.12 wheels for macOS `arm64` and Windows `x64`, supports ARM NEON / x86 AVX2 SIMD, memory-mapped zero-copy index loading (`view()`), and `f16` storage.
-- **Decision:** Use **USearch** behind an internal `VectorIndexBackend` protocol (`engine/kakapo_vg_engine/indexing/` in M5) so FAISS can be benchmarked or swapped without schema changes.
+- **Decision:** Use **USearch** (`usearch==2.26.6`, Apache-2.0) behind an internal `VectorIndexBackend` protocol (`engine/kakapo_vg_engine/indexing/backend.py`, active in M5) so FAISS can be benchmarked or swapped without schema changes. Load snapshots with `view=False` and swap atomically via temp file + SHA-256 verification + `os.replace` so Windows file locking never blocks updates or rebuilds.
 
 ---
 
