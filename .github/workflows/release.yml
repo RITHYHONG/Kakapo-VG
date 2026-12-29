@@ -28,7 +28,7 @@ jobs:
         include:
           - platform: macos-arm64
             os: macos-latest
-            bundles: "dmg,app"
+            bundles: "app"
           - platform: windows-x64
             os: windows-latest
             bundles: "msi,nsis"
@@ -116,13 +116,30 @@ jobs:
       - name: Build Tauri 2 installer (${{ matrix.platform }})
         run: npx tauri build --config src-tauri/tauri.release.conf.json --bundles ${{ matrix.bundles }}
 
+      - name: Verify bundled resources inside macOS .app
+        if: runner.os == 'macOS'
+        run: |
+          APP_PATH="$(find src-tauri/target/release/bundle/macos -maxdepth 1 -name '*.app' | head -n 1)"
+          test -d "$APP_PATH"
+          test -f "$APP_PATH/Contents/Resources/sidecar/kakapo-vg-engine/kakapo-vg-engine"
+          test -f "$APP_PATH/Contents/Resources/bin/ffmpeg"
+          test -f "$APP_PATH/Contents/Resources/bin/ffprobe"
+          test -f "$APP_PATH/Contents/Resources/bin/fpcalc"
+          test -f "$APP_PATH/Contents/Resources/licenses/THIRD_PARTY_NOTICES.txt"
+          test -f "$APP_PATH/Contents/Resources/licenses/SBOM-cyclonedx.json"
+          echo "Verified bundled resources inside $APP_PATH"
+
       - name: Import Apple Signing Certificate (optional, when secret configured)
-        if: runner.os == 'macOS' && env.APPLE_CERTIFICATE != ''
+        if: runner.os == 'macOS'
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           KEYCHAIN_PASSWORD: ${{ secrets.APPLE_KEYCHAIN_PASSWORD }}
         run: |
+          if [[ -z "${APPLE_CERTIFICATE:-}" ]]; then
+            echo "APPLE_CERTIFICATE not set; skipping keychain import (ad-hoc build)."
+            exit 0
+          fi
           KEYCHAIN_PATH="$RUNNER_TEMP/kakapo-signing.keychain-db"
           KC_PASS="${KEYCHAIN_PASSWORD:-kakapo-ephemeral-keychain}"
           CERT_PATH="$RUNNER_TEMP/apple-cert.p12"
@@ -134,7 +151,7 @@ jobs:
           security list-keychains -d user -s "$KEYCHAIN_PATH"
           rm -f "$CERT_PATH"
 
-      - name: Recursive Hardened Runtime codesign & optional Apple Notarization (macOS)
+      - name: Recursive Hardened Runtime codesign, DMG packaging & optional Apple Notarization (macOS)
         if: runner.os == 'macOS'
         env:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
@@ -142,22 +159,29 @@ jobs:
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
         run: |
+          mkdir -p release-artifacts
+          APP_VERSION="$(node -p "require('./package.json').version")"
           APP_PATH="$(find src-tauri/target/release/bundle/macos -maxdepth 1 -name '*.app' | head -n 1)"
-          DMG_PATH="$(find src-tauri/target/release/bundle/dmg -maxdepth 1 -name '*.dmg' | head -n 1)"
+          DMG_PATH="release-artifacts/Kakapo_VG_${APP_VERSION}_aarch64.dmg"
           if [[ -n "${APPLE_API_KEY:-}" ]]; then
             printf '%s' "$APPLE_API_KEY" | base64 --decode > "$RUNNER_TEMP/AuthKey.p8"
             export APPLE_API_KEY_PATH="$RUNNER_TEMP/AuthKey.p8"
           fi
           bash scripts/codesign_macos.sh "$APP_PATH" "$DMG_PATH"
           rm -f "$RUNNER_TEMP/AuthKey.p8"
+          test -f "$DMG_PATH"
 
       - name: Conditional Windows Authenticode signing (optional, when secret configured)
-        if: runner.os == 'Windows' && env.WINDOWS_CERTIFICATE != ''
+        if: runner.os == 'Windows'
         shell: pwsh
         env:
           WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
           WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
         run: |
+          if ([string]::IsNullOrEmpty($env:WINDOWS_CERTIFICATE)) {
+            Write-Host "WINDOWS_CERTIFICATE not set; skipping Authenticode signing (unsigned build)."
+            exit 0
+          }
           $certPath = "$env:RUNNER_TEMP\win-code-sign.pfx"
           [IO.File]::WriteAllBytes($certPath, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
           $signTool = (Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter signtool.exe | Select-Object -Last 1).FullName
@@ -174,7 +198,6 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           mkdir -p release-artifacts
-          cp src-tauri/target/release/bundle/dmg/*.dmg release-artifacts/
           cp src-tauri/resources/licenses/SBOM-cyclonedx.json "release-artifacts/SBOM-cyclonedx-${{ matrix.platform }}.json"
           cp src-tauri/resources/licenses/THIRD_PARTY_NOTICES.txt release-artifacts/
           (cd release-artifacts && shasum -a 256 * > "SHA256SUMS-${{ matrix.platform }}.txt")
@@ -223,11 +246,42 @@ jobs:
           cat all-artifacts/*/SHA256SUMS-*.txt | sort -u > dist-release/SHA256SUMS.txt
           ls -la dist-release/
 
-      - name: Create GitHub Release
+      - name: Create Draft GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_NAME: ${{ github.ref_name }}
         run: |
+          printf '## Kakapo VG %s\n\n' "$TAG_NAME" > release-notes.md
+          cat >> release-notes.md <<'EOF'
+          Local-first, offline-first desktop application for inspecting local video and audio files for exact duplicates, visually similar scenes, and matching audio against a local reference library.
+
+          ### Included Installers & Compliance Artifacts
+          - **macOS Apple Silicon (`arm64`):** `Kakapo_VG_*_aarch64.dmg` (self-contained Tauri 2 app + frozen Python 3.12 sidecar + source-compiled strictly LGPLv2.1+ FFmpeg/FFprobe + Chromaprint `1.6.2`)
+          - **Windows (`x64`):** `.msi` & NSIS `-setup.exe` installers (self-contained Tauri 2 app + frozen Python 3.12 sidecar + BtbN LGPLv2.1+ shared FFmpeg/FFprobe + Chromaprint `1.6.2` + Win32 Job Object orphan guard)
+          - **Supply Chain & Notices:** `SBOM-cyclonedx-macos-arm64.json`, `SBOM-cyclonedx-windows-x64.json`, `THIRD_PARTY_NOTICES.txt`, and `SHA256SUMS.txt`
+
+          ### Verify Downloads (SHA-256)
+          ```bash
+          # macOS
+          shasum -a 256 -c SHA256SUMS.txt --ignore-missing
+          ```
+          ```powershell
+          # Windows (PowerShell)
+          Get-FileHash .\Kakapo*.msi -Algorithm SHA256
+          ```
+
+          ### First-Launch Note (Ad-Hoc / Unsigned Builds)
+          If this release was built without Apple Developer ID or Windows Authenticode certificates configured:
+          - **macOS:** Drag `Kakapo VG.app` into `/Applications`, then open via **Right-click → Open** (or run `xattr -dr com.apple.quarantine "/Applications/Kakapo VG.app"` if Gatekeeper blocks an ad-hoc build).
+          - **Windows:** On SmartScreen, click **More info → Run anyway**.
+
+          ### Legal & Privacy Boundary
+          - Kakapo VG runs **100% offline by default** with zero telemetry and zero automatic uploads. Optional online source discovery (M9) is disabled by default.
+          - Kakapo VG is **not** YouTube Content ID, **not** Meta Rights Manager, and **not** a legal clearance engine.
+          - Bundled FFmpeg, FFprobe, and Chromaprint (`fpcalc`) are strictly **LGPLv2.1+** external CLI tools; override any binary via `KAKAPO_VG_FFMPEG_BIN`, `KAKAPO_VG_FFPROBE_BIN`, or `KAKAPO_VG_FPCALC_BIN`.
+          EOF
+
           gh release create "$TAG_NAME" dist-release/* \
+            --draft \
             --title "Kakapo VG $TAG_NAME" \
-            --generate-notes
+            --notes-file release-notes.md
