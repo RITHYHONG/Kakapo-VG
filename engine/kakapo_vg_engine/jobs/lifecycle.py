@@ -27,6 +27,7 @@ ALLOWED_TRANSITIONS: dict[JobStatus, frozenset[JobStatus]] = {
             JobStatus.EXTRACTING_METADATA,
             JobStatus.GENERATING_EMBEDDINGS,
             JobStatus.ANALYZING_AUDIO,
+            JobStatus.SEARCHING_REFERENCES,
             JobStatus.CANCELLED,
             JobStatus.FAILED,
         }
@@ -83,12 +84,18 @@ ALLOWED_TRANSITIONS: dict[JobStatus, frozenset[JobStatus]] = {
         {
             JobStatus.MATCHING_SEGMENTS,
             JobStatus.GENERATING_REPORT,
+            JobStatus.COMPLETED,
             JobStatus.CANCELLED,
             JobStatus.FAILED,
         }
     ),
     JobStatus.MATCHING_SEGMENTS: frozenset(
-        {JobStatus.GENERATING_REPORT, JobStatus.CANCELLED, JobStatus.FAILED}
+        {
+            JobStatus.GENERATING_REPORT,
+            JobStatus.COMPLETED,
+            JobStatus.CANCELLED,
+            JobStatus.FAILED,
+        }
     ),
     JobStatus.GENERATING_REPORT: frozenset(
         {JobStatus.COMPLETED, JobStatus.CANCELLED, JobStatus.FAILED}

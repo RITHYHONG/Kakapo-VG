@@ -6,6 +6,7 @@ import { SceneTimeline } from "@/components/media/SceneTimeline";
 import { VideoPreviewPlayer, type SeekRequest } from "@/components/media/VideoPreviewPlayer";
 import { formatAudioAlgorithm } from "@/features/library/AudioLibraryTab";
 import { AudioMatchesPanel } from "@/features/results/AudioMatchesPanel";
+import { TemporalMatchesPanel } from "@/features/results/TemporalMatchesPanel";
 import { VisualComparisonPanel } from "@/features/results/VisualComparisonPanel";
 import { ErrorBanner } from "@/components/ui/ErrorBanner";
 import { StatusDot } from "@/components/ui/badge";
@@ -149,6 +150,7 @@ export function ResultsView() {
     setTrackedExtractJobId(null);
     void queryClient.invalidateQueries({ queryKey: ["video-scenes", activeId] });
     void queryClient.invalidateQueries({ queryKey: ["video-frames", activeId] });
+    void queryClient.invalidateQueries({ queryKey: ["video-matches", activeId] });
     void queryClient.invalidateQueries({ queryKey: ["video-detail", activeId] });
     void queryClient.invalidateQueries({ queryKey: ["videos"] });
     void queryClient.invalidateQueries({ queryKey: ["audio-assets"] });
@@ -420,6 +422,17 @@ export function ResultsView() {
               actionError={extractError}
               activeScene={activeScene}
               onClearSceneFilter={() => setSelectedSceneId(null)}
+            />
+
+            <TemporalMatchesPanel
+              queryVideo={video}
+              activeJob={extractJobQuery.data ?? discoveredExtractJob ?? null}
+              onJobStarted={(jobId) => setTrackedExtractJobId(jobId)}
+              onCancelJob={(jobId) => cancelMutation.mutate(jobId)}
+              onSeekToTime={(seconds) =>
+                setSeekRequest((prev) => ({ time: seconds, seq: (prev?.seq ?? 0) + 1 }))
+              }
+              onOpenVideo={(targetVideoId) => selectVideo(targetVideoId)}
             />
 
             <VisualComparisonPanel
@@ -719,6 +732,21 @@ export function ResultsView() {
                       />
                     ) : (
                       <span className="text-[var(--text-muted)]">Not analyzed</span>
+                    )}
+                  </dd>
+                </div>
+                <div className="flex items-center justify-between gap-2 py-2.5">
+                  <dt className="text-[var(--text-secondary)]">Matched segments</dt>
+                  <dd className="text-right">
+                    {video.matched_segment_count > 0 ? (
+                      <StatusDot
+                        tone="warn"
+                        label={`${video.matched_segment_count} ${
+                          video.matched_segment_count === 1 ? "segment" : "segments"
+                        }`}
+                      />
+                    ) : (
+                      <span className="text-[var(--text-muted)]">None recorded</span>
                     )}
                   </dd>
                 </div>

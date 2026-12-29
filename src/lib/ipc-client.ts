@@ -7,6 +7,7 @@ import {
   AudioImportResultSchema,
   AudioSearchSchema,
   BackupDataSchema,
+  ClearMatchesDataSchema,
   CollectionAudioMembershipSchema,
   CollectionDeleteResultSchema,
   CollectionListSchema,
@@ -35,12 +36,14 @@ import {
   VideoComparisonSchema,
   VideoImportResultSchema,
   VideoListSchema,
+  VideoMatchesDataSchema,
   VideoRecordSchema,
   envelopeSchema,
   type AudioAssetList,
   type AudioImportResult,
   type AudioSearchResult,
   type BackupData,
+  type ClearMatchesData,
   type CollectionAudioMembership,
   type CollectionDeleteResult,
   type CollectionList,
@@ -73,6 +76,7 @@ import {
   type VideoComparison,
   type VideoImportResult,
   type VideoList,
+  type VideoMatchesData,
   type VideoRecord,
   type VideoRole,
 } from "@/types/ipc";
@@ -179,6 +183,17 @@ export interface SearchVideoAudioInput {
   max_results?: number;
 }
 
+export interface MatchSegmentsInput {
+  video_id: string;
+  collection_id?: string;
+  profile?: ProcessingProfile;
+  enable_mirror?: boolean;
+  enable_crop?: boolean;
+  enable_border_trim?: boolean;
+  include_audio?: boolean;
+  max_references?: number;
+}
+
 export interface FileDropHandlers {
   onHoverChange?: (active: boolean) => void;
   onDropPaths: (paths: string[]) => void;
@@ -262,6 +277,9 @@ export interface KakapoVgBridge {
   ): Promise<CollectionAudioMembership>;
   analyzeVideoAudio(input: AnalyzeVideoAudioInput): Promise<JobRecord>;
   searchVideoAudio(input: SearchVideoAudioInput): Promise<AudioSearchResult>;
+  startSegmentMatching(input: MatchSegmentsInput): Promise<JobRecord>;
+  listVideoMatches(videoId: string): Promise<VideoMatchesData>;
+  clearVideoMatches(videoId: string): Promise<ClearMatchesData>;
 }
 
 function hasTauriRuntime(): boolean {
@@ -539,6 +557,12 @@ const defaultTauriBridge: KakapoVgBridge = {
     invokeEnvelope("analyze_video_audio", JobRecordSchema, { args: input }),
   searchVideoAudio: (input) =>
     invokeEnvelope("search_video_audio", AudioSearchSchema, { args: input }),
+  startSegmentMatching: (input) =>
+    invokeEnvelope("start_segment_matching", JobRecordSchema, { args: input }),
+  listVideoMatches: (videoId) =>
+    invokeEnvelope("list_video_matches", VideoMatchesDataSchema, { videoId }),
+  clearVideoMatches: (videoId) =>
+    invokeEnvelope("clear_video_matches", ClearMatchesDataSchema, { videoId }),
 };
 
 let activeBridge: KakapoVgBridge = defaultTauriBridge;

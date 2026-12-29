@@ -24,6 +24,7 @@ const STATUS_FILTER_OPTIONS = [
   { value: "GENERATING_EMBEDDINGS", label: "Analyzing Visuals" },
   { value: "ANALYZING_AUDIO", label: "Analyzing Audio" },
   { value: "SEARCHING_REFERENCES", label: "Searching Library" },
+  { value: "MATCHING_SEGMENTS", label: "Aligning Matches" },
 ];
 
 export function HistoryView() {

@@ -81,6 +81,29 @@ def _resize_shortest_center_crop(image: Image.Image, target_size: int) -> Image.
     return resized.crop((left, top, left + target_size, top + target_size))
 
 
+def preprocess_pil_image_for_vision(
+    image: Image.Image,
+    *,
+    preprocess_profile: str,
+    target_size: int = 224,
+    layout: str = "NCHW",
+) -> NDArray[np.float32]:
+    """Preprocess an in-memory PIL image into a normalized float32 vision tensor."""
+    rgb = image.convert("RGB")
+    if preprocess_profile == "clip":
+        cropped = _resize_shortest_center_crop(rgb, target_size)
+        mean, std = CLIP_MEAN, CLIP_STD
+    else:
+        cropped = rgb.resize((target_size, target_size), Image.Resampling.BICUBIC)
+        mean, std = SIGLIP_MEAN, SIGLIP_STD
+
+    arr = np.asarray(cropped, dtype=np.float32) / 255.0
+    arr = (arr - mean) / std
+    if layout == "NCHW":
+        arr = np.transpose(arr, (2, 0, 1))
+    return np.ascontiguousarray(arr, dtype=np.float32)
+
+
 def preprocess_image_for_vision(
     image_path: Path,
     *,
@@ -88,21 +111,14 @@ def preprocess_image_for_vision(
     target_size: int = 224,
     layout: str = "NCHW",
 ) -> NDArray[np.float32]:
-    """Preprocess an RGB image into a float32 tensor matching CLIP or SigLIP normalization."""
+    """Preprocess an RGB image file into a float32 tensor matching CLIP or SigLIP normalization."""
     with Image.open(image_path) as img:
-        rgb = img.convert("RGB")
-        if preprocess_profile == "clip":
-            cropped = _resize_shortest_center_crop(rgb, target_size)
-            mean, std = CLIP_MEAN, CLIP_STD
-        else:
-            cropped = rgb.resize((target_size, target_size), Image.Resampling.BICUBIC)
-            mean, std = SIGLIP_MEAN, SIGLIP_STD
-
-        arr = np.asarray(cropped, dtype=np.float32) / 255.0
-        arr = (arr - mean) / std
-        if layout == "NCHW":
-            arr = np.transpose(arr, (2, 0, 1))
-        return np.ascontiguousarray(arr, dtype=np.float32)
+        return preprocess_pil_image_for_vision(
+            img,
+            preprocess_profile=preprocess_profile,
+            target_size=target_size,
+            layout=layout,
+        )
 
 
 def _select_providers(
@@ -452,6 +468,82 @@ class OnnxVisualEmbedder:
             active_provider=active_provider,
             storage_relative_path=rel_path,
         )
+
+    def embed_in_memory_images(
+        self,
+        *,
+        images: list[Image.Image],
+        model_version_id: str,
+        onnx_path: Path,
+        expected_sha256: str,
+        preprocess_profile: str,
+        profile: ProcessingProfile,
+        hardware_acceleration: str = "auto",
+        max_cpu_threads: int | None = None,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> NDArray[np.float32]:
+        """Embed ephemeral augmented query images in-memory reusing the resident ONNX session."""
+        if not images:
+            return np.zeros((0, 0), dtype=np.float32)
+
+        limits = RESOURCE_PROFILES[profile.value]
+        batch_size = max(1, limits.batch_size)
+        total = len(images)
+
+        with self._lock:
+            self._ensure_session(
+                model_version_id=model_version_id,
+                onnx_path=onnx_path,
+                expected_sha256=expected_sha256,
+                hardware_acceleration=hardware_acceleration,
+                allow_hardware_acceleration=limits.allow_hardware_acceleration,
+                max_cpu_threads=max_cpu_threads,
+            )
+            assert self._session is not None
+
+            vectors_list: list[NDArray[np.float32]] = []
+            for start in range(0, total, batch_size):
+                if cancel_check is not None and cancel_check():
+                    raise OperationCancelledError("Augmented visual query cancelled by user.")
+
+                batch_slice = images[start : start + batch_size]
+                tensors = [
+                    preprocess_pil_image_for_vision(
+                        im,
+                        preprocess_profile=preprocess_profile,
+                        target_size=self._input_size,
+                        layout=self._input_layout,
+                    )
+                    for im in batch_slice
+                ]
+                batch_array = np.stack(tensors, axis=0)
+                if self._input_dtype == np.dtype(np.float16):
+                    batch_input: NDArray[Any] = batch_array.astype(np.float16)
+                else:
+                    batch_input = batch_array
+
+                outputs = self._session.run(
+                    [self._output_name],
+                    {self._input_name: batch_input},
+                )
+                raw_out = np.asarray(outputs[0], dtype=np.float32)
+                if raw_out.ndim == 3:
+                    raw_out = raw_out.mean(axis=1)
+                elif raw_out.ndim == 1:
+                    raw_out = raw_out[None, :]
+                elif raw_out.ndim != 2:
+                    raise EmbeddingError(
+                        "INVALID_ONNX_OUTPUT",
+                        f"Unsupported visual embedding tensor rank: {raw_out.ndim}.",
+                    )
+
+                norms = np.linalg.norm(raw_out, axis=1)
+                safe_norms = np.where(norms > 1e-12, norms, 1.0)
+                normalized = raw_out / safe_norms[:, None]
+                normalized = np.nan_to_num(normalized, nan=0.0, posinf=0.0, neginf=0.0)
+                vectors_list.append(np.ascontiguousarray(normalized, dtype=np.float32))
+
+            return np.concatenate(vectors_list, axis=0)
 
 
 def load_video_embedding_matrix(

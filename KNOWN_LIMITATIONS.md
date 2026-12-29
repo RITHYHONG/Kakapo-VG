@@ -1,6 +1,6 @@
 # Kakapo VG — Known Limitations
 
-This document transparently lists both **structural product limitations** (inherent to any local copyright investigation tool) and **current milestone limitations** (capabilities not yet implemented in M6).
+This document transparently lists both **structural product limitations** (inherent to any local copyright investigation tool) and **current milestone limitations** (capabilities not yet implemented or bounded as of M7).
 
 ---
 
@@ -12,23 +12,26 @@ This document transparently lists both **structural product limitations** (inher
 
 ---
 
-## 2. Current Milestone Limitations (M6 — Audio Intelligence)
+## 2. Current Milestone Limitations (M7 — Advanced Matching)
 
-1. **Analysis Pipeline Stages M7–M8 Not Yet Implemented:**
-   - **No Visual Temporal Segment Alignment Yet:** M5/M6 perform frame-level visual vector search (USearch) and timestamp-aligned audio segment matching; continuous visual temporal sequence alignment (RANSAC / DTW), mirror/crop/speed-change benchmark verification, and combined multimodal segment grouping arrive in M7.
-   - **No Risk Classification or PDF Reports Yet:** Explainable risk classification (`LOW`/`MEDIUM`/`HIGH`/`REVIEW_REQUIRED`), batch scanning queue, and PDF report export arrive in M8.
-2. **Local Audio Fingerprinting Scope & Speed-Change Bounds:**
+1. **Analysis Pipeline Stage M8 Not Yet Implemented:**
+   - **Preliminary Risk Tiers Only:** M7 populates `matches.risk_category` with conservative preliminary local match tiers (`HIGH` / `MEDIUM` / `REVIEW_REQUIRED`) alongside structured `match_evidence`. Formal configurable risk classification policy, manual review notes editing, interactive dual-track report timeline, batch scanning queue, and PDF/Markdown report export arrive in **M8 — Reporting**.
+2. **Transformation Robustness Bounds (Benchmarked vs. Unclaimed):**
+   - Verified offline benchmarks cover exact copies, resizing (`640×360 → 320×180`), up to 20% center and off-center crops, horizontal mirroring (`hflip`), symmetric dark/bright matte letterbox/pillarbox borders, brightness/contrast/hue/saturation grading, bottom subtitle bars + corner watermarks, speed changes (`0.8×–1.25×`, engine bounds `0.65×–1.55×`), frame-rate conversion (`24 → 12 fps`), and audio-only reuse.
+   - **Not claimed as supported:** Extreme crops (`> 30%` area removed), arbitrary `90°`/`180°` rotations, heavily nested Picture-in-Picture (PiP) layouts, extreme speed changes outside `0.65×–1.55×`, or heavily blurred/abstracted edits are not yet benchmarked and may miss recall.
+   - Visual temporal alignment requires at least `2` monotonically aligned supporting keyframes per segment (single isolated frame hits are rejected to control false positives; very short reused cuts `< 1.5 s` may require denser frame sampling or High Accuracy extraction).
+3. **Local Audio Fingerprinting Scope & Speed-Change Bounds:**
    - Chromaprint (`chromaprint_fpcalc_v2`) and the pure-NumPy PCM fallback (`chroma_subfp_v1`) detect exact, re-encoded, gain-adjusted, and offset-embedded copies of the same recording; heavily pitch-shifted, time-stretched (`±15%+`), or heavily voice-over-masked music may reduce recall, and clips shorter than `~2.3 s` cannot form a 16-frame acoustic fingerprint patch.
    - Fingerprints generated under `chromaprint_fpcalc_v2` and `chroma_subfp_v1` are strictly isolated and never cross-matched. If `fpcalc` is installed later, previously indexed references should be re-analyzed to match under Chromaprint.
    - No AcoustID cloud API queries occur by default (optional user-triggered external lookups arrive in M9).
-3. **ONNX Model Weights & Vector Index Behavior:**
+4. **ONNX Model Weights & Vector Index Behavior:**
    - No AI model weights are bundled in the source repo or downloaded automatically. Without an installed ONNX model and active vector index, `Search Reference Library` transparently falls back to local exact & perceptual frame hashing and discloses this in the result limitations.
    - Switching the active ONNX model in **Settings → Models** preserves prior-model indexes in `index_versions` and marks references indexed only under a different model as `stale` until indexed/rebuilt under the newly selected model.
    - Hardware acceleration (`CoreMLExecutionProvider` on Apple Silicon, `DmlExecutionProvider` on Windows) may fall back to `CPUExecutionProvider` for specific quantized INT8 ops; Kakapo VG handles this automatically and reports the active provider.
-4. **Non-Native Container Preview (MKV / AVI / Exotic Codecs):**
+5. **Non-Native Container Preview (MKV / AVI / Exotic Codecs):**
    - Embedded WKWebView (macOS) and WebView2 (Windows) cannot natively decode Matroska (`.mkv`), AVI (`.avi`), or certain non-standard codecs inside `<video>`. Kakapo VG detects these cleanly and provides an on-demand local preview proxy (fast remux when H.264/AAC, or 720p transcode) plus keyframe filmstrip browsing without touching original source files.
-5. **Online Source Discovery (M9):** Not implemented; strictly disabled by default.
-6. **Cross-Platform Installers & LGPL Binary Bundling (M10):**
+6. **Online Source Discovery (M9):** Not implemented; strictly disabled by default.
+7. **Cross-Platform Installers & LGPL Binary Bundling (M10):**
    - Local development relies on system-installed `ffmpeg`/`ffprobe`/`fpcalc` (Homebrew FFmpeg on this host uses `--enable-gpl`, which is unsuitable for commercial redistribution and will be replaced by an LGPLv2.1+ build at M10).
    - GitHub Actions CI validates Frontend (Ubuntu) and Python + Rust/Tauri (`windows-latest` + `macos-latest`), though free-tier `macos-latest` runners may occasionally queue/cancel under external GitHub capacity pressure.
    - PyInstaller sidecar freezing, macOS Notarization, and Windows Authenticode signing are scheduled for M10.

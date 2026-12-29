@@ -113,8 +113,8 @@ def compare_video_frames(
             "Frame-level visual similarity does not establish copyright ownership, "
             "licensing, or infringement."
         ),
-        "Temporal sequence alignment across continuous segments is scheduled for Milestone M7.",
-        "Audio fingerprinting was not performed in this visual comparison.",
+        "Pairwise visual comparison inspects frame pairs only; use Temporal Matches & Evidence "
+        "for multi-frame temporal sequence alignment and combined audio corroboration.",
     ]
     if embedding_layer_status == "unavailable_no_model":
         limitations.append(

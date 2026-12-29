@@ -39,6 +39,7 @@ from kakapo_vg_engine.contracts.schemas import (
     AudioReferenceMatchDTO,
     AudioSearchData,
     BackupData,
+    ClearMatchesData,
     CollectionAudioMembershipData,
     CollectionAudioRequest,
     CollectionDeleteData,
@@ -72,6 +73,7 @@ from kakapo_vg_engine.contracts.schemas import (
     LibrarySearchData,
     LibrarySearchRequest,
     LibraryVideoMatchDTO,
+    MatchSegmentsRequest,
     ModelCancelData,
     ModelDeleteData,
     ModelImportRequest,
@@ -94,6 +96,7 @@ from kakapo_vg_engine.contracts.schemas import (
     VideoImportData,
     VideoImportRequest,
     VideoListData,
+    VideoMatchesData,
     VideoRecordDTO,
     VideoRole,
     utc_now_iso,
@@ -1831,6 +1834,99 @@ def create_router(
             ),
         )
 
+    @router.post("/videos/{video_id}/match-segments")
+    def match_video_segments(
+        request: Request,
+        video_id: str,
+        payload: MatchSegmentsRequest | None = None,
+    ) -> Any:
+        _, corr_id = _request_ids(request)
+        req = payload or MatchSegmentsRequest()
+
+        with session_factory() as session:
+            video = session.get(Video, video_id)
+            if video is None:
+                return _fail(
+                    request,
+                    "video.match_segments",
+                    status_code=404,
+                    code="VIDEO_NOT_FOUND",
+                    message="Requested video record does not exist.",
+                )
+            if req.collection_id is not None:
+                col = session.get(ReferenceCollection, req.collection_id)
+                if col is None:
+                    return _fail(
+                        request,
+                        "video.match_segments",
+                        status_code=404,
+                        code="COLLECTION_NOT_FOUND",
+                        message="Requested reference collection does not exist.",
+                    )
+            settings, _ = repository.get_settings(session)
+            profile = req.profile or ProcessingProfile(
+                str(settings.get("processing.profile", ProcessingProfile.BALANCED.value))
+            )
+            job = job_manager.create_job(
+                session,
+                job_type=JobType.ANALYZE_VIDEO,
+                profile=profile,
+                correlation_id=corr_id,
+                video_id=video_id,
+                config={
+                    "task": "match_segments",
+                    "video_id": video_id,
+                    "collection_id": req.collection_id,
+                    "enable_mirror": req.enable_mirror,
+                    "enable_crop": req.enable_crop,
+                    "enable_border_trim": req.enable_border_trim,
+                    "include_audio": req.include_audio,
+                    "max_references": req.max_references,
+                },
+                initial_message=(
+                    "Queued local temporal segment alignment and multimodal evidence scan."
+                ),
+            )
+            job_dto = repository.get_job_with_events(session, job.id)
+            assert job_dto is not None
+
+        job_worker.enqueue_match_video_segments(job_dto.id)
+        return _ok(request, "video.match_segments", job_dto)
+
+    @router.get("/videos/{video_id}/matches")
+    def list_video_matches(request: Request, video_id: str) -> Any:
+        with session_factory() as session:
+            video = session.get(Video, video_id)
+            if video is None:
+                return _fail(
+                    request,
+                    "video.list_matches",
+                    status_code=404,
+                    code="VIDEO_NOT_FOUND",
+                    message="Requested video record does not exist.",
+                )
+            data: VideoMatchesData = repository.list_video_matches(session, video_id)
+        return _ok(request, "video.list_matches", data)
+
+    @router.delete("/videos/{video_id}/matches")
+    def clear_video_matches(request: Request, video_id: str) -> Any:
+        with session_factory() as session:
+            video = session.get(Video, video_id)
+            if video is None:
+                return _fail(
+                    request,
+                    "video.clear_matches",
+                    status_code=404,
+                    code="VIDEO_NOT_FOUND",
+                    message="Requested video record does not exist.",
+                )
+            deleted = repository.clear_video_matches(session, video_id)
+        return _ok(
+            request,
+            "video.clear_matches",
+            ClearMatchesData(query_video_id=video_id, deleted_match_count=deleted),
+        )
+
     @router.get("/index/status")
     def get_index_status(request: Request) -> dict[str, Any]:
         with session_factory() as session:
@@ -2375,6 +2471,7 @@ def create_router(
                 "embed_video",
                 "index_reference",
                 "analyze_video_audio",
+                "match_segments",
             }:
                 video_id = str(cfg.get("video_id") or original.video_id or "")
                 video_dto = repository.get_video(session, video_id) if video_id else None
@@ -2393,6 +2490,7 @@ def create_router(
                     "embed_video": "Retrying local visual AI embedding generation.",
                     "index_reference": "Retrying local reference video indexing.",
                     "analyze_video_audio": "Retrying local video audio fingerprinting.",
+                    "match_segments": "Retrying local temporal segment matching.",
                 }
                 retry_msg = retry_msg_map[task]
                 new_job = job_manager.create_job(
@@ -2418,6 +2516,8 @@ def create_router(
                     job_worker.enqueue_index_reference(new_job_dto.id)
                 elif task == "analyze_video_audio":
                     job_worker.enqueue_analyze_video_audio(new_job_dto.id)
+                elif task == "match_segments":
+                    job_worker.enqueue_match_video_segments(new_job_dto.id)
                 else:
                     job_worker.enqueue_preview_proxy(new_job_dto.id)
 

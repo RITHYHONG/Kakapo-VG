@@ -42,9 +42,9 @@ Testing is mandatory across every milestone. No feature is promoted to `TESTED` 
 
 ---
 
-## 2. Accuracy Benchmark Protocol (M4 – M7)
+## 2. Accuracy Benchmark Protocol (M4 – M7 Active)
 
-Starting at M4 and culminating in M7, Kakapo VG will maintain a legally created synthetic + CC0/public-domain ground-truth video corpus generated reproducibly via FFmpeg transformation scripts:
+Starting at M4 and implemented as an automated offline CI benchmark suite in M7 (`engine/tests/test_matching_benchmarks.py` + `engine/tests/test_advanced_matching.py`), Kakapo VG synthesizes an asymmetric, multi-scene 18-second reference video + harmonic soundtrack locally via FFmpeg/OpenCV and evaluates all 14 ground-truth scenarios deterministically:
 
 | Category | Ground-Truth Expectation |
 |---|---|

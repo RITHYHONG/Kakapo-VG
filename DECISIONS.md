@@ -79,3 +79,14 @@ All major architectural, model, runtime, licensing, and storage decisions are re
 - **Status:** Accepted
 - **Context:** System macOS `/usr/bin/python3` is 3.9.6 (EOL/unsupported) while Homebrew's default `python3` is 3.14.2 (too new for ML/ONNX/OpenCV binary wheels). Both `3.11.14` and `3.12.14` are installed and managed via `uv`.
 - **Decision:** Target `requires-python = ">=3.11,<3.13"` and lock development & packaging to **CPython 3.12** via `uv`.
+
+---
+
+## ADR-010: Profile-Aware Query-Time Transformation Robustness & RANSAC/DP Temporal Alignment (1× Reference Index)
+- **Status:** Accepted (M7, 2026-12-29)
+- **Context:** Supporting cropped, mirrored, letterboxed, color-graded, subtitled, and speed-changed clips on an 8 GB RAM baseline requires resisting false positives on same-palette unrelated footage without multiplying the on-disk and in-memory USearch vector index by `3×–6×`.
+- **Decision:**
+  1. **Keep the reference USearch index strictly at `1×` size** and perform transformation robustness at **query time**, bounded by the active processing profile (`Eco`: single-pass; `Balanced`: symmetric matte border trimming + horizontal mirror + `64×36` multi-scale `TM_CCOEFF_NORMED` ZNCC crop verification; `Performance`: adds an in-memory 75% center-crop ONNX query pass reusing the single resident session).
+  2. **Require symmetric opposing matte bars with a sharp content-edge step** for border trimming (`detect_and_trim_borders`) so natural skies and smooth backdrops are never mistakenly clipped.
+  3. **Align sparse multi-signal frame correspondences via iterative RANSAC diagonal line fitting (`0.65×–1.55×` speed) + monotonic DP chaining**, requiring `>= 2` supporting keyframes per segment and rejecting low-ZNCC hash collisions.
+  4. **Persist visual, audio, and fused multimodal segments + separated `match_evidence` directly into existing SQLite tables** (`matches`, `match_segments`, `match_evidence`) with zero Alembic migration needed, exposing preliminary local match tiers while deferring formal configurable risk reports and PDF export to M8.

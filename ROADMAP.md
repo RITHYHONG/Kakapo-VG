@@ -34,11 +34,11 @@ Implementation strictly follows sequential milestone verification. **No mileston
 - **Scope:** Reversible Alembic migration `0002_collection_audio_assets`, FFmpeg ephemeral `11,025 Hz` mono PCM extraction, dual-engine offline audio fingerprinting (`chromaprint_fpcalc_v2` via `fpcalc` primary + transparent pure-NumPy `chroma_subfp_v1` fallback with silence masking and strict algorithm isolation), 3-band 16-bit inverted sub-fingerprint index with offset-delta histogramming & vectorized Hamming BER segment alignment, Local Audio Reference Library (`Videos | Audio Tracks` tabs with Reference Collections), automatic `ANALYZING_AUDIO` stage, and interactive `AudioMatchesPanel` with click-to-seek.
 - **Acceptance:** Accurately identifies exact, re-encoded, and offset-embedded audio segments against indexed standalone and video audio references while rejecting unrelated audio and silence completely offline across Python, React, and Rust.
 
-### M7 — Advanced Matching *(Next Milestone)*
-- **Scope:** Temporal sequence alignment (RANSAC offset voting + bounded DTW), contiguous segment grouping (`match_segments`), transformation robustness (mirroring, border-trim cropping, resize, color grade, overlays, speed changes), multi-signal evidence aggregation (`match_evidence`), formal ground-truth accuracy benchmark suite.
-- **Acceptance:** Measurable precision/recall/FPR and temporal alignment accuracy documented per transformation type in `TEST_REPORT.md`.
+### M7 — Advanced Matching *(Verified)*
+- **Scope:** Profile-aware query-time transformation robustness (`Eco` single-pass; `Balanced` symmetric matte border trim + horizontal mirror + multi-scale `64×36` ZNCC crop verification; `Performance` + center-crop ONNX pass) keeping the reference vector index at 1× size, iterative RANSAC + monotonic DP temporal sequence alignment (`0.65×–1.55×` speed), multimodal visual + M6 audio segment fusion persisted into existing `matches`/`match_segments`/`match_evidence` tables, cancellable `SEARCHING_REFERENCES → MATCHING_SEGMENTS → COMPLETED` background job + retry, `TemporalMatchesPanel` with click-to-seek & explainable evidence inspector, and 14-case offline ground-truth transformation benchmark suite.
+- **Acceptance:** Measurable precision (`1.000`), recall (`1.000`), FPR (`0.000`), and temporal IoU (`0.871–0.986`) documented per transformation type in `TEST_REPORT.md` across Python, React, and Rust.
 
-### M8 — Reporting
+### M8 — Reporting *(Next Milestone)*
 - **Scope:** Transparent risk classification engine (`LOW`/`MEDIUM`/`HIGH`/`REVIEW_REQUIRED`), interactive comparison timeline & side-by-side frame inspection UI, manual review notes, batch scanning queue, structured Markdown + PDF report generation (`reports`) with mandatory limitation disclosures.
 - **Acceptance:** User completes a full local investigation from import to exported PDF report with zero fabricated scores.
 

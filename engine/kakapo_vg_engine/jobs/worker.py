@@ -35,6 +35,7 @@ from kakapo_vg_engine.db import repository
 from kakapo_vg_engine.db.models import FrameEmbedding, ScanJob, Video
 from kakapo_vg_engine.indexing.manager import IndexManagerError, VisualIndexManager
 from kakapo_vg_engine.jobs.lifecycle import JobManager
+from kakapo_vg_engine.matching.aggregator import run_multimodal_library_matching
 from kakapo_vg_engine.media.ffmpeg import (
     MediaProcessingError,
     extract_scene_keyframes,
@@ -145,6 +146,12 @@ class BackgroundJobWorker:
             if self._closed:
                 return
             self._executor.submit(self._run_analyze_video_audio_job, job_id)
+
+    def enqueue_match_video_segments(self, job_id: str) -> None:
+        with self._shutdown_lock:
+            if self._closed:
+                return
+            self._executor.submit(self._run_match_video_segments_job, job_id)
 
     def shutdown(self, *, wait: bool = True) -> None:
         with self._shutdown_lock:
@@ -1982,6 +1989,183 @@ class BackgroundJobWorker:
         finally:
             if job_temp_dir is not None and (auto_clean or cancelled):
                 cleanup_temp_dir(job_temp_dir, self._config.temp_dir)
+            self._job_manager.unregister_active_job(job_id)
+
+    def _run_match_video_segments_job(self, job_id: str) -> None:
+        cancel_flag = self._job_manager.register_active_job(job_id)
+        try:
+            with self._session_factory() as session:
+                job = session.get(ScanJob, job_id)
+                if job is None or JobStatus(job.status) in TERMINAL_JOB_STATUSES:
+                    return
+                cfg: dict[str, Any] = json.loads(job.config_json or "{}")
+                profile = ProcessingProfile(job.profile)
+                video_id = str(cfg.get("video_id") or job.video_id or "")
+                collection_id = cfg.get("collection_id")
+                enable_mirror = cfg.get("enable_mirror")
+                enable_crop = cfg.get("enable_crop")
+                enable_border_trim = cfg.get("enable_border_trim")
+                include_audio = bool(cfg.get("include_audio", True))
+                max_references = int(cfg.get("max_references", 20))
+
+                self._job_manager.transition(
+                    session,
+                    job_id,
+                    JobStatus.INITIALIZING,
+                    message="Preparing local temporal visual and audio segment matching.",
+                    progress_percent=5.0,
+                )
+
+            max_threads, _, _, _, _, _, hardware_accel = self._load_runtime_settings()
+
+            with self._session_factory() as session:
+                if session.get(Video, video_id) is None:
+                    raise MediaProcessingError(
+                        "VIDEO_NOT_FOUND",
+                        "Target video record no longer exists.",
+                        retryable=False,
+                    )
+                self._job_manager.transition(
+                    session,
+                    job_id,
+                    JobStatus.SEARCHING_REFERENCES,
+                    message="Retrieving candidate references across local visual & audio indexes…",
+                    progress_percent=12.0,
+                    details={
+                        "profile": profile.value,
+                        "collection_id": collection_id,
+                        "include_audio": include_audio,
+                    },
+                )
+
+            def _on_stage_matching(candidate_count: int) -> None:
+                with self._session_factory() as st_session:
+                    self._job_manager.transition(
+                        st_session,
+                        job_id,
+                        JobStatus.MATCHING_SEGMENTS,
+                        message=(
+                            f"Aligning temporal sequences across {candidate_count} "
+                            f"candidate {'reference' if candidate_count == 1 else 'references'}…"
+                        ),
+                        progress_percent=50.0,
+                        details={"candidate_video_references": candidate_count},
+                    )
+
+            def _on_progress(pct: float, msg: str) -> None:
+                with self._session_factory() as prog_session:
+                    self._job_manager.update_progress(
+                        prog_session,
+                        job_id,
+                        progress_percent=pct,
+                        message=msg,
+                    )
+
+            with self._session_factory() as session:
+                outcome = run_multimodal_library_matching(
+                    session,
+                    query_video_id=video_id,
+                    artifacts_dir=self._config.artifacts_dir,
+                    index_manager=self._index_manager,
+                    model_manager=self._model_manager,
+                    embedder=self._embedder,
+                    profile=profile,
+                    hardware_acceleration=hardware_accel,
+                    max_cpu_threads=max_threads,
+                    fpcalc_bin=self._config.fpcalc_bin,
+                    collection_id=str(collection_id) if collection_id else None,
+                    enable_mirror=bool(enable_mirror) if enable_mirror is not None else None,
+                    enable_crop=bool(enable_crop) if enable_crop is not None else None,
+                    enable_border_trim=(
+                        bool(enable_border_trim) if enable_border_trim is not None else None
+                    ),
+                    include_audio=include_audio,
+                    max_references=max_references,
+                    cancel_check=cancel_flag.is_set,
+                    on_stage_matching=_on_stage_matching,
+                    progress_callback=_on_progress,
+                )
+
+                if cancel_flag.is_set():
+                    raise OperationCancelledError("Segment matching cancelled before persistence.")
+
+                total_segments = repository.replace_video_matches(
+                    session,
+                    scan_job_id=job_id,
+                    query_video_id=video_id,
+                    matches=outcome.matches,
+                )
+
+                match_count = len(outcome.matches)
+                summary_msg = (
+                    f"Aligned {total_segments} matching "
+                    f"{'segment' if total_segments == 1 else 'segments'} across "
+                    f"{match_count} local {'reference' if match_count == 1 else 'references'}."
+                    if match_count > 0
+                    else (
+                        f"Searched {outcome.searched_video_references} reference videos and "
+                        f"{outcome.searched_audio_references} audio references — no aligned "
+                        "matching segments exceeded threshold."
+                    )
+                )
+
+                self._job_manager.transition(
+                    session,
+                    job_id,
+                    JobStatus.COMPLETED,
+                    message=summary_msg,
+                    progress_percent=100.0,
+                    video_id=video_id,
+                    details={
+                        "searched_video_references": outcome.searched_video_references,
+                        "searched_audio_references": outcome.searched_audio_references,
+                        "matched_references": match_count,
+                        "matched_segments": total_segments,
+                    },
+                )
+
+        except OperationCancelledError as exc:
+            with self._session_factory() as session:
+                self._job_manager.cancel_job(session, job_id, reason=str(exc))
+        except KeyError as exc:
+            code = str(exc.args[0]) if exc.args else "NOT_FOUND"
+            with self._session_factory() as session:
+                self._fail_if_active(
+                    session,
+                    job_id,
+                    code=code,
+                    message="Requested video or reference collection no longer exists.",
+                    recoverable=False,
+                )
+        except PathSecurityError as exc:
+            with self._session_factory() as session:
+                self._fail_if_active(
+                    session, job_id, code=exc.code, message=exc.message, recoverable=False
+                )
+        except (
+            EmbeddingError,
+            IndexManagerError,
+            MediaProcessingError,
+            AudioProcessingError,
+        ) as exc:
+            with self._session_factory() as session:
+                self._fail_if_active(
+                    session,
+                    job_id,
+                    code=exc.code,
+                    message=exc.message,
+                    recoverable=exc.retryable,
+                )
+        except Exception:  # noqa: BLE001
+            with self._session_factory() as session:
+                self._fail_if_active(
+                    session,
+                    job_id,
+                    code="SEGMENT_MATCHING_ERROR",
+                    message="Unexpected error while aligning temporal video/audio segments.",
+                    recoverable=True,
+                )
+        finally:
             self._job_manager.unregister_active_job(job_id)
 
     def _fail_if_active(

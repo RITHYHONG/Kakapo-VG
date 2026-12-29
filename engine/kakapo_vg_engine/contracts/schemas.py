@@ -193,6 +193,7 @@ class VideoRecordDTO(BaseModel):
     audio_asset_id: str | None = None
     audio_fingerprint_count: int = 0
     audio_algorithm: str | None = None
+    matched_segment_count: int = 0
     collections: list[CollectionRefDTO] = Field(default_factory=list)
 
 
@@ -798,6 +799,83 @@ class AudioSearchData(BaseModel):
     skipped_incompatible_algorithm_count: int = 0
     matches: list[AudioReferenceMatchDTO] = Field(default_factory=list)
     limitations: list[str] = Field(default_factory=list)
+
+
+class MatchSegmentsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    collection_id: str | None = Field(default=None, max_length=64)
+    profile: ProcessingProfile | None = None
+    enable_mirror: bool | None = None
+    enable_crop: bool | None = None
+    enable_border_trim: bool | None = None
+    include_audio: bool = True
+    max_references: int = Field(default=20, ge=1, le=50)
+
+
+class MatchEvidenceDTO(BaseModel):
+    id: str
+    evidence_category: str
+    detection_method: str
+    query_frame_id: str | None = None
+    query_timestamp_sec: float | None = None
+    reference_frame_id: str | None = None
+    reference_timestamp_sec: float | None = None
+    metric_name: str
+    metric_value: float
+    algorithm_version: str
+    explanation: str
+    limitations_note: str
+    created_at: str
+
+
+class MatchSegmentDTO(BaseModel):
+    id: str
+    modality: str
+    query_start_sec: float
+    query_end_sec: float
+    ref_start_sec: float
+    ref_end_sec: float
+    matched_duration_sec: float
+    supporting_frame_count: int
+    confidence_score: float
+    transformation_indicators: list[str] = Field(default_factory=list)
+    evidence: list[MatchEvidenceDTO] = Field(default_factory=list)
+    created_at: str
+
+
+class PersistedMatchDTO(BaseModel):
+    id: str
+    scan_job_id: str
+    query_video_id: str
+    reference_video_id: str | None = None
+    reference_video_name: str | None = None
+    reference_audio_id: str | None = None
+    reference_audio_name: str | None = None
+    risk_category: RiskCategory
+    visual_similarity_score: float | None = None
+    audio_similarity_score: float | None = None
+    matched_duration_sec: float
+    coverage_ratio: float
+    summary: str
+    review_notes: str | None = None
+    created_at: str
+    segments: list[MatchSegmentDTO] = Field(default_factory=list)
+
+
+class VideoMatchesData(BaseModel):
+    query_video_id: str
+    latest_scan_job_id: str | None = None
+    latest_scan_at: str | None = None
+    total_matches: int = 0
+    total_segments: int = 0
+    matches: list[PersistedMatchDTO] = Field(default_factory=list)
+    limitations: list[str] = Field(default_factory=list)
+
+
+class ClearMatchesData(BaseModel):
+    query_video_id: str
+    deleted_match_count: int = 0
 
 
 VideoImportData.model_rebuild()
