@@ -13,14 +13,14 @@ export const Switch = React.forwardRef<
   <SwitchPrimitive.Root
     ref={ref}
     className={cn(
-      "peer inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border border-transparent bg-[var(--switch-off)] transition-colors duration-150 data-[state=checked]:bg-[var(--switch-on)] disabled:cursor-not-allowed disabled:opacity-50",
+      "peer inline-flex h-[22px] w-[40px] shrink-0 cursor-pointer items-center rounded-full border-0 p-[2px] bg-[var(--switch-off)] ring-1 ring-inset ring-[var(--switch-ring)] transition-colors duration-150 hover:bg-[var(--switch-off-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--bg-canvas)] data-[state=checked]:bg-[var(--switch-on)] data-[state=checked]:ring-transparent data-[state=checked]:hover:bg-[var(--switch-on-hover)] disabled:cursor-not-allowed disabled:opacity-45",
       className,
     )}
     {...props}
   >
     <SwitchPrimitive.Thumb
       className={cn(
-        "pointer-events-none block h-3.5 w-3.5 translate-x-0.5 rounded-full bg-white shadow-xs transition-transform duration-150 data-[state=checked]:translate-x-[18px] data-[state=checked]:bg-[var(--switch-thumb)]",
+        "pointer-events-none block h-[18px] w-[18px] translate-x-0 rounded-full bg-[var(--switch-thumb-off)] shadow-[0_1px_2px_rgba(0,0,0,0.28),0_0_1px_rgba(0,0,0,0.12)] transition-[translate,background-color] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] data-[state=checked]:translate-x-[18px] data-[state=checked]:bg-[var(--switch-thumb-on)]",
       )}
     />
   </SwitchPrimitive.Root>

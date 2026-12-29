@@ -90,11 +90,13 @@ export function FrameFilmstrip({
   const [selectedFrameId, setSelectedFrameId] = useState<string | null>(null);
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
   const [revealError, setRevealError] = useState<string | null>(null);
+  const [failedFrameIds, setFailedFrameIds] = useState<Record<string, boolean>>({});
 
   // Reset frame selection when switching videos
   useEffect(() => {
     setSelectedFrameId(null);
     setLightboxIndex(null);
+    setFailedFrameIds({});
   }, [video.id]);
 
   // Arrow-key navigation inside the frame lightbox
@@ -143,7 +145,7 @@ export function FrameFilmstrip({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <div className="w-48">
+          <div className="w-64">
             <SelectField
               ariaLabel="Keyframe extraction mode"
               value={selectedMode}
@@ -260,8 +262,8 @@ export function FrameFilmstrip({
                   onDoubleClick={() => setLightboxIndex(index)}
                   className="block w-full text-left cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
                 >
-                  <div className="relative aspect-video w-full overflow-hidden bg-black">
-                    {imgUrl ? (
+                  <div className="relative aspect-video w-full overflow-hidden bg-black text-zinc-300">
+                    {imgUrl && !failedFrameIds[frame.id] ? (
                       <img
                         src={imgUrl}
                         alt={`Frame ${frame.frame_index + 1} at ${formatPreciseTimecode(
@@ -269,11 +271,17 @@ export function FrameFilmstrip({
                         )}`}
                         loading="lazy"
                         decoding="async"
-                        className="h-full w-full object-cover"
+                        onError={() =>
+                          setFailedFrameIds((prev) =>
+                            prev[frame.id] ? prev : { ...prev, [frame.id]: true },
+                          )
+                        }
+                        className="h-full w-full object-cover text-xs text-zinc-300"
                       />
                     ) : (
-                      <div className="flex h-full w-full items-center justify-center text-[11px] font-mono-data text-zinc-400">
-                        #{frame.frame_index + 1}
+                      <div className="flex h-full w-full flex-col items-center justify-center gap-1 text-[11px] font-mono-data text-zinc-300">
+                        <Film className="h-4 w-4 text-zinc-400" aria-hidden="true" />
+                        <span>#{frame.frame_index + 1}</span>
                       </div>
                     )}
                   </div>
@@ -330,16 +338,27 @@ export function FrameFilmstrip({
         >
           {lightboxFrame ? (
             <div className="space-y-4">
-              <div className="aspect-video w-full overflow-hidden rounded-md bg-black">
-                {buildFrameImageUrl(lightboxFrame.id, desktopRuntime) ? (
+              <div className="aspect-video w-full overflow-hidden rounded-md bg-black text-zinc-300">
+                {buildFrameImageUrl(lightboxFrame.id, desktopRuntime) &&
+                !failedFrameIds[lightboxFrame.id] ? (
                   <img
                     src={buildFrameImageUrl(lightboxFrame.id, desktopRuntime)!}
                     alt={`Keyframe ${lightboxFrame.frame_index + 1}`}
-                    className="h-full w-full object-contain"
+                    onError={() =>
+                      setFailedFrameIds((prev) =>
+                        prev[lightboxFrame.id] ? prev : { ...prev, [lightboxFrame.id]: true },
+                      )
+                    }
+                    className="h-full w-full object-contain text-xs text-zinc-300"
                   />
                 ) : (
-                  <div className="flex h-full w-full items-center justify-center text-xs text-zinc-400">
-                    Desktop app required to load local frame image
+                  <div className="flex h-full w-full flex-col items-center justify-center gap-1.5 text-xs text-zinc-300">
+                    <Film className="h-5 w-5 text-zinc-400" aria-hidden="true" />
+                    <span>
+                      {desktopRuntime
+                        ? "Keyframe preview image unavailable"
+                        : "Desktop app required to load local frame image"}
+                    </span>
                   </div>
                 )}
               </div>
