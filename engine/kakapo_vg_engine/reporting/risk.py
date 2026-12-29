@@ -7,10 +7,20 @@ from dataclasses import dataclass, field
 from kakapo_vg_engine.contracts.schemas import (
     PersistedMatchDTO,
     RiskCategory,
+    SourceCandidateDTO,
+    SourceVerificationStatus,
     VideoRecordDTO,
 )
 
 RISK_POLICY_VERSION = "risk-policy-v1"
+
+_PROVIDER_DISPLAY_NAMES: dict[str, str] = {
+    "youtube_data_api": "YouTube Data API v3",
+    "youtube_oembed": "YouTube public oEmbed",
+    "vimeo_oembed": "Vimeo public oEmbed",
+    "acoustid": "AcoustID v2",
+    "manual_url": "Manual reference URL",
+}
 
 
 @dataclass(frozen=True)
@@ -32,6 +42,9 @@ class RiskAssessmentResult:
     coverage_ratio: float
     signal_counts: dict[str, int] = field(default_factory=dict)
     observed_transformations: list[str] = field(default_factory=list)
+    source_candidate_count: int = 0
+    confirmed_source_count: int = 0
+    online_providers_used: list[str] = field(default_factory=list)
     rationale_bullets: list[str] = field(default_factory=list)
     limitations: list[str] = field(default_factory=list)
 
@@ -63,6 +76,8 @@ def assess_video_risk(
     licensing_verified: bool = False,
     licensing_note: str | None = None,
     scan_scope: str = "local_only",
+    source_candidates: list[SourceCandidateDTO] | None = None,
+    online_providers_used: list[str] | None = None,
 ) -> RiskAssessmentResult:
     """Classify local copyright investigation risk using transparent, deterministic rules.
 
@@ -199,11 +214,46 @@ def assess_video_risk(
             "Kakapo VG does not independently validate licenses."
         )
 
+    candidates = list(source_candidates or [])
+    confirmed_sources = sum(
+        1 for c in candidates if c.verification_status == SourceVerificationStatus.USER_CONFIRMED
+    )
+    providers_used = sorted(
+        {p for p in (online_providers_used or []) if p}
+        | {c.provider for c in candidates if c.provider}
+    )
+
+    if candidates:
+        rationale.append(
+            f"Recorded {len(candidates)} external source "
+            f"{'candidate' if len(candidates) == 1 else 'candidates'} "
+            f"({confirmed_sources} user-confirmed) via optional online discovery. External "
+            "metadata is reported separately and does not automatically modify the local "
+            "similarity risk category."
+        )
+
     scope_desc = (
         f"collection '{collection_name}'"
         if collection_name
         else "the full local Reference Library"
     )
+    if scan_scope == "local_and_online":
+        provider_labels = [
+            _PROVIDER_DISPLAY_NAMES.get(p, p) for p in providers_used
+        ] or ["Optional online discovery"]
+        scope_limitation = (
+            f"Scan scope: local_and_online (explicit user-initiated public lookups: "
+            f"{', '.join(provider_labels)}; {len(candidates)} external source "
+            f"{'candidate' if len(candidates) == 1 else 'candidates'} recorded). "
+            "Kakapo VG did NOT query YouTube Content ID, Meta Rights Manager, or TikTok "
+            "internal copyright databases, and did not upload video files or frames."
+        )
+    else:
+        scope_limitation = (
+            "Scan scope: local_only. Kakapo VG did NOT query YouTube Content ID, Meta Rights "
+            "Manager, TikTok internal copyright databases, or any external online service."
+        )
+
     limitations: list[str] = [
         (
             f"Searched strictly offline against {references_searched_video} local reference "
@@ -211,10 +261,7 @@ def assess_video_risk(
             f"{references_searched_audio} local audio "
             f"{'reference' if references_searched_audio == 1 else 'references'} in {scope_desc}."
         ),
-        (
-            "Scan scope: local_only. Kakapo VG did NOT query YouTube Content ID, Meta Rights "
-            "Manager, TikTok internal copyright databases, or any external online service."
-        ),
+        scope_limitation,
         (
             f"Audio analysis status: {'checked' if audio_checked else 'not checked'} "
             + (
@@ -261,6 +308,9 @@ def assess_video_risk(
         coverage_ratio=coverage_ratio,
         signal_counts=signal_counts,
         observed_transformations=observed_transforms,
+        source_candidate_count=len(candidates),
+        confirmed_source_count=confirmed_sources,
+        online_providers_used=providers_used,
         rationale_bullets=rationale,
         limitations=limitations,
     )

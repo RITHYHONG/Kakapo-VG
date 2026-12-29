@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, Copy, DatabaseBackup, RefreshCw, Save, Trash2 } from "lucide-react";
+import { Check, Copy, DatabaseBackup, KeyRound, RefreshCw, Save, ShieldAlert, Trash2 } from "lucide-react";
 import { Controller, useForm } from "react-hook-form";
 import { EXTRACTION_MODE_OPTIONS } from "@/components/media/FrameFilmstrip";
 import {
@@ -20,10 +20,10 @@ import {
   TabsList,
   TabsTrigger,
 } from "@/components/ui/primitives";
-import { getBridge, IpcClientError } from "@/lib/ipc-client";
+import { getBridge, IpcClientError, type DiscoveryCredentialProvider } from "@/lib/ipc-client";
 import { formatBytes } from "@/lib/utils";
 import { SettingsFormSchema, type SettingsFormValues } from "@/lib/validation";
-import { useAppStore } from "@/stores/app-store";
+import { useAppStore, type SettingsTab } from "@/stores/app-store";
 
 const PROFILE_OPTIONS = [
   { value: "eco", label: "Eco — Low memory usage" },
@@ -47,9 +47,15 @@ export function SettingsView() {
   const queryClient = useQueryClient();
   const currentTheme = useAppStore((s) => s.theme);
   const setTheme = useAppStore((s) => s.setTheme);
+  const settingsTab = useAppStore((s) => s.settingsTab);
+  const setSettingsTab = useAppStore((s) => s.setSettingsTab);
 
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const [cleanupNotice, setCleanupNotice] = useState<string | null>(null);
+  const [ytKeyDraft, setYtKeyDraft] = useState("");
+  const [acoustIdKeyDraft, setAcoustIdKeyDraft] = useState("");
+  const [credentialNotice, setCredentialNotice] = useState<string | null>(null);
+  const [credentialError, setCredentialError] = useState<string | null>(null);
   const [backupResult, setBackupResult] = useState<{
     path: string;
     size: number;
@@ -60,6 +66,12 @@ export function SettingsView() {
   const settingsQuery = useQuery({
     queryKey: ["settings"],
     queryFn: () => getBridge().getSettings(),
+    retry: false,
+  });
+
+  const credentialsQuery = useQuery({
+    queryKey: ["discovery-credentials"],
+    queryFn: () => getBridge().getDiscoveryCredentialsStatus(),
     retry: false,
   });
 
@@ -89,6 +101,8 @@ export function SettingsView() {
       copyImportedVideos: false,
       autoCleanTemp: true,
       onlineDiscoveryEnabled: false,
+      youtubeApiEnabled: false,
+      acoustIdEnabled: false,
       telemetryEnabled: false,
       theme: currentTheme,
     },
@@ -115,6 +129,8 @@ export function SettingsView() {
       copyImportedVideos: Boolean(s["storage.copy_imported_videos"] ?? false),
       autoCleanTemp: Boolean(s["storage.auto_clean_temp"] ?? true),
       onlineDiscoveryEnabled: Boolean(s["privacy.online_discovery_enabled"] ?? false),
+      youtubeApiEnabled: Boolean(s["discovery.youtube_api_enabled"] ?? false),
+      acoustIdEnabled: Boolean(s["discovery.acoustid_enabled"] ?? false),
       telemetryEnabled: Boolean(s["privacy.telemetry_enabled"] ?? false),
       theme: (s["ui.theme"] as SettingsFormValues["theme"]) ?? currentTheme,
     });
@@ -148,6 +164,8 @@ export function SettingsView() {
         "storage.copy_imported_videos": values.copyImportedVideos,
         "storage.auto_clean_temp": values.autoCleanTemp,
         "privacy.online_discovery_enabled": values.onlineDiscoveryEnabled,
+        "discovery.youtube_api_enabled": values.onlineDiscoveryEnabled && values.youtubeApiEnabled,
+        "discovery.acoustid_enabled": values.onlineDiscoveryEnabled && values.acoustIdEnabled,
         "privacy.telemetry_enabled": values.telemetryEnabled,
         "ui.theme": values.theme,
       }),
@@ -195,6 +213,44 @@ export function SettingsView() {
     },
   });
 
+  const saveCredentialMutation = useMutation({
+    mutationFn: (vars: { provider: DiscoveryCredentialProvider; apiKey: string }) =>
+      getBridge().setDiscoveryCredential(vars.provider, vars.apiKey),
+    onSuccess: (_status, vars) => {
+      setCredentialError(null);
+      if (vars.provider === "youtube_data_api") {
+        setYtKeyDraft("");
+        setCredentialNotice("Saved YouTube Data API v3 key to OS Keychain.");
+      } else {
+        setAcoustIdKeyDraft("");
+        setCredentialNotice("Saved AcoustID API key to OS Keychain.");
+      }
+      void queryClient.invalidateQueries({ queryKey: ["discovery-credentials"] });
+    },
+    onError: (err) => {
+      setCredentialNotice(null);
+      setCredentialError(err instanceof IpcClientError ? err.message : String(err));
+    },
+  });
+
+  const deleteCredentialMutation = useMutation({
+    mutationFn: (provider: DiscoveryCredentialProvider) =>
+      getBridge().deleteDiscoveryCredential(provider),
+    onSuccess: (_status, provider) => {
+      setCredentialError(null);
+      setCredentialNotice(
+        provider === "youtube_data_api"
+          ? "Removed YouTube Data API v3 key from OS Keychain."
+          : "Removed AcoustID API key from OS Keychain.",
+      );
+      void queryClient.invalidateQueries({ queryKey: ["discovery-credentials"] });
+    },
+    onError: (err) => {
+      setCredentialNotice(null);
+      setCredentialError(err instanceof IpcClientError ? err.message : String(err));
+    },
+  });
+
   const handleCopyBackupPath = async () => {
     if (!backupResult) return;
     try {
@@ -208,11 +264,16 @@ export function SettingsView() {
 
   const diag = diagnosticsQuery.data;
   const storage = storageQuery.data;
+  const creds = credentialsQuery.data;
+  const onlineDiscoveryWatched = form.watch("onlineDiscoveryEnabled");
   const errors = form.formState.errors;
 
   return (
     <div className="mx-auto max-w-3xl">
-      <Tabs defaultValue="general">
+      <Tabs
+        value={settingsTab}
+        onValueChange={(val) => setSettingsTab(val as SettingsTab)}
+      >
         <TabsList>
           <TabsTrigger value="general">General</TabsTrigger>
           <TabsTrigger value="models">Models</TabsTrigger>
@@ -517,6 +578,34 @@ export function SettingsView() {
                     />
                   )}
                 />
+                {onlineDiscoveryWatched ? (
+                  <>
+                    <Controller
+                      control={form.control}
+                      name="youtubeApiEnabled"
+                      render={({ field }) => (
+                        <PreferenceRow
+                          title="Enable YouTube Data API v3 metadata search"
+                          description="Off by default. Uses your own Google API key for explicit public keyword searches (~100 quota units per search; never accesses Content ID)."
+                          checked={field.value}
+                          onCheckedChange={field.onChange}
+                        />
+                      )}
+                    />
+                    <Controller
+                      control={form.control}
+                      name="acoustIdEnabled"
+                      render={({ field }) => (
+                        <PreferenceRow
+                          title="Enable optional AcoustID audio lookup"
+                          description="Off by default. Sends only a compact Chromaprint fingerprint (never raw audio). Public tier is free for non-commercial use only."
+                          checked={field.value}
+                          onCheckedChange={field.onChange}
+                        />
+                      )}
+                    />
+                  </>
+                ) : null}
                 <Controller
                   control={form.control}
                   name="telemetryEnabled"
@@ -537,6 +626,180 @@ export function SettingsView() {
               isSaving={saveMutation.isPending}
               disabled={!getBridge().isDesktopRuntime()}
             />
+
+            <section className="space-y-4 border-t border-[var(--border-subtle)] pt-6">
+              <div>
+                <h2 className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
+                  <KeyRound className="h-4 w-4 text-[var(--text-secondary)]" aria-hidden="true" />
+                  Discovery API Keys (OS Keychain)
+                </h2>
+                <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+                  Optional user-supplied keys are stored exclusively in macOS Keychain or Windows
+                  Credential Manager — never in SQLite, logs, or plain files, and never read back
+                  into the UI.
+                </p>
+              </div>
+
+              {credentialError ? (
+                <ErrorBanner title="Credential update failed" message={credentialError} />
+              ) : null}
+
+              {credentialNotice ? (
+                <div aria-live="polite" className="text-xs">
+                  <StatusDot tone="ok" label={credentialNotice} />
+                </div>
+              ) : null}
+
+              <div className="divide-y divide-[var(--border-subtle)] border-y border-[var(--border-subtle)]">
+                {/* YouTube Data API v3 Key */}
+                <div className="space-y-2.5 py-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="text-sm font-medium text-[var(--text-primary)]">
+                        YouTube Data API v3 Key
+                      </div>
+                      <p className="mt-0.5 text-xs text-[var(--text-muted)]">
+                        Default project quota: 10,000 units/day (search.list = 100 units,
+                        videos.list = 1 unit). Not required for keyless YouTube/Vimeo oEmbed links.
+                      </p>
+                    </div>
+                    <StatusDot
+                      tone={creds?.youtube_configured ? "ok" : "neutral"}
+                      label={
+                        creds?.youtube_configured ? "Configured in OS Keychain" : "Not configured"
+                      }
+                    />
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Input
+                      id="setting-youtube-api-key"
+                      aria-label="YouTube Data API v3 key"
+                      type="password"
+                      autoComplete="off"
+                      spellCheck={false}
+                      placeholder={
+                        creds?.youtube_configured
+                          ? "Enter new key to replace stored YouTube key…"
+                          : "Paste your Google YouTube Data API v3 key…"
+                      }
+                      value={ytKeyDraft}
+                      onChange={(e) => setYtKeyDraft(e.target.value)}
+                      className="font-mono-data flex-1 text-xs"
+                    />
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      disabled={
+                        !getBridge().isDesktopRuntime() ||
+                        ytKeyDraft.trim().length < 8 ||
+                        saveCredentialMutation.isPending
+                      }
+                      onClick={() =>
+                        saveCredentialMutation.mutate({
+                          provider: "youtube_data_api",
+                          apiKey: ytKeyDraft.trim(),
+                        })
+                      }
+                    >
+                      Save Key
+                    </Button>
+                    {creds?.youtube_configured ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        disabled={
+                          !getBridge().isDesktopRuntime() || deleteCredentialMutation.isPending
+                        }
+                        onClick={() => deleteCredentialMutation.mutate("youtube_data_api")}
+                      >
+                        Remove
+                      </Button>
+                    ) : null}
+                  </div>
+                </div>
+
+                {/* AcoustID API v2 Key */}
+                <div className="space-y-2.5 py-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="text-sm font-medium text-[var(--text-primary)]">
+                        AcoustID Application API Key
+                      </div>
+                      <p className="mt-0.5 text-xs text-[var(--text-muted)]">
+                        Rate limit: 3 requests/second. Requires local Chromaprint fpcalc; local
+                        offline audio matching does not need this key.
+                      </p>
+                    </div>
+                    <StatusDot
+                      tone={creds?.acoustid_configured ? "ok" : "neutral"}
+                      label={
+                        creds?.acoustid_configured ? "Configured in OS Keychain" : "Not configured"
+                      }
+                    />
+                  </div>
+                  <div className="flex items-start gap-2 text-[11px] text-[var(--text-secondary)]">
+                    <ShieldAlert
+                      className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--status-warn-dot)]"
+                      aria-hidden="true"
+                    />
+                    <span>
+                      AcoustID public web service is free for non-commercial use only. Commercial
+                      applications require a commercial license from AcoustID OÜ.
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Input
+                      id="setting-acoustid-api-key"
+                      aria-label="AcoustID API key"
+                      type="password"
+                      autoComplete="off"
+                      spellCheck={false}
+                      placeholder={
+                        creds?.acoustid_configured
+                          ? "Enter new key to replace stored AcoustID key…"
+                          : "Paste your AcoustID application key…"
+                      }
+                      value={acoustIdKeyDraft}
+                      onChange={(e) => setAcoustIdKeyDraft(e.target.value)}
+                      className="font-mono-data flex-1 text-xs"
+                    />
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      disabled={
+                        !getBridge().isDesktopRuntime() ||
+                        acoustIdKeyDraft.trim().length < 8 ||
+                        saveCredentialMutation.isPending
+                      }
+                      onClick={() =>
+                        saveCredentialMutation.mutate({
+                          provider: "acoustid",
+                          apiKey: acoustIdKeyDraft.trim(),
+                        })
+                      }
+                    >
+                      Save Key
+                    </Button>
+                    {creds?.acoustid_configured ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        disabled={
+                          !getBridge().isDesktopRuntime() || deleteCredentialMutation.isPending
+                        }
+                        onClick={() => deleteCredentialMutation.mutate("acoustid")}
+                      >
+                        Remove
+                      </Button>
+                    ) : null}
+                  </div>
+                </div>
+              </div>
+            </section>
 
             <section className="space-y-4 border-t border-[var(--border-subtle)] pt-6">
               <div className="flex flex-wrap items-center justify-between gap-3">

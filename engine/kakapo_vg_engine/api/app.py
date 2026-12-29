@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 
+import httpx
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -17,6 +18,7 @@ from kakapo_vg_engine.config import EngineConfig
 from kakapo_vg_engine.contracts.schemas import ApiEnvelope, ApiError
 from kakapo_vg_engine.db import repository
 from kakapo_vg_engine.db.engine import build_session_factory, create_sqlite_engine, run_migrations
+from kakapo_vg_engine.discovery.http_client import DiscoveryHttpClient
 from kakapo_vg_engine.indexing.manager import VisualIndexManager
 from kakapo_vg_engine.jobs.lifecycle import JobManager
 from kakapo_vg_engine.jobs.worker import BackgroundJobWorker
@@ -56,6 +58,7 @@ def create_engine_app(
     bound_port_getter: Callable[[], int | None] | None = None,
     shutdown_callback: Callable[[], None] | None = None,
     model_catalog: tuple[ModelCatalogEntry, ...] = MODEL_CATALOG,
+    discovery_http_transport: httpx.BaseTransport | None = None,
 ) -> EngineRuntime:
     """Initialize directories, run Alembic migrations, recover crashed jobs, and wire FastAPI."""
     config.ensure_directories()
@@ -168,6 +171,7 @@ def create_engine_app(
         )
         return JSONResponse(status_code=500, content=envelope.model_dump())
 
+    discovery_http_client = DiscoveryHttpClient(transport=discovery_http_transport)
     router = create_router(
         config=config,
         session_factory=session_factory,
@@ -178,6 +182,7 @@ def create_engine_app(
         index_manager=index_manager,
         recovered_job_count=recovered_job_count,
         shutdown_callback=shutdown_callback,
+        discovery_http_client=discovery_http_client,
     )
     app.include_router(router)
 

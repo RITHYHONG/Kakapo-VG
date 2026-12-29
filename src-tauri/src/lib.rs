@@ -1,14 +1,18 @@
 pub mod commands;
+pub mod credentials;
 pub mod error;
 pub mod ipc;
 pub mod media_protocol;
 pub mod security;
 pub mod sidecar;
 
+use std::sync::Arc;
+
 use tauri::{Manager, RunEvent};
 use tracing::warn;
 
 use crate::commands::AppState;
+use crate::credentials::OsKeyringStore;
 use crate::ipc::EngineClient;
 use crate::sidecar::{resolve_workspace_engine_dir, SidecarManager};
 
@@ -24,6 +28,7 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_opener::init())
         .register_asynchronous_uri_scheme_protocol(
             media_protocol::MEDIA_SCHEME,
             |ctx, request, responder| {
@@ -47,7 +52,11 @@ pub fn run() {
                 }
             });
 
-            app.manage(AppState { sidecar, client });
+            app.manage(AppState {
+                sidecar,
+                client,
+                credentials: Arc::new(OsKeyringStore),
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -111,6 +120,18 @@ pub fn run() {
             commands::delete_report,
             commands::export_report_file,
             commands::start_batch_scan,
+            commands::get_discovery_credentials_status,
+            commands::set_discovery_credential,
+            commands::delete_discovery_credential,
+            commands::list_source_candidates,
+            commands::save_source_candidate,
+            commands::inspect_reference_url,
+            commands::update_source_candidate,
+            commands::delete_source_candidate,
+            commands::search_youtube_discovery,
+            commands::lookup_acoustid_discovery,
+            commands::open_external_url,
+            commands::reveal_frame_in_folder,
         ])
         .build(tauri::generate_context!())
         .expect("Failed to build Kakapo VG desktop application");

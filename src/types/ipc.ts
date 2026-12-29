@@ -101,6 +101,7 @@ export const VideoRecordSchema = z.object({
   matched_segment_count: z.number().int().default(0),
   report_count: z.number().int().default(0),
   latest_report_risk: z.enum(["LOW", "MEDIUM", "HIGH", "REVIEW_REQUIRED"]).nullable().optional(),
+  source_candidate_count: z.number().int().default(0),
   collections: z.array(CollectionRefSchema).default([]),
 });
 export type VideoRecord = z.infer<typeof VideoRecordSchema>;
@@ -742,6 +743,7 @@ export const ReportRecordSchema = z.object({
   pdf_size_bytes: z.number().int().default(0),
   matched_reference_count: z.number().int().default(0),
   matched_segment_count: z.number().int().default(0),
+  source_candidate_count: z.number().int().default(0),
   created_at: z.string(),
 });
 export type ReportRecord = z.infer<typeof ReportRecordSchema>;
@@ -764,6 +766,97 @@ export const ExportReportResultSchema = z.object({
   size_bytes: z.number().int().default(0),
 });
 export type ExportReportResult = z.infer<typeof ExportReportResultSchema>;
+
+export const SourceVerificationStatusSchema = z.enum([
+  "unverified",
+  "user_confirmed",
+  "dismissed",
+]);
+export type SourceVerificationStatus = z.infer<typeof SourceVerificationStatusSchema>;
+
+export const DiscoveryCredentialsStatusSchema = z.object({
+  youtube_configured: z.boolean(),
+  acoustid_configured: z.boolean(),
+});
+export type DiscoveryCredentialsStatus = z.infer<typeof DiscoveryCredentialsStatusSchema>;
+
+export const SourceCandidateSchema = z.object({
+  id: z.string(),
+  scan_job_id: z.string(),
+  query_video_id: z.string(),
+  provider: z.string(),
+  source_url: z.string(),
+  title: z.string().nullable().optional(),
+  channel_or_author: z.string().nullable().optional(),
+  published_at: z.string().nullable().optional(),
+  verification_status: SourceVerificationStatusSchema.default("unverified"),
+  evidence_notes: z.string().nullable().optional(),
+  created_at: z.string(),
+});
+export type SourceCandidate = z.infer<typeof SourceCandidateSchema>;
+
+export const SourceCandidateListSchema = z.object({
+  query_video_id: z.string(),
+  items: z.array(SourceCandidateSchema).default([]),
+  total: z.number().int().default(0),
+  online_discovery_ran: z.boolean().default(false),
+  online_providers_used: z.array(z.string()).default([]),
+});
+export type SourceCandidateList = z.infer<typeof SourceCandidateListSchema>;
+
+export const InspectReferenceUrlResultSchema = z.object({
+  candidate: SourceCandidateSchema,
+  metadata_fetched: z.boolean().default(false),
+  metadata_note: z.string().nullable().optional(),
+  deduplicated: z.boolean().default(false),
+});
+export type InspectReferenceUrlResult = z.infer<typeof InspectReferenceUrlResultSchema>;
+
+export const DiscoverySearchHitSchema = z.object({
+  provider: z.string(),
+  source_url: z.string(),
+  title: z.string().nullable().optional(),
+  channel_or_author: z.string().nullable().optional(),
+  published_at: z.string().nullable().optional(),
+  score: z.number().nullable().optional(),
+  summary: z.string().nullable().optional(),
+  already_saved: z.boolean().default(false),
+});
+export type DiscoverySearchHit = z.infer<typeof DiscoverySearchHitSchema>;
+
+export const YouTubeSearchResultSchema = z.object({
+  scan_job_id: z.string(),
+  query: z.string(),
+  quota_units_estimated: z.number().int().default(100),
+  items: z.array(DiscoverySearchHitSchema).default([]),
+  limitations: z.array(z.string()).default([]),
+});
+export type YouTubeSearchResult = z.infer<typeof YouTubeSearchResultSchema>;
+
+export const AcoustIdLookupResultSchema = z.object({
+  scan_job_id: z.string(),
+  duration_seconds: z.number(),
+  items: z.array(DiscoverySearchHitSchema).default([]),
+  limitations: z.array(z.string()).default([]),
+});
+export type AcoustIdLookupResult = z.infer<typeof AcoustIdLookupResultSchema>;
+
+export const DeleteSourceCandidateResultSchema = z.object({
+  deleted_candidate_id: z.string(),
+});
+export type DeleteSourceCandidateResult = z.infer<typeof DeleteSourceCandidateResultSchema>;
+
+export const OpenExternalUrlResultSchema = z.object({
+  opened: z.boolean(),
+  url: z.string(),
+});
+export type OpenExternalUrlResult = z.infer<typeof OpenExternalUrlResultSchema>;
+
+export const RevealFrameResultSchema = z.object({
+  revealed: z.boolean(),
+  frame_id: z.string(),
+});
+export type RevealFrameResult = z.infer<typeof RevealFrameResultSchema>;
 
 export function envelopeSchema<T extends z.ZodTypeAny>(dataSchema: T) {
   return z.object({

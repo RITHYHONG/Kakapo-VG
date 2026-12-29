@@ -29,6 +29,8 @@ export const SettingsFormSchema = z.object({
   copyImportedVideos: z.boolean(),
   autoCleanTemp: z.boolean(),
   onlineDiscoveryEnabled: z.boolean(),
+  youtubeApiEnabled: z.boolean(),
+  acoustIdEnabled: z.boolean(),
   telemetryEnabled: z.boolean(),
   theme: z.enum(["dark", "light"]),
 });

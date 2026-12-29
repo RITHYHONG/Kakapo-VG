@@ -2216,6 +2216,10 @@ class BackgroundJobWorker:
             collection_name = collection_name or resolved_col
 
         audio_checked = bool(video_dto.audio_fingerprint_count > 0)
+        source_candidates = repository.list_source_candidates(session, video_id)
+        online_ran, online_providers = repository.has_online_discovery_activity(session, video_id)
+        scan_scope = "local_and_online" if online_ran else "local_only"
+
         assessment = assess_video_risk(
             video=video_dto,
             matches=matches_data.matches,
@@ -2225,7 +2229,9 @@ class BackgroundJobWorker:
             audio_checked=audio_checked,
             licensing_verified=licensing_verified,
             licensing_note=licensing_note,
-            scan_scope="local_only",
+            scan_scope=scan_scope,
+            source_candidates=source_candidates,
+            online_providers_used=online_providers,
         )
 
         report_id = str(uuid.uuid4())
@@ -2236,6 +2242,7 @@ class BackgroundJobWorker:
             video=video_dto,
             assessment=assessment,
             matches=matches_data.matches,
+            source_candidates=source_candidates,
         )
 
         pdf_rel_path: str | None = None
@@ -2257,6 +2264,7 @@ class BackgroundJobWorker:
                 assessment=assessment,
                 matches=matches_data.matches,
                 frame_rel_paths=rel_map,
+                source_candidates=source_candidates,
             )
             pdf_rel_path = pdf_info.relative_path
 

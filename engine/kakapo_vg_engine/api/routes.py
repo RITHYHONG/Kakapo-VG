@@ -26,11 +26,15 @@ from kakapo_vg_engine.audio.extractor import (
 from kakapo_vg_engine.audio.fingerprint import (
     ALGO_CHROMAPRINT_FPCALC,
     active_audio_algorithm,
+    compute_encoded_chromaprint_from_wav,
     fingerprint_normalized_wav,
+    resolve_fpcalc_binary,
 )
 from kakapo_vg_engine.audio.matcher import match_audio_against_candidates
 from kakapo_vg_engine.config import EngineConfig, detect_hardware
 from kakapo_vg_engine.contracts.schemas import (
+    AcoustIdLookupData,
+    AcoustIdLookupRequest,
     AnalyzeVideoAudioRequest,
     ApiEnvelope,
     ApiError,
@@ -56,9 +60,11 @@ from kakapo_vg_engine.contracts.schemas import (
     DashboardStatsData,
     DeleteAudioAssetData,
     DeleteReportData,
+    DeleteSourceCandidateData,
     DeleteVideoData,
     DetectScenesRequest,
     DiagnosticsData,
+    DiscoverySearchHitDTO,
     EmbedVideoRequest,
     EventLevel,
     ExtractedFrameListData,
@@ -71,6 +77,8 @@ from kakapo_vg_engine.contracts.schemas import (
     IndexVerifyData,
     IndexVersionDTO,
     IndexVideoRequest,
+    InspectReferenceUrlData,
+    InspectReferenceUrlRequest,
     JobListData,
     JobRecordDTO,
     JobStatus,
@@ -92,16 +100,20 @@ from kakapo_vg_engine.contracts.schemas import (
     ResolvedReportPdfData,
     RetryJobData,
     RiskCategory,
+    SaveSourceCandidateRequest,
     SceneListData,
     SearchVideoAudioRequest,
     SettingsData,
     SettingsUpdateRequest,
     ShutdownData,
+    SourceCandidateDTO,
+    SourceCandidateListData,
     StorageCleanupData,
     StorageCleanupRequest,
     StorageSummaryData,
     UpdateCollectionRequest,
     UpdateMatchReviewNotesRequest,
+    UpdateSourceCandidateRequest,
     VideoComparisonData,
     VideoImportData,
     VideoImportRequest,
@@ -109,11 +121,22 @@ from kakapo_vg_engine.contracts.schemas import (
     VideoMatchesData,
     VideoRecordDTO,
     VideoRole,
+    YouTubeSearchData,
+    YouTubeSearchRequest,
     utc_now_iso,
 )
 from kakapo_vg_engine.db import repository
 from kakapo_vg_engine.db.engine import backup_sqlite_database
 from kakapo_vg_engine.db.models import ModelVersion, ReferenceCollection, ScanJob, Video
+from kakapo_vg_engine.discovery import (
+    YOUTUBE_SEARCH_QUOTA_UNITS,
+    DiscoveryError,
+    DiscoveryHttpClient,
+    canonicalize_source_url,
+    inspect_reference_url,
+    lookup_acoustid_recording,
+    search_youtube_metadata,
+)
 from kakapo_vg_engine.indexing.manager import IndexManagerError, VisualIndexManager
 from kakapo_vg_engine.jobs.lifecycle import JobManager
 from kakapo_vg_engine.jobs.worker import BackgroundJobWorker
@@ -672,8 +695,12 @@ def create_router(
     index_manager: VisualIndexManager,
     recovered_job_count: int,
     shutdown_callback: Any | None = None,
+    discovery_http_client: DiscoveryHttpClient | None = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/v1")
+    discovery_http = discovery_http_client or DiscoveryHttpClient()
+    youtube_key_header = "X-KakapoVG-YouTube-Key"
+    acoustid_key_header = "X-KakapoVG-AcoustID-Key"
 
     def _build_model_list(session: Session) -> ModelListData:
         hw = detect_hardware(config.ffmpeg_bin, config.ffprobe_bin, config.fpcalc_bin)
@@ -2682,6 +2709,18 @@ def create_router(
             task = str(cfg.get("task") or "import_metadata")
             profile = ProcessingProfile(original.profile)
 
+            if task == "online_discovery":
+                return _fail(
+                    request,
+                    "job.retry",
+                    status_code=409,
+                    code="JOB_NOT_RETRYABLE",
+                    message=(
+                        "Online discovery lookups require explicit re-initiation from Analysis "
+                        "Results and are never automatically retried."
+                    ),
+                )
+
             if task == "reindex_library":
                 new_job = job_manager.create_job(
                     session,
@@ -2861,6 +2900,730 @@ def create_router(
                 job=result.job,
                 video=result.video,
                 exact_duplicate_of_video_ids=result.exact_duplicate_of_video_ids,
+            ),
+        )
+
+    # ------------------------------------------------------------------
+    # M9: Strictly Optional, Disabled-by-Default Online Source Discovery
+    # ------------------------------------------------------------------
+
+    @router.get("/videos/{video_id}/source-candidates")
+    def list_source_candidates_route(request: Request, video_id: str) -> Any:
+        with session_factory() as session:
+            if session.get(Video, video_id) is None:
+                return _fail(
+                    request,
+                    "discovery.candidates.list",
+                    status_code=404,
+                    code="VIDEO_NOT_FOUND",
+                    message="Requested video record does not exist.",
+                )
+            items = repository.list_source_candidates(session, video_id)
+            online_ran, providers_used = repository.has_online_discovery_activity(
+                session, video_id
+            )
+        return _ok(
+            request,
+            "discovery.candidates.list",
+            SourceCandidateListData(
+                query_video_id=video_id,
+                items=items,
+                total=len(items),
+                online_discovery_ran=online_ran,
+                online_providers_used=providers_used,
+            ),
+        )
+
+    @router.post("/videos/{video_id}/source-candidates")
+    def save_source_candidate_route(
+        request: Request, video_id: str, payload: SaveSourceCandidateRequest
+    ) -> Any:
+        _, corr_id = _request_ids(request)
+        try:
+            canonical_url, _, _ = canonicalize_source_url(payload.source_url)
+        except DiscoveryError as exc:
+            return _fail(
+                request,
+                "discovery.candidates.save",
+                status_code=exc.status_code,
+                code=exc.code,
+                message=exc.message,
+                retryable=exc.retryable,
+            )
+
+        with session_factory() as session:
+            if session.get(Video, video_id) is None:
+                return _fail(
+                    request,
+                    "discovery.candidates.save",
+                    status_code=404,
+                    code="VIDEO_NOT_FOUND",
+                    message="Requested video record does not exist.",
+                )
+            audit_job_id: str | None = None
+            if payload.scan_job_id:
+                existing_job = session.get(ScanJob, payload.scan_job_id)
+                if existing_job is not None and existing_job.video_id == video_id:
+                    audit_job_id = existing_job.id
+            if audit_job_id is None:
+                job = job_manager.create_job(
+                    session,
+                    job_type=JobType.ANALYZE_VIDEO,
+                    profile=ProcessingProfile.BALANCED,
+                    correlation_id=corr_id,
+                    video_id=video_id,
+                    config={
+                        "task": "online_discovery",
+                        "provider": payload.provider,
+                        "query_video_id": video_id,
+                        "network_called": payload.provider != "manual_url",
+                    },
+                    initial_message=f"Saved external source candidate ({payload.provider}).",
+                )
+                job_manager.transition(
+                    session,
+                    job.id,
+                    JobStatus.INITIALIZING,
+                    message="Validating external source reference locally.",
+                    progress_percent=35.0,
+                )
+                job_manager.transition(
+                    session,
+                    job.id,
+                    JobStatus.SEARCHING_REFERENCES,
+                    message="Recording verified external source reference locally.",
+                    progress_percent=75.0,
+                )
+                job_manager.transition(
+                    session,
+                    job.id,
+                    JobStatus.COMPLETED,
+                    message=f"Saved source candidate ({payload.provider}).",
+                    progress_percent=100.0,
+                    video_id=video_id,
+                )
+                audit_job_id = job.id
+
+            dto, _ = repository.upsert_source_candidate(
+                session,
+                scan_job_id=audit_job_id,
+                query_video_id=video_id,
+                provider=payload.provider,
+                source_url=canonical_url,
+                title=payload.title,
+                channel_or_author=payload.channel_or_author,
+                published_at=payload.published_at,
+                evidence_notes=payload.evidence_notes,
+            )
+        return _ok(request, "discovery.candidates.save", dto)
+
+    @router.post("/videos/{video_id}/source-candidates/url")
+    def inspect_reference_url_route(
+        request: Request, video_id: str, payload: InspectReferenceUrlRequest
+    ) -> Any:
+        _, corr_id = _request_ids(request)
+        with session_factory() as session:
+            if session.get(Video, video_id) is None:
+                return _fail(
+                    request,
+                    "discovery.url.inspect",
+                    status_code=404,
+                    code="VIDEO_NOT_FOUND",
+                    message="Requested video record does not exist.",
+                )
+            settings, _ = repository.get_settings(session)
+            online_enabled = bool(settings.get("privacy.online_discovery_enabled", False))
+            youtube_enabled = bool(settings.get("discovery.youtube_api_enabled", False))
+
+        if payload.fetch_metadata and not online_enabled:
+            return _fail(
+                request,
+                "discovery.url.inspect",
+                status_code=403,
+                code="ONLINE_DISCOVERY_DISABLED",
+                message=(
+                    "Online source discovery is disabled. Enable it in Settings → Storage & "
+                    "Privacy or uncheck metadata lookup to attach this URL offline."
+                ),
+            )
+
+        yt_key = (
+            (request.headers.get(youtube_key_header) or "").strip()
+            if (payload.fetch_metadata and youtube_enabled)
+            else None
+        )
+
+        # Create audit job first (never storing any API key or credential)
+        with session_factory() as session:
+            job = job_manager.create_job(
+                session,
+                job_type=JobType.ANALYZE_VIDEO,
+                profile=ProcessingProfile.BALANCED,
+                correlation_id=corr_id,
+                video_id=video_id,
+                config={
+                    "task": "online_discovery",
+                    "provider": "url_inspect",
+                    "query_video_id": video_id,
+                    "fetch_metadata": payload.fetch_metadata,
+                    "network_called": payload.fetch_metadata,
+                },
+                initial_message=(
+                    "Checking user-provided reference URL via public oEmbed."
+                    if payload.fetch_metadata
+                    else "Attaching manual reference URL offline."
+                ),
+            )
+            audit_job_id = job.id
+            job_manager.transition(
+                session,
+                audit_job_id,
+                JobStatus.INITIALIZING,
+                message="Validating public HTTPS reference URL.",
+                progress_percent=20.0,
+            )
+            job_manager.transition(
+                session,
+                audit_job_id,
+                JobStatus.SEARCHING_REFERENCES,
+                message=(
+                    "Querying allowlisted public oEmbed metadata endpoint…"
+                    if payload.fetch_metadata
+                    else "Recording manual reference URL locally without external requests."
+                ),
+                progress_percent=60.0,
+            )
+
+        try:
+            inspected = inspect_reference_url(
+                discovery_http,
+                raw_url=payload.url,
+                fetch_metadata=payload.fetch_metadata,
+                user_title=payload.title,
+                user_author=payload.channel_or_author,
+                youtube_api_key=yt_key,
+            )
+        except DiscoveryError as exc:
+            with session_factory() as session:
+                job_manager.transition(
+                    session,
+                    audit_job_id,
+                    JobStatus.FAILED,
+                    message=exc.message,
+                    level=EventLevel.ERROR,
+                    error_code=exc.code,
+                    error_message=exc.message,
+                    recoverable=exc.retryable,
+                )
+            return _fail(
+                request,
+                "discovery.url.inspect",
+                status_code=exc.status_code,
+                code=exc.code,
+                message=exc.message,
+                retryable=exc.retryable,
+            )
+
+        with session_factory() as session:
+            cand_dto, deduplicated = repository.upsert_source_candidate(
+                session,
+                scan_job_id=audit_job_id,
+                query_video_id=video_id,
+                provider=inspected.provider,
+                source_url=inspected.source_url,
+                title=inspected.title,
+                channel_or_author=inspected.channel_or_author,
+                published_at=inspected.published_at,
+                evidence_notes=payload.evidence_notes,
+            )
+            job_row = session.get(ScanJob, audit_job_id)
+            if job_row is not None:
+                job_row.config_json = json.dumps(
+                    {
+                        "task": "online_discovery",
+                        "provider": inspected.provider,
+                        "query_video_id": video_id,
+                        "network_called": inspected.metadata_fetched,
+                    }
+                )
+            job_manager.transition(
+                session,
+                audit_job_id,
+                JobStatus.COMPLETED,
+                message=(
+                    f"Fetched public metadata ({inspected.provider}) and saved source candidate."
+                    if inspected.metadata_fetched
+                    else "Attached manual reference URL locally."
+                ),
+                progress_percent=100.0,
+                video_id=video_id,
+                details={
+                    "provider": inspected.provider,
+                    "metadata_fetched": inspected.metadata_fetched,
+                    "candidate_id": cand_dto.id,
+                },
+            )
+
+        return _ok(
+            request,
+            "discovery.url.inspect",
+            InspectReferenceUrlData(
+                candidate=cand_dto,
+                metadata_fetched=inspected.metadata_fetched,
+                metadata_note=inspected.metadata_note,
+                deduplicated=deduplicated,
+            ),
+        )
+
+    @router.patch("/source-candidates/{candidate_id}")
+    def update_source_candidate_route(
+        request: Request, candidate_id: str, payload: UpdateSourceCandidateRequest
+    ) -> Any:
+        fields_set = payload.model_fields_set
+        with session_factory() as session:
+            updated: SourceCandidateDTO | None = repository.update_source_candidate(
+                session,
+                candidate_id,
+                verification_status=payload.verification_status,
+                evidence_notes=payload.evidence_notes,
+                update_notes="evidence_notes" in fields_set,
+            )
+        if updated is None:
+            return _fail(
+                request,
+                "discovery.candidates.update",
+                status_code=404,
+                code="SOURCE_CANDIDATE_NOT_FOUND",
+                message="Requested source candidate does not exist.",
+            )
+        return _ok(request, "discovery.candidates.update", updated)
+
+    @router.delete("/source-candidates/{candidate_id}")
+    def delete_source_candidate_route(request: Request, candidate_id: str) -> Any:
+        with session_factory() as session:
+            deleted = repository.delete_source_candidate(session, candidate_id)
+        if not deleted:
+            return _fail(
+                request,
+                "discovery.candidates.delete",
+                status_code=404,
+                code="SOURCE_CANDIDATE_NOT_FOUND",
+                message="Requested source candidate does not exist.",
+            )
+        return _ok(
+            request,
+            "discovery.candidates.delete",
+            DeleteSourceCandidateData(deleted_candidate_id=candidate_id),
+        )
+
+    @router.post("/discovery/youtube/search")
+    def search_youtube_discovery_route(
+        request: Request, payload: YouTubeSearchRequest
+    ) -> Any:
+        _, corr_id = _request_ids(request)
+        with session_factory() as session:
+            settings, _ = repository.get_settings(session)
+            online_enabled = bool(settings.get("privacy.online_discovery_enabled", False))
+            youtube_enabled = bool(settings.get("discovery.youtube_api_enabled", False))
+            video_exists = session.get(Video, payload.video_id) is not None
+
+        if not online_enabled:
+            return _fail(
+                request,
+                "discovery.youtube.search",
+                status_code=403,
+                code="ONLINE_DISCOVERY_DISABLED",
+                message=(
+                    "Online source discovery is disabled. Enable it in Settings → Storage & "
+                    "Privacy before running external searches."
+                ),
+            )
+        if not youtube_enabled:
+            return _fail(
+                request,
+                "discovery.youtube.search",
+                status_code=403,
+                code="YOUTUBE_DISCOVERY_DISABLED",
+                message=(
+                    "YouTube Data API v3 search is disabled. Enable it in Settings → Storage & "
+                    "Privacy."
+                ),
+            )
+        if not video_exists:
+            return _fail(
+                request,
+                "discovery.youtube.search",
+                status_code=404,
+                code="VIDEO_NOT_FOUND",
+                message="Requested video record does not exist.",
+            )
+
+        api_key = (request.headers.get(youtube_key_header) or "").strip()
+        if not api_key:
+            return _fail(
+                request,
+                "discovery.youtube.search",
+                status_code=400,
+                code="API_KEY_NOT_CONFIGURED",
+                message=(
+                    "No YouTube Data API v3 key is configured in OS Keychain. Add your key in "
+                    "Settings → Storage & Privacy."
+                ),
+            )
+
+        with session_factory() as session:
+            job = job_manager.create_job(
+                session,
+                job_type=JobType.ANALYZE_VIDEO,
+                profile=ProcessingProfile.BALANCED,
+                correlation_id=corr_id,
+                video_id=payload.video_id,
+                config={
+                    "task": "online_discovery",
+                    "provider": "youtube_data_api",
+                    "query_video_id": payload.video_id,
+                    "query": payload.query.strip()[:256],
+                    "max_results": payload.max_results,
+                    "network_called": True,
+                },
+                initial_message="Running explicit public YouTube Data API v3 metadata search.",
+            )
+            audit_job_id = job.id
+            job_manager.transition(
+                session,
+                audit_job_id,
+                JobStatus.INITIALIZING,
+                message="Validating YouTube metadata search request.",
+                progress_percent=20.0,
+            )
+            job_manager.transition(
+                session,
+                audit_job_id,
+                JobStatus.SEARCHING_REFERENCES,
+                message="Querying public YouTube Data API v3 search.list…",
+                progress_percent=65.0,
+            )
+
+        try:
+            hits = search_youtube_metadata(
+                discovery_http,
+                api_key=api_key,
+                query=payload.query,
+                max_results=payload.max_results,
+                published_before=payload.published_before,
+                published_after=payload.published_after,
+            )
+        except DiscoveryError as exc:
+            with session_factory() as session:
+                job_manager.transition(
+                    session,
+                    audit_job_id,
+                    JobStatus.FAILED,
+                    message=exc.message,
+                    level=EventLevel.ERROR,
+                    error_code=exc.code,
+                    error_message=exc.message,
+                    recoverable=exc.retryable,
+                )
+            return _fail(
+                request,
+                "discovery.youtube.search",
+                status_code=exc.status_code,
+                code=exc.code,
+                message=exc.message,
+                retryable=exc.retryable,
+            )
+
+        with session_factory() as session:
+            existing_urls = {
+                c.source_url for c in repository.list_source_candidates(session, payload.video_id)
+            }
+            job_manager.transition(
+                session,
+                audit_job_id,
+                JobStatus.COMPLETED,
+                message=(
+                    f"YouTube public metadata search returned {len(hits)} "
+                    f"{'candidate' if len(hits) == 1 else 'candidates'}."
+                ),
+                progress_percent=100.0,
+                video_id=payload.video_id,
+                details={
+                    "provider": "youtube_data_api",
+                    "result_count": len(hits),
+                    "quota_units_estimated": YOUTUBE_SEARCH_QUOTA_UNITS,
+                },
+            )
+
+        return _ok(
+            request,
+            "discovery.youtube.search",
+            YouTubeSearchData(
+                scan_job_id=audit_job_id,
+                query=payload.query.strip(),
+                quota_units_estimated=YOUTUBE_SEARCH_QUOTA_UNITS,
+                items=[
+                    DiscoverySearchHitDTO(
+                        provider=h.provider,
+                        source_url=h.source_url,
+                        title=h.title,
+                        channel_or_author=h.channel_or_author,
+                        published_at=h.published_at,
+                        score=h.score,
+                        summary=h.summary,
+                        already_saved=h.source_url in existing_urls,
+                    )
+                    for h in hits
+                ],
+                limitations=[
+                    "Searches public YouTube Data API v3 text metadata only (~100 quota units per "
+                    "request). Kakapo VG never accesses YouTube Content ID or private rights data.",
+                    "Video files and extracted frames were NOT uploaded during this search.",
+                ],
+            ),
+        )
+
+    @router.post("/discovery/acoustid/lookup")
+    def lookup_acoustid_discovery_route(
+        request: Request, payload: AcoustIdLookupRequest
+    ) -> Any:
+        _, corr_id = _request_ids(request)
+        with session_factory() as session:
+            settings, _ = repository.get_settings(session)
+            online_enabled = bool(settings.get("privacy.online_discovery_enabled", False))
+            acoustid_enabled = bool(settings.get("discovery.acoustid_enabled", False))
+            raw_threads = settings.get("processing.max_cpu_threads")
+            max_threads = int(raw_threads) if isinstance(raw_threads, (int, float)) else None
+            video_dto = repository.get_video(session, payload.video_id)
+            cached_fp_id, cached_dur, cached_encoded = (
+                repository.get_cached_encoded_audio_fingerprint(session, payload.video_id)
+                if video_dto is not None
+                else (None, None, None)
+            )
+
+        if not online_enabled:
+            return _fail(
+                request,
+                "discovery.acoustid.lookup",
+                status_code=403,
+                code="ONLINE_DISCOVERY_DISABLED",
+                message=(
+                    "Online source discovery is disabled. Enable it in Settings → Storage & "
+                    "Privacy before running AcoustID lookups."
+                ),
+            )
+        if not acoustid_enabled:
+            return _fail(
+                request,
+                "discovery.acoustid.lookup",
+                status_code=403,
+                code="ACOUSTID_DISCOVERY_DISABLED",
+                message=(
+                    "Optional AcoustID lookup is disabled. Enable it in Settings → Storage & "
+                    "Privacy (note: free public tier is for non-commercial use only)."
+                ),
+            )
+        if video_dto is None:
+            return _fail(
+                request,
+                "discovery.acoustid.lookup",
+                status_code=404,
+                code="VIDEO_NOT_FOUND",
+                message="Requested video record does not exist.",
+            )
+        if not video_dto.metadata or not video_dto.metadata.has_audio:
+            return _fail(
+                request,
+                "discovery.acoustid.lookup",
+                status_code=422,
+                code="VIDEO_HAS_NO_AUDIO",
+                message="This video contains no audio stream to look up on AcoustID.",
+            )
+
+        api_key = (request.headers.get(acoustid_key_header) or "").strip()
+        if not api_key:
+            return _fail(
+                request,
+                "discovery.acoustid.lookup",
+                status_code=400,
+                code="API_KEY_NOT_CONFIGURED",
+                message=(
+                    "No AcoustID API key is configured in OS Keychain. Add your key in "
+                    "Settings → Storage & Privacy."
+                ),
+            )
+
+        duration_sec = float(
+            cached_dur or video_dto.metadata.duration_seconds or 0.0
+        )
+        encoded_fp = cached_encoded
+
+        if not encoded_fp:
+            if not resolve_fpcalc_binary(config.fpcalc_bin):
+                return _fail(
+                    request,
+                    "discovery.acoustid.lookup",
+                    status_code=422,
+                    code="FPCALC_REQUIRED_FOR_ACOUSTID",
+                    message=(
+                        "AcoustID lookup requires the local Chromaprint fpcalc binary. Offline "
+                        "audio matching remains available via the built-in PCM chromagram engine."
+                    ),
+                )
+            temp_dir: Path | None = None
+            try:
+                canonical_source = validate_import_video_path(video_dto.source_path)
+                temp_dir = create_safe_job_temp_dir(
+                    config.temp_dir, f"acoustid_{uuid.uuid4().hex[:12]}"
+                )
+                temp_wav = temp_dir / "acoustid_11025_mono.wav"
+                stderr_log = temp_dir / "ffmpeg_acoustid.log"
+                decoded_dur = extract_normalized_mono_wav(
+                    canonical_source,
+                    temp_wav,
+                    stderr_log_path=stderr_log,
+                    duration_seconds=video_dto.metadata.duration_seconds,
+                    ffmpeg_bin=config.ffmpeg_bin,
+                    max_cpu_threads=max_threads,
+                )
+                fp_dur, encoded_fp = compute_encoded_chromaprint_from_wav(
+                    temp_wav, fpcalc_bin=config.fpcalc_bin
+                )
+                duration_sec = decoded_dur or fp_dur
+                if cached_fp_id is not None:
+                    with session_factory() as session:
+                        repository.cache_encoded_audio_fingerprint(
+                            session, cached_fp_id, encoded_fp
+                        )
+            except PathSecurityError as exc:
+                return _fail(
+                    request,
+                    "discovery.acoustid.lookup",
+                    status_code=404 if exc.code == "FILE_NOT_FOUND" else 400,
+                    code=exc.code,
+                    message=exc.message,
+                )
+            except AudioProcessingError as exc:
+                return _fail(
+                    request,
+                    "discovery.acoustid.lookup",
+                    status_code=422,
+                    code=exc.code,
+                    message=exc.message,
+                    retryable=exc.retryable,
+                )
+            finally:
+                if temp_dir is not None:
+                    cleanup_temp_dir(temp_dir, config.temp_dir)
+
+        with session_factory() as session:
+            job = job_manager.create_job(
+                session,
+                job_type=JobType.ANALYZE_VIDEO,
+                profile=ProcessingProfile.BALANCED,
+                correlation_id=corr_id,
+                video_id=payload.video_id,
+                config={
+                    "task": "online_discovery",
+                    "provider": "acoustid",
+                    "query_video_id": payload.video_id,
+                    "min_score": payload.min_score,
+                    "network_called": True,
+                },
+                initial_message="Running explicit AcoustID v2 acoustic fingerprint lookup.",
+            )
+            audit_job_id = job.id
+            job_manager.transition(
+                session,
+                audit_job_id,
+                JobStatus.INITIALIZING,
+                message="Prepared compressed Chromaprint fingerprint (no raw audio uploaded).",
+                progress_percent=30.0,
+            )
+            job_manager.transition(
+                session,
+                audit_job_id,
+                JobStatus.SEARCHING_REFERENCES,
+                message="Querying AcoustID v2 public database…",
+                progress_percent=70.0,
+            )
+
+        try:
+            hits = lookup_acoustid_recording(
+                discovery_http,
+                api_key=api_key,
+                duration_seconds=duration_sec,
+                encoded_fingerprint=encoded_fp,
+                min_score=payload.min_score,
+            )
+        except DiscoveryError as exc:
+            with session_factory() as session:
+                job_manager.transition(
+                    session,
+                    audit_job_id,
+                    JobStatus.FAILED,
+                    message=exc.message,
+                    level=EventLevel.ERROR,
+                    error_code=exc.code,
+                    error_message=exc.message,
+                    recoverable=exc.retryable,
+                )
+            return _fail(
+                request,
+                "discovery.acoustid.lookup",
+                status_code=exc.status_code,
+                code=exc.code,
+                message=exc.message,
+                retryable=exc.retryable,
+            )
+
+        with session_factory() as session:
+            existing_urls = {
+                c.source_url for c in repository.list_source_candidates(session, payload.video_id)
+            }
+            job_manager.transition(
+                session,
+                audit_job_id,
+                JobStatus.COMPLETED,
+                message=(
+                    f"AcoustID lookup returned {len(hits)} recording "
+                    f"{'candidate' if len(hits) == 1 else 'candidates'}."
+                ),
+                progress_percent=100.0,
+                video_id=payload.video_id,
+                details={
+                    "provider": "acoustid",
+                    "result_count": len(hits),
+                    "duration_seconds": round(duration_sec, 2),
+                },
+            )
+
+        return _ok(
+            request,
+            "discovery.acoustid.lookup",
+            AcoustIdLookupData(
+                scan_job_id=audit_job_id,
+                duration_seconds=round(duration_sec, 2),
+                items=[
+                    DiscoverySearchHitDTO(
+                        provider=h.provider,
+                        source_url=h.source_url,
+                        title=h.title,
+                        channel_or_author=h.channel_or_author,
+                        published_at=h.published_at,
+                        score=h.score,
+                        summary=h.summary,
+                        already_saved=h.source_url in existing_urls,
+                    )
+                    for h in hits
+                ],
+                limitations=[
+                    "Only the compact Chromaprint acoustic fingerprint and clip duration were sent "
+                    "to AcoustID v2 — no raw audio or video file was uploaded.",
+                    "AcoustID public web service is free for non-commercial use only (commercial "
+                    "use requires a license from AcoustID OÜ). Recording metadata does not prove "
+                    "copyright ownership or licensing.",
+                ],
             ),
         )
 

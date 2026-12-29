@@ -5,6 +5,7 @@ export type ThemeMode = "dark" | "light";
 export type LibraryViewMode = "table" | "grid";
 export type LibraryTab = "videos" | "audio";
 export type HistoryTab = "jobs" | "reports";
+export type SettingsTab = "general" | "models" | "privacy" | "engine";
 
 interface AppStoreState {
   activeSection: NavSection;
@@ -13,6 +14,7 @@ interface AppStoreState {
   selectedJobId: string | null;
   libraryTab: LibraryTab;
   historyTab: HistoryTab;
+  settingsTab: SettingsTab;
   libraryViewMode: LibraryViewMode;
   librarySearch: string;
   libraryRoleFilter: "all" | VideoRole;
@@ -28,6 +30,7 @@ interface AppStoreState {
   selectJob: (jobId: string | null, navigateToHistory?: boolean) => void;
   setLibraryTab: (tab: LibraryTab) => void;
   setHistoryTab: (tab: HistoryTab) => void;
+  setSettingsTab: (tab: SettingsTab) => void;
   setLibraryViewMode: (mode: LibraryViewMode) => void;
   setLibrarySearch: (search: string) => void;
   setLibraryRoleFilter: (role: "all" | VideoRole) => void;
@@ -51,6 +54,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   selectedJobId: null,
   libraryTab: "videos",
   historyTab: "jobs",
+  settingsTab: "general",
   libraryViewMode: "table",
   librarySearch: "",
   libraryRoleFilter: "all",
@@ -88,6 +92,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   setLibraryTab: (libraryTab) => set({ libraryTab }),
   setHistoryTab: (historyTab) => set({ historyTab }),
+  setSettingsTab: (settingsTab) => set({ settingsTab }),
   setLibraryViewMode: (libraryViewMode) => set({ libraryViewMode }),
   setLibrarySearch: (librarySearch) => set({ librarySearch }),
   setLibraryRoleFilter: (libraryRoleFilter) => set({ libraryRoleFilter }),

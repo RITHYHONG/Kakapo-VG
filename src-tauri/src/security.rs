@@ -1,8 +1,10 @@
 use std::fmt;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
 use rand::rngs::OsRng;
 use rand::RngCore;
+use url::{Host, Url};
 
 use crate::error::KakapoVgError;
 
@@ -245,6 +247,164 @@ pub fn validate_local_export_path(raw: &str, expected_ext: &str) -> Result<PathB
     Ok(final_path)
 }
 
+fn is_public_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+    let is_benchmark = octets[0] == 198 && (octets[1] == 18 || octets[1] == 19);
+    !(ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || ip.is_multicast()
+        || is_cgnat
+        || is_benchmark)
+}
+
+fn is_public_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_public_ipv4(v4);
+    }
+    let seg0 = ip.segments()[0];
+    let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
+    let is_unicast_link_local = (seg0 & 0xffc0) == 0xfe80;
+    !(ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || is_unique_local
+        || is_unicast_link_local)
+}
+
+/// Validate a public HTTPS external URL before opening it in the system browser.
+pub fn validate_external_https_url(raw: &str) -> Result<String, KakapoVgError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 {
+        return Err(KakapoVgError::InvalidUrl(
+            "External URL must be between 1 and 2048 characters.".to_string(),
+        ));
+    }
+    if trimmed
+        .chars()
+        .any(|c| (c as u32) < 32 || (c as u32) == 127 || c.is_whitespace())
+    {
+        return Err(KakapoVgError::InvalidUrl(
+            "External URL contains disallowed whitespace or control characters.".to_string(),
+        ));
+    }
+
+    let parsed = Url::parse(trimmed)
+        .map_err(|_| KakapoVgError::InvalidUrl("External URL is not a valid URL.".to_string()))?;
+
+    if parsed.scheme() != "https" {
+        return Err(KakapoVgError::InvalidUrl(
+            "Only public https:// URLs can be opened externally.".to_string(),
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(KakapoVgError::InvalidUrl(
+            "External URLs with embedded credentials are not permitted.".to_string(),
+        ));
+    }
+    if let Some(port) = parsed.port() {
+        if port != 443 {
+            return Err(KakapoVgError::InvalidUrl(
+                "Only standard HTTPS port 443 URLs can be opened externally.".to_string(),
+            ));
+        }
+    }
+
+    match parsed.host() {
+        Some(Host::Domain(domain)) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            let blocked_exact = matches!(
+                lower.as_str(),
+                "localhost"
+                    | "localhost.localdomain"
+                    | "ip6-localhost"
+                    | "ip6-loopback"
+                    | "metadata.google.internal"
+                    | "metadata"
+            );
+            let blocked_suffix = lower.ends_with(".local")
+                || lower.ends_with(".localhost")
+                || lower.ends_with(".internal")
+                || lower.ends_with(".home.arpa");
+            if blocked_exact || blocked_suffix || !lower.contains('.') {
+                return Err(KakapoVgError::InvalidUrl(
+                    "Localhost, private network, and single-label hosts cannot be opened."
+                        .to_string(),
+                ));
+            }
+        }
+        Some(Host::Ipv4(ip)) => {
+            if !is_public_ipv4(ip) {
+                return Err(KakapoVgError::InvalidUrl(
+                    "Private, loopback, and link-local IPv4 addresses cannot be opened."
+                        .to_string(),
+                ));
+            }
+        }
+        Some(Host::Ipv6(ip)) => {
+            if !is_public_ipv6(ip) {
+                return Err(KakapoVgError::InvalidUrl(
+                    "Private, loopback, and link-local IPv6 addresses cannot be opened."
+                        .to_string(),
+                ));
+            }
+        }
+        None => {
+            return Err(KakapoVgError::InvalidUrl(
+                "External URL must include a public hostname.".to_string(),
+            ));
+        }
+    }
+
+    Ok(parsed.to_string())
+}
+
+/// Validate a sidecar-resolved local keyframe image path before revealing it in Finder/Explorer.
+pub fn validate_local_frame_reveal_path(raw: &str) -> Result<PathBuf, KakapoVgError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.chars().any(|c| (c as u32) < 32) {
+        return Err(KakapoVgError::InvalidPath(
+            "Keyframe path is empty or contains disallowed characters.".to_string(),
+        ));
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute() {
+        return Err(KakapoVgError::InvalidPath(
+            "Keyframe path must be absolute.".to_string(),
+        ));
+    }
+    let canonical = std::fs::canonicalize(path).map_err(|_| {
+        KakapoVgError::InvalidPath("Extracted keyframe file no longer exists on disk.".to_string())
+    })?;
+    let meta = std::fs::metadata(&canonical).map_err(|_| {
+        KakapoVgError::InvalidPath("Unable to inspect extracted keyframe file.".to_string())
+    })?;
+    if !meta.is_file() {
+        return Err(KakapoVgError::InvalidPath(
+            "Resolved keyframe path is not a regular file.".to_string(),
+        ));
+    }
+    let valid_ext = canonical
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| {
+            e.eq_ignore_ascii_case("jpg")
+                || e.eq_ignore_ascii_case("jpeg")
+                || e.eq_ignore_ascii_case("png")
+        })
+        .unwrap_or(false);
+    if !valid_ext {
+        return Err(KakapoVgError::InvalidPath(
+            "Only extracted JPEG/PNG keyframe files can be revealed.".to_string(),
+        ));
+    }
+    Ok(canonical)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -308,6 +468,44 @@ mod tests {
         assert!(validate_local_export_path("relative/report.pdf", "pdf").is_err());
         assert!(validate_local_export_path("/nonexistent_dir_xyz_99/report.pdf", "pdf").is_err());
         assert!(validate_local_export_path("/tmp/bad\0report.pdf", "pdf").is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validates_external_https_urls_strictly() {
+        assert!(validate_external_https_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ").is_ok());
+        assert!(validate_external_https_url("https://lens.google.com/").is_ok());
+        assert!(validate_external_https_url("https://tineye.com/").is_ok());
+
+        assert!(validate_external_https_url("http://www.youtube.com/watch?v=abc").is_err());
+        assert!(validate_external_https_url("file:///etc/passwd").is_err());
+        assert!(validate_external_https_url("javascript:alert(1)").is_err());
+        assert!(validate_external_https_url("https://localhost/admin").is_err());
+        assert!(validate_external_https_url("https://127.0.0.1/internal").is_err());
+        assert!(validate_external_https_url("https://169.254.169.254/latest/meta-data").is_err());
+        assert!(validate_external_https_url("https://192.168.1.10/").is_err());
+        assert!(validate_external_https_url("https://[::1]/").is_err());
+        assert!(validate_external_https_url("https://user:pass@example.com/").is_err());
+        assert!(validate_external_https_url("https://example.com:8443/").is_err());
+    }
+
+    #[test]
+    fn validates_local_frame_reveal_paths() {
+        let dir = std::env::temp_dir().join(format!(
+            "kakapo-vg-frame-reveal-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let jpg = dir.join("frame_001.jpg");
+        let exe = dir.join("script.sh");
+        std::fs::write(&jpg, b"\xff\xd8\xff\xe0").expect("write jpg");
+        std::fs::write(&exe, b"#!/bin/sh").expect("write sh");
+
+        assert!(validate_local_frame_reveal_path(jpg.to_str().unwrap()).is_ok());
+        assert!(validate_local_frame_reveal_path(exe.to_str().unwrap()).is_err());
+        assert!(validate_local_frame_reveal_path(dir.to_str().unwrap()).is_err());
+        assert!(validate_local_frame_reveal_path("relative/frame.jpg").is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

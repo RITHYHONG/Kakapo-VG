@@ -94,6 +94,14 @@ Separate detection signals cleanly (`engine/kakapo_vg_engine/reporting/risk.py`,
 - **Offline Export & Review Provenance:** Persists structured Markdown in `reports.summary_markdown`, renders deterministic pure-Python **ReportLab** PDFs (`artifacts/reports/{report_id}/report.pdf`) with XML-escaped text and bounded side-by-side matched keyframe JPEG previews (up to 6 top pairs), incorporates saved `matches.review_notes` and self-reported `licensing_verified` attestation (default `false`), and exports safely via Rust's validated atomic Save-As command (`export_report_file`).
 - **Sequential Batch Pipeline (`POST /v1/scans/batch`):** Runs `batch_analyze` strictly one video at a time (8 GB RAM safe) through scenes/frames → perceptual hashes & optional ONNX embeddings → audio fingerprinting → temporal multimodal matching → report & PDF generation with per-video error isolation, cooperative cancellation, and retry.
 
+### Stage 8 — Optional Online Source Discovery (M9 — Active, Disabled by Default)
+Strictly opt-in (`privacy.online_discovery_enabled = false` by default) and completely decoupled from core offline matching (`engine/kakapo_vg_engine/discovery/`):
+- **SSRF-Hardened Outbound Client (`http_client.py`):** Locks all external HTTPS calls to a hardcoded host allowlist (`www.googleapis.com`, `www.youtube.com`, `vimeo.com`, `api.acoustid.org`) with TLS verification, `follow_redirects=False`, 5–10 s timeouts, and a `512 KiB` response size cap.
+- **Reference URL Inspection & Manual Attachment:** Resolves YouTube and Vimeo URLs via public oEmbed JSON endpoints (discarding raw iframe HTML, optional 1-unit `videos.list` `publishedAt` enrichment if a YouTube key is stored) and saves arbitrary public HTTPS URLs cleanly as `manual_url` without ever scraping destination pages.
+- **YouTube Data API v3 Search & AcoustID v2 Audio Lookup:** Both require explicit Settings sub-toggles, OS Keychain keys injected transiently by Rust per user click, and log non-retryable audit `ScanJob` rows (containing zero secret material). AcoustID generates and caches compressed Chromaprint strings on demand via local `fpcalc`, enforcing `<= 3 req/s` spacing and surfacing non-commercial license disclosures.
+- **Manual Reverse-Image Search Helpers (Zero Auto-Upload):** Reveals verified local keyframe `.jpg` files in Finder/Explorer via Rust (`reveal_frame_in_folder`) alongside validated HTTPS browser links (`Google Lens`, `TinEye`, `Bing Visual Search`) — Kakapo VG never uploads frames automatically.
+- **Report & Risk Separation:** Persisted `source_candidates` (`unverified`, `user_confirmed`, `dismissed` + notes) appear in Section 4 of regenerated M8 Markdown and PDF reports (`scan_scope = local_and_online`) while leaving `overall_risk` strictly governed by local visual/audio similarity evidence.
+
 ---
 
 ## 3. Hardware & Resource Profiles (8 GB RAM Baseline)

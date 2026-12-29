@@ -245,6 +245,10 @@ export function ReportExportPanel({
           <div className="flex flex-wrap items-center justify-between gap-3 border-y border-[var(--border-subtle)] py-2.5 text-xs">
             <div className="flex flex-wrap items-center gap-3 text-[var(--text-secondary)]">
               <span className="font-mono-data">
+                Scope: {latest.scan_scope === "local_and_online" ? "Local + Online" : "Local only"}
+              </span>
+              <span>·</span>
+              <span className="font-mono-data">
                 Refs searched: {latest.references_searched_count}
               </span>
               <span>·</span>
@@ -253,6 +257,14 @@ export function ReportExportPanel({
               <span>
                 Licensing: {latest.licensing_verified ? "User-attested" : "Unverified"}
               </span>
+              {latest.source_candidate_count > 0 ? (
+                <>
+                  <span>·</span>
+                  <span className="font-mono-data">
+                    External sources: {latest.source_candidate_count}
+                  </span>
+                </>
+              ) : null}
               <span>·</span>
               <span className="font-mono-data text-[var(--text-muted)]">
                 {formatTimestamp(latest.created_at)}

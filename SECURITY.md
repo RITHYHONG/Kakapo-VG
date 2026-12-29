@@ -14,7 +14,8 @@ Kakapo VG is engineered as a **local-first, zero-trust-IPC desktop application**
 | Untrusted Video Files | Malicious filenames (`; rm -rf`, `../`, leading `-`), spoofed extensions, malformed FFmpeg containers | `subprocess.run(argv, shell=False)` exclusively; explicit `file:` prefix / `--` option termination; strict path canonicalization; reject directories/symlinks-to-devices/null bytes; verify actual media streams via `ffprobe`; strict subprocess timeouts |
 | SQLite Database | SQL injection, database corruption on crash | 100% parameterized SQLAlchemy 2.0 queries (zero string-formatted SQL); WAL mode + `PRAGMA foreign_keys = ON`; transactional commits; online backup API |
 | Model Downloads (M4) | Tampered or MITM model weights / pickle deserialization RCE | **ONNX format only** (never `torch.load` / pickle on untrusted files); HTTPS with TLS verification; mandatory SHA-256 verification against pinned manifest before loading |
-| Error Handling & Logs | Leaking auth tokens, credentials, or internal stack traces to UI or logs | Redact auth headers/tokens from all logs; return sanitized error envelopes (`code`, `message`, `retryable`) to UI; store structured diagnostics locally only |
+| Optional Online Discovery (M9) | SSRF against localhost/metadata IPs, open redirects, arbitrary web scraping, XSS via oEmbed HTML, or API key leakage | Off by default (`privacy.online_discovery_enabled = false`, server-enforced `403`); hardcoded outbound HTTPS allowlist (`www.googleapis.com`, `www.youtube.com`, `vimeo.com`, `api.acoustid.org`); `follow_redirects=False`; `512 KiB` response cap; private/loopback IP & non-443 port rejection in both Rust & Python; oEmbed `html` payloads discarded; zero arbitrary-page scraping; YouTube key transmitted only via `X-goog-api-key` header (never query strings); Rust `open_external_url` / `reveal_frame_in_folder` validated without exposing raw JS opener permissions |
+| Error Handling & Logs | Leaking auth tokens, credentials, or internal stack traces to UI or logs | Redact auth headers/tokens and `SecretKey` debug wrappers from all logs; never persist API keys in SQLite `scan_jobs` or events; return sanitized error envelopes (`code`, `message`, `retryable`) to UI; store structured diagnostics locally only |
 
 ---
 
@@ -31,7 +32,7 @@ Kakapo VG is engineered as a **local-first, zero-trust-IPC desktop application**
 ## 3. Secret & Credential Rules
 
 - Ephemeral sidecar tokens are generated in memory per launch and never written to disk or logged.
-- Optional user-provided API keys (M9 YouTube Data API / AcoustID, if ever enabled by the user) will be stored in OS Keychain (macOS Keychain / Windows Credential Manager), never plaintext SQLite or `.env` files.
+- Optional user-provided API keys (M9 YouTube Data API v3 / AcoustID v2, when enabled by the user) are stored exclusively in native OS credential storage via Rust (`keyring` v3 → macOS Keychain / Windows Credential Manager under `com.kakapovg.desktop`), never in SQLite, `.env`, logs, or WebView readback. Keys are injected transiently per user-triggered loopback request via dedicated headers (`X-KakapoVG-YouTube-Key` / `X-KakapoVG-AcoustID-Key`).
 - `.env*` files are excluded in `.gitignore` and never required for core offline operation.
 
 ---

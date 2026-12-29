@@ -434,6 +434,87 @@ def _fingerprint_with_chroma_subfp_v1(
     )
 
 
+def _parse_fpcalc_encoded_output(stdout_str: str) -> tuple[float, str]:
+    """Parse compressed fpcalc plain text output (DURATION=... / FINGERPRINT=<base64>)."""
+    duration_val = 0.0
+    encoded_fp = ""
+    for raw_line in stdout_str.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("DURATION="):
+            val_str = line.split("=", 1)[1].strip()
+            try:
+                duration_val = float(val_str)
+            except ValueError:
+                duration_val = 0.0
+        elif line.startswith("FINGERPRINT="):
+            encoded_fp = line.split("=", 1)[1].strip()
+    return duration_val, encoded_fp
+
+
+def compute_encoded_chromaprint_from_wav(
+    wav_path: Path,
+    *,
+    fpcalc_bin: str | None = None,
+    max_length_sec: int = 120,
+    timeout_sec: float = 120.0,
+) -> tuple[float, str]:
+    """Compute a compressed Chromaprint string via fpcalc strictly on demand (for AcoustID v2)."""
+    resolved = resolve_fpcalc_binary(fpcalc_bin)
+    if not resolved:
+        raise AudioProcessingError(
+            "FPCALC_REQUIRED_FOR_ACOUSTID",
+            "AcoustID lookup requires the local Chromaprint fpcalc binary. Offline audio "
+            "matching continues using the built-in PCM chromagram fallback.",
+            retryable=False,
+        )
+
+    bounded_len = max(10, min(600, int(max_length_sec)))
+    cmd = [resolved, "-length", str(bounded_len), str(wav_path.resolve())]
+    try:
+        proc = subprocess.run(  # noqa: S603
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_sec,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise AudioProcessingError(
+            "FPCALC_TIMEOUT",
+            "Chromaprint fpcalc timed out while generating compressed fingerprint.",
+            retryable=True,
+        ) from exc
+    except OSError as exc:
+        raise AudioProcessingError(
+            "FPCALC_EXECUTION_ERROR",
+            "Failed to launch Chromaprint fpcalc locally.",
+            retryable=True,
+        ) from exc
+
+    if proc.returncode != 0:
+        raise AudioProcessingError(
+            "FPCALC_FAILED",
+            "Chromaprint fpcalc could not generate a compressed fingerprint for this audio track.",
+            retryable=False,
+        )
+
+    parsed_dur, encoded_fp = _parse_fpcalc_encoded_output(proc.stdout or "")
+    if not encoded_fp:
+        raise AudioProcessingError(
+            "AUDIO_TOO_SHORT",
+            "Audio stream is too short to generate a compressed Chromaprint fingerprint.",
+            retryable=False,
+        )
+
+    duration_val = _wav_duration_seconds(wav_path) or parsed_dur
+    return round(max(1.0, duration_val), 3), encoded_fp
+
+
 def fingerprint_normalized_wav(
     wav_path: Path,
     *,
