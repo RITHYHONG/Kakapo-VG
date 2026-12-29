@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import functools
-import json
 import math
 import shutil
 import subprocess
@@ -125,6 +124,50 @@ def _compute_silent_patch_mask(wav_path: Path, target_len: int) -> NDArray[np.bo
     return mask
 
 
+def _parse_fpcalc_raw_output(stdout_str: str) -> tuple[float, list[int]]:
+    """Parse universal fpcalc plain text output (DURATION=... / FINGERPRINT=a,b,c)."""
+    duration_val = 0.0
+    raw_ints: list[int] = []
+    for raw_line in stdout_str.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("DURATION="):
+            val_str = line.split("=", 1)[1].strip()
+            try:
+                duration_val = float(val_str)
+            except ValueError:
+                duration_val = 0.0
+        elif line.startswith("FINGERPRINT="):
+            fp_str = line.split("=", 1)[1].strip()
+            if fp_str:
+                for token in fp_str.split(","):
+                    tok = token.strip()
+                    if not tok:
+                        continue
+                    try:
+                        raw_ints.append(int(tok) & 0xFFFFFFFF)
+                    except ValueError as exc:
+                        raise AudioProcessingError(
+                            "FPCALC_INVALID_OUTPUT",
+                            "Chromaprint fpcalc returned a non-integer raw sub-fingerprint.",
+                            retryable=False,
+                        ) from exc
+    return duration_val, raw_ints
+
+
+def _wav_duration_seconds(wav_path: Path) -> float:
+    try:
+        with wave.open(str(wav_path), "rb") as wf:
+            rate = wf.getframerate()
+            frames = wf.getnframes()
+            if rate > 0 and frames > 0:
+                return round(frames / float(rate), 3)
+    except (wave.Error, OSError):
+        pass
+    return 0.0
+
+
 def _fingerprint_with_fpcalc(
     wav_path: Path,
     *,
@@ -133,12 +176,10 @@ def _fingerprint_with_fpcalc(
     timeout_sec: float = 300.0,
 ) -> ComputedAudioFingerprint:
     """Run Chromaprint fpcalc safely on our engine-controlled temp WAV path."""
+    # Omit -json and -algorithm 2 (algorithm 2 is the universal default) so fpcalc v1.1..v1.6+ work
     cmd = [
         fpcalc_path,
-        "-algorithm",
-        "2",
         "-raw",
-        "-json",
         "-length",
         "0",
         str(wav_path.resolve()),
@@ -195,30 +236,21 @@ def _fingerprint_with_fpcalc(
             details={"exit_code": proc.returncode, "stderr_tail": (stderr_str or "")[-256:]},
         )
 
-    try:
-        payload = json.loads(stdout_str or "{}")
-    except json.JSONDecodeError as exc:
-        raise AudioProcessingError(
-            "FPCALC_INVALID_OUTPUT",
-            "Chromaprint fpcalc returned unreadable JSON output.",
-            retryable=False,
-        ) from exc
-
-    raw_list = payload.get("fingerprint")
-    if not isinstance(raw_list, list) or len(raw_list) == 0:
+    parsed_dur, raw_list = _parse_fpcalc_raw_output(stdout_str or "")
+    if not raw_list:
         raise AudioProcessingError(
             "AUDIO_TOO_SHORT",
             "Audio stream is too short (under ~2.5 seconds) to generate a Chromaprint fingerprint.",
             retryable=False,
         )
 
-    subfps = np.asarray([int(v) & 0xFFFFFFFF for v in raw_list], dtype="<u4")
+    subfps = np.asarray(raw_list, dtype="<u4")
     # Zero out patches dominated by silence so silent intros/tracks never collide on bias hashes
     silent_mask = _compute_silent_patch_mask(wav_path, int(subfps.size))
     if np.any(silent_mask):
         subfps[silent_mask] = np.uint32(0)
 
-    duration_val = float(payload.get("duration") or 0.0)
+    duration_val = _wav_duration_seconds(wav_path) or parsed_dur
     if duration_val <= 0.0:
         duration_val = round(len(subfps) * SUBFP_STEP_SECONDS + PATCH_SPAN_SECONDS, 3)
 

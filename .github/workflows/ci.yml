@@ -59,7 +59,18 @@ jobs:
         shell: pwsh
         run: |
           choco install ffmpeg -y --no-progress
-          choco install chromaprint -y --no-progress || Write-Warning "Chromaprint optional install skipped; fallback engine remains covered."
+          $zipPath = "$env:TEMP\chromaprint-1.6.2.zip"
+          $extractDir = "$env:TEMP\chromaprint-1.6.2"
+          $expectedSha = "b74369726676670af3ab0eadff45f960cf969fdf4a87a971ba37eaf8d530e874"
+          Invoke-WebRequest -Uri "https://github.com/acoustid/chromaprint/releases/download/v1.6.2/chromaprint-fpcalc-1.6.2-windows-x86_64.zip" -OutFile $zipPath
+          $actualSha = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualSha -ne $expectedSha) {
+            throw "Chromaprint ZIP SHA-256 mismatch: expected $expectedSha, got $actualSha"
+          }
+          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+          $fpcalcDir = (Get-ChildItem -Path $extractDir -Recurse -Filter "fpcalc.exe" | Select-Object -First 1).DirectoryName
+          Add-Content -Path $env:GITHUB_PATH -Value $fpcalcDir
+          & "$fpcalcDir\fpcalc.exe" -version
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v5
