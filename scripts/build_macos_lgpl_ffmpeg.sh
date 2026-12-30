@@ -78,27 +78,27 @@ echo "=== Configuring strictly LGPLv2.1+ FFmpeg for macOS arm64 ==="
 )
 
 echo "=== Staging binaries and rewriting dylibs to @loader_path ==="
-cp "${PREFIX_DIR}/bin/ffmpeg" "${OUT_DIR}/ffmpeg"
-cp "${PREFIX_DIR}/bin/ffprobe" "${OUT_DIR}/ffprobe"
+cp -f "${PREFIX_DIR}/bin/ffmpeg" "${OUT_DIR}/ffmpeg"
+cp -f "${PREFIX_DIR}/bin/ffprobe" "${OUT_DIR}/ffprobe"
 chmod 755 "${OUT_DIR}/ffmpeg" "${OUT_DIR}/ffprobe"
 
-# Copy versioned dylib files and resolve symlinks cleanly for Tauri resource bundling
+# Copy each shared library once under its concrete SONAME (e.g. libavcodec.61.dylib)
+# without symlinks so Tauri resource bundling never duplicates dylibs or breaks links.
 for lib in "${PREFIX_DIR}"/lib/lib*.dylib; do
   if [[ -f "${lib}" && ! -L "${lib}" ]]; then
-    cp "${lib}" "${OUT_DIR}/"
+    install_id="$(otool -D "${lib}" | sed -n '2p' | awk '{print $1}')"
+    if [[ -n "${install_id}" ]]; then
+      target_name="$(basename "${install_id}")"
+    else
+      target_name="$(basename "${lib}")"
+    fi
+    cp -f "${lib}" "${OUT_DIR}/${target_name}"
+    chmod 755 "${OUT_DIR}/${target_name}"
   fi
 done
 
-# Preserve SONAME symlinks (e.g. libavcodec.61.dylib -> libavcodec.61.19.101.dylib)
-for link in "${PREFIX_DIR}"/lib/lib*.dylib; do
-  if [[ -L "${link}" ]]; then
-    base="$(basename "${link}")"
-    target="$(readlink "${link}")"
-    ln -sf "$(basename "${target}")" "${OUT_DIR}/${base}"
-  fi
-done
-
-# Rewrite install_name and references from PREFIX_DIR/lib/* -> @loader_path/*
+# Rewrite install_name and references from PREFIX_DIR/lib/* -> @loader_path/*,
+# then re-apply ad-hoc signatures (required on Apple Silicon after install_name_tool).
 for dylib in "${OUT_DIR}"/lib*.dylib; do
   if [[ -f "${dylib}" && ! -L "${dylib}" ]]; then
     base="$(basename "${dylib}")"
@@ -109,6 +109,7 @@ for dylib in "${OUT_DIR}"/lib*.dylib; do
         install_name_tool -change "${dep}" "@loader_path/${dep_base}" "${dylib}"
       fi
     done < <(otool -L "${dylib}" | tail -n +2 | awk '{print $1}')
+    codesign --force --sign - "${dylib}"
   fi
 done
 
@@ -119,6 +120,7 @@ for bin in "${OUT_DIR}/ffmpeg" "${OUT_DIR}/ffprobe"; do
       install_name_tool -change "${dep}" "@loader_path/${dep_base}" "${bin}"
     fi
   done < <(otool -L "${bin}" | tail -n +2 | awk '{print $1}')
+  codesign --force --sign - "${bin}"
 done
 
 echo "=== Verifying staged LGPL FFmpeg execution ==="
