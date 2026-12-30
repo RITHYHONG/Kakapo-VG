@@ -70,7 +70,8 @@ echo "=== Configuring strictly LGPLv2.1+ FFmpeg for macOS arm64 ==="
     --enable-bzlib \
     --enable-iconv \
     --extra-cflags="-mmacosx-version-min=12.0" \
-    --extra-ldflags="-mmacosx-version-min=12.0"
+    --extra-ldflags="-mmacosx-version-min=12.0" \
+    --extra-libs="-lz -lbz2 -liconv"
 
   NCPU="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
   make -j"${NCPU}"
