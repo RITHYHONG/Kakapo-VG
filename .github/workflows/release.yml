@@ -11,6 +11,16 @@ on:
         required: false
         type: boolean
         default: true
+      publish_run_id:
+        description: "Optional prior Release workflow run ID to assemble a Draft Release from without rebuilding"
+        required: false
+        type: string
+        default: ""
+      publish_tag:
+        description: "Existing release tag (e.g. v1.0.0) when publishing a Draft Release from publish_run_id"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -22,6 +32,7 @@ concurrency:
 jobs:
   build-installer:
     name: Build & Verify Installer (${{ matrix.platform }})
+    if: github.event_name != 'workflow_dispatch' || inputs.publish_run_id == ''
     strategy:
       fail-fast: false
       matrix:
@@ -235,15 +246,29 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     needs: build-installer
-    if: startsWith(github.ref, 'refs/tags/v') && (github.event_name != 'workflow_dispatch' || inputs.dry_run != true)
+    if: >-
+      !failure() && !cancelled() && (
+        (startsWith(github.ref, 'refs/tags/v') && needs.build-installer.result == 'success') ||
+        (github.event_name == 'workflow_dispatch' && inputs.dry_run != true && inputs.publish_run_id != '' && inputs.publish_tag != '')
+      )
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: write
     steps:
-      - name: Download macOS & Windows artifacts
+      - name: Download macOS & Windows artifacts (current run)
+        if: github.event_name != 'workflow_dispatch' || inputs.publish_run_id == ''
         uses: actions/download-artifact@v4
         with:
           path: all-artifacts
+
+      - name: Download macOS & Windows artifacts (prior verified run)
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_run_id != ''
+        uses: actions/download-artifact@v4
+        with:
+          path: all-artifacts
+          run-id: ${{ inputs.publish_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Merge release files & SHA256SUMS.txt
         run: |
@@ -263,8 +288,12 @@ jobs:
       - name: Create Draft GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG_NAME: ${{ github.ref_name }}
+          TAG_NAME: ${{ inputs.publish_tag || github.ref_name }}
         run: |
+          if [[ ! "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "ERROR: Refusing invalid release tag name: $TAG_NAME"
+            exit 1
+          fi
           printf '## Kakapo VG %s\n\n' "$TAG_NAME" > release-notes.md
           cat >> release-notes.md <<'EOF'
           Local-first, offline-first desktop application for inspecting local video and audio files for exact duplicates, visually similar scenes, and matching audio against a local reference library.
@@ -281,7 +310,7 @@ jobs:
           ```
           ```powershell
           # Windows (PowerShell)
-          Get-FileHash .\Kakapo*.msi -Algorithm SHA256
+          Get-FileHash .\Kakapo_VG_*.msi -Algorithm SHA256
           ```
 
           ### First-Launch Note (Ad-Hoc / Unsigned Builds)
@@ -295,7 +324,20 @@ jobs:
           - Bundled FFmpeg, FFprobe, and Chromaprint (`fpcalc`) are strictly **LGPLv2.1+** external CLI tools; override any binary via `KAKAPO_VG_FFMPEG_BIN`, `KAKAPO_VG_FFPROBE_BIN`, or `KAKAPO_VG_FPCALC_BIN`.
           EOF
 
-          gh release create "$TAG_NAME" dist-release/* \
-            --draft \
-            --title "Kakapo VG $TAG_NAME" \
-            --notes-file release-notes.md
+          if gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$TAG_NAME" \
+              --repo "$GITHUB_REPOSITORY" \
+              --draft \
+              --title "Kakapo VG $TAG_NAME" \
+              --notes-file release-notes.md
+            gh release upload "$TAG_NAME" dist-release/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --clobber
+          else
+            gh release create "$TAG_NAME" dist-release/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --draft \
+              --verify-tag \
+              --title "Kakapo VG $TAG_NAME" \
+              --notes-file release-notes.md
+          fi
