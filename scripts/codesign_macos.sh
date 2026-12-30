@@ -27,7 +27,7 @@ SIGN_ID="${APPLE_SIGNING_IDENTITY:-}"
 sign_macho_inside() {
   local root_dir="$1"
   local identity="$2"
-  local extra_flags=("${@:3}")
+  shift 2
 
   if [[ ! -d "${root_dir}" ]]; then
     return 0
@@ -36,16 +36,43 @@ sign_macho_inside() {
   # Sign nested libraries (.dylib/.so) before executables (inside-out order)
   while IFS= read -r -d '' file; do
     if file -b "${file}" | grep -q "Mach-O"; then
-      codesign --force --sign "${identity}" "${extra_flags[@]}" "${file}"
+      if [[ "$#" -gt 0 ]]; then
+        codesign --force --sign "${identity}" "$@" "${file}"
+      else
+        codesign --force --sign "${identity}" "${file}"
+      fi
     fi
   done < <(find "${root_dir}" -type f \( -name "*.dylib" -o -name "*.so" \) -print0)
 
-  # Sign standalone Mach-O executables (sidecar binary, ffmpeg, ffprobe, fpcalc, Python frameworks)
+  # Sign standalone Mach-O executables (sidecar binary, ffmpeg, ffprobe, fpcalc)
   while IFS= read -r -d '' file; do
     if file -b "${file}" | grep -q "Mach-O"; then
-      codesign --force --sign "${identity}" "${extra_flags[@]}" "${file}"
+      if [[ "$#" -gt 0 ]]; then
+        codesign --force --sign "${identity}" "$@" "${file}"
+      else
+        codesign --force --sign "${identity}" "${file}"
+      fi
     fi
   done < <(find "${root_dir}" -type f ! -name "*.dylib" ! -name "*.so" -perm +111 -print0)
+}
+
+create_dmg() {
+  local app_bundle="$1"
+  local dmg_path="$2"
+  local app_name
+  app_name="$(basename "${app_bundle}")"
+  local staging_dir
+  staging_dir="$(mktemp -d /tmp/kakapo-dmg-staging.XXXXXX)"
+
+  ditto "${app_bundle}" "${staging_dir}/${app_name}"
+  ln -s /Applications "${staging_dir}/Applications"
+  rm -f "${dmg_path}"
+  if ! hdiutil create -volname "Kakapo VG" -srcfolder "${staging_dir}" -ov -format UDZO "${dmg_path}"; then
+    rm -rf "${staging_dir}"
+    return 1
+  fi
+  rm -rf "${staging_dir}"
+  hdiutil verify "${dmg_path}"
 }
 
 if [[ -n "${SIGN_ID}" ]]; then
@@ -65,8 +92,7 @@ if [[ -n "${SIGN_ID}" ]]; then
 
   if [[ -n "${DMG_PATH}" ]]; then
     echo "=== Rebuilding signed DMG: ${DMG_PATH} ==="
-    rm -f "${DMG_PATH}"
-    hdiutil create -volname "Kakapo VG" -srcfolder "${APP_BUNDLE}" -ov -format UDZO "${DMG_PATH}"
+    create_dmg "${APP_BUNDLE}" "${DMG_PATH}"
     codesign --force --sign "${SIGN_ID}" --timestamp "${DMG_PATH}"
 
     if [[ -n "${APPLE_API_KEY_PATH:-}" && -n "${APPLE_API_KEY_ID:-}" && -n "${APPLE_API_ISSUER:-}" ]]; then
@@ -91,7 +117,7 @@ else
   codesign --verify --deep --strict "${APP_BUNDLE}"
 
   if [[ -n "${DMG_PATH}" ]]; then
-    rm -f "${DMG_PATH}"
-    hdiutil create -volname "Kakapo VG" -srcfolder "${APP_BUNDLE}" -ov -format UDZO "${DMG_PATH}"
+    echo "=== Creating ad-hoc DMG: ${DMG_PATH} ==="
+    create_dmg "${APP_BUNDLE}" "${DMG_PATH}"
   fi
 fi
